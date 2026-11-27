@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>2b: System Calls, Wrappers &amp; Kernel Traps &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How system calls transition from user mode to kernel mode via trap instructions, how glibc wrapper functions bridge the ABI, and how syscall() invokes unwrapped kernel calls."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-2-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 2 &middot; 2b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 2 &middot; Module 2b</p>
+        <h1>System Calls, Wrappers &amp; Kernel Traps</h1>
+        <p>
+          What actually happens inside the CPU and kernel when a C program invokes a system call, why <code>glibc</code> wraps nearly every syscall, and how <code>syscall()</code> fills the gap when no wrapper exists.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 2 modules">
+          <a href="module-a.html" data-module-id="part-2-a">2a</a>
+          <a href="module-b.html" class="active" data-module-id="part-2-b">2b</a>
+          <a href="module-c.html" data-module-id="part-2-c">2c</a>
+          <a href="module-d.html" data-module-id="part-2-d">2d</a>
+          <a href="module-e.html" data-module-id="part-2-e">2e</a>
+          <a href="module-f.html" data-module-id="part-2-f">2f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A user program cannot simply jump to a kernel memory address with an ordinary C function call—the CPU forbids user-mode code from executing kernel instructions or accessing kernel space. Instead, the C library places arguments and a numeric syscall ID into agreed-upon CPU registers and executes a hardware <strong>trap</strong> instruction, safely handing control to a single kernel gatekeeper that verifies the ID and runs the privileged routine on the caller's behalf.
+        </p>
+      </div>
+
+      <h2>Library Calls vs. System Calls</h2>
+      <p>
+        In C source code, calling <code>strlen()</code> and calling <code>getpid()</code> look syntactically identical. Under the hood, they behave completely differently:
+      </p>
+      <ul>
+        <li><strong>Ordinary function call:</strong> Jumps to instructions already linked into your process's user-space address space and returns in unprivileged user mode (documented in <strong>Section 3</strong> of the manual).</li>
+        <li><strong>System call:</strong> Triggers a CPU privilege transition into <strong>kernel mode</strong>, executes kernel code inside kernel space, and drops back to user mode upon return (documented in <strong>Section 2</strong>, typically declaring prototypes in <code>&lt;unistd.h&gt;</code>).</li>
+      </ul>
+
+      <h3>System Call Numbers and Parameter Passing</h3>
+      <p>
+        Modern Linux kernels support roughly 450 distinct system calls (listed in <code>man 2 syscalls</code>). Rather than exposing raw kernel addresses, the kernel assigns each service a stable integer index into an internal dispatch table, named symbolically via macros such as <code>__NR_getpid</code> (or <code>SYS_getpid</code>).
+      </p>
+      <p>
+        To cross the user/kernel stack boundary cleanly, Linux imposes a cap of <strong>at most six arguments</strong> per system call. Arguments are passed primarily via designated CPU registers (<em>register method</em>); historically, calls exceeding register counts packed arguments into a memory block whose pointer traveled in a register (<em>block method</em>).
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Older 32-bit x86 Linux kernels entered kernel mode using the software interrupt <code>int 0x80</code>. Since Linux 2.6 and <code>glibc</code> 2.3.2, systems use faster dedicated trap instructions (such as <code>sysenter</code> on x86 and <code>syscall</code> on x86-64).
+        </p>
+      </div>
+
+      <h2><code>glibc</code> Wrapper Functions</h2>
+      <p>
+        Application code rarely triggers trap instructions by hand. Instead, it calls a C library <strong>wrapper function</strong> with the same name as the system call (for example, <code>read()</code>, <code>write()</code>, or <code>getpid()</code>).
+      </p>
+      <ul>
+        <li><strong>Thin wrappers:</strong> Most <code>glibc</code> wrappers simply move C arguments into ABI registers, execute the trap, and translate any negative kernel error return into <code>-1</code> plus <code>errno</code>.</li>
+        <li><strong>Adaptive wrappers:</strong> Occasionally a wrapper does real compatibility work—for instance, <code>truncate()</code> checks which kernel interface is available and dispatches to 64-bit <code>truncate64()</code> when handling large file offsets.</li>
+      </ul>
+
+      <h2>Step-by-Step System Call Execution</h2>
+      <p>
+        Every wrapped system call follows a six-step round trip across the privilege boundary:
+      </p>
+      <ol>
+        <li>User code invokes the C wrapper function (e.g., <code>foo(...)</code>) using normal C calling conventions.</li>
+        <li>The wrapper arranges arguments into the registers expected by the kernel ABI.</li>
+        <li>The wrapper loads the syscall number (<code>__NR_foo</code>) and executes the hardware trap instruction, switching the CPU to supervisor mode and jumping to the kernel's trap handler.</li>
+        <li>The kernel handler validates the syscall number and indexes into <code>sys_call_table</code> to locate <code>sys_foo()</code>.</li>
+        <li><code>sys_foo()</code> executes inside kernel space and hands its integer result back to the handler.</li>
+        <li>The handler executes a return-from-syscall instruction back to user mode; the wrapper inspects the value, sets <code>errno</code> if an error occurred, and returns to the caller.</li>
+      </ol>
+
+      <pre><code>User Mode                                    Kernel Mode
+---------                                    -----------
+main() --&gt; glibc wrapper foo()               sys_call_table[__NR_foo]
+             |-- marshal args into regs        |
+             |-- trap instruction -----------&gt; system_call handler
+                                                 |-- calls sys_foo()
+             &lt;-- restore user mode &lt;------------ return instruction</code></pre>
+
+      <h2>Invoking Unwrapped Calls with <code>syscall()</code></h2>
+      <p>
+        Newly added Linux system calls sometimes exist in the kernel before <code>glibc</code> ships a named wrapper (historically the case for <code>gettid()</code> prior to <code>glibc</code> 2.30). In those cases, programs invoke the kernel directly through the variadic <code>syscall()</code> function in <code>&lt;unistd.h&gt;</code> alongside symbolic constants from <code>&lt;sys/syscall.h&gt;</code>:
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+#include &lt;sys/syscall.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void) {
+    long tid = syscall(SYS_gettid);
+    printf("Thread ID via syscall(): %ld\n", tid);
+    return 0;
+}</code></pre>
+
+      <p>
+        Any arguments required by the target system call simply follow the <code>SYS_*</code> (or <code>__NR_*</code>) number in order. Overall, every service a Linux C program requests follows one of four paths: pure user-space library routine, library routine calling a syscall wrapper, direct syscall wrapper, or explicit <code>syscall()</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.3</span>
+        <h3>Distinguishing Paths to Kernel Services</h3>
+        <p>
+          Classify each of the following calls into one of the four execution paths (user-space-only library call, library call invoking a syscall, direct syscall wrapper, or raw <code>syscall()</code>): (a) <code>strlen("linux")</code>, (b) <code>printf("hi\n")</code>, (c) <code>getpid()</code>, and (d) <code>syscall(SYS_gettid)</code>. Use <code>strace</code> on a small binary if you want to verify empirically!
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <strong>(a)</strong> <code>strlen()</code> runs entirely in user space with no kernel trap. <strong>(b)</strong> <code>printf()</code> is a Section 3 library function that formats text in user space and calls the <code>write()</code> wrapper underneath. <strong>(c)</strong> <code>getpid()</code> is a direct thin wrapper around the <code>getpid</code> syscall. <strong>(d)</strong> <code>syscall(SYS_gettid)</code> bypasses a named wrapper and invokes the kernel trap table directly using the syscall number.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.4</span>
+        <h3>Tracing Actual Syscalls with <code>strace</code></h3>
+        <p>
+          Compile a program that calls <code>syscall(SYS_gettid)</code> and prints the result, then run it under <code>strace ./a.out</code>. Identify both the <code>gettid</code> call and the <code>write</code> call triggered by <code>printf()</code>, as well as the startup loader calls before <code>main()</code> even begins.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Running <code>strace ./a.out</code> prints one line per kernel transition, including <code>execve(...)</code>, <code>brk(...)</code>, <code>openat(...)</code> / <code>mmap(...)</code> (from <code>ld-linux.so</code> loading <code>libc.so.6</code>), then <code>gettid() = ...</code> and <code>write(1, "Thread ID...", ...)</code> before <code>exit_group(0)</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 2a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 2c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

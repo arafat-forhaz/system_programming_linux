@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>1a: System Programming &amp; The Kernel Boundary &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How standard C I/O crosses into the Linux kernel, why hardware and soft resources require mediation, and how dual-mode CPU execution enforces isolation."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-1-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 1 &middot; 1a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 1 &middot; Module 1a</p>
+        <h1>System Programming &amp; The Kernel Boundary</h1>
+        <p>
+          How ordinary C input and output cross from user code into the Linux kernel, why resources must be guarded behind a strict API, and how hardware privilege levels keep processes isolated.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 1 modules">
+          <a href="module-a.html" class="active" data-module-id="part-1-a">1a</a>
+          <a href="module-b.html" data-module-id="part-1-b">1b</a>
+          <a href="module-c.html" data-module-id="part-1-c">1c</a>
+          <a href="module-d.html" data-module-id="part-1-d">1d</a>
+          <a href="module-e.html" data-module-id="part-1-e">1e</a>
+          <a href="module-f.html" data-module-id="part-1-f">1f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A multiuser computer shares one set of disks, memory chips, and CPU cores among dozens of competing programs. If any program could talk to the disk controller or overwrite another user's RAM directly, a single bug or malicious binary could crash the entire machine. Linux solves this by placing a single trusted referee&mdash;the kernel&mdash;between applications and hardware, exposing controlled entry points called system calls.
+        </p>
+      </div>
+
+      <h2>Behind the Illusion of Simple C I/O</h2>
+      <p>
+        Even a beginner's greeting program hides a stack of machinery. When you compile and run a tiny C file that reads a word from the keyboard and prints it back, it feels as if your code speaks directly to the keyboard and screen.
+      </p>
+      <p>
+        In reality, the C language itself has zero built-in keywords for printing text, reading keystrokes, or allocating heap memory. All of those capabilities live outside the core language.
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+
+int main(void) {
+    char handle[256];
+    printf("Enter handle: ");
+    scanf("%255s", handle);
+    printf("Hello, %s\n", handle);
+    return 0;
+}</code></pre>
+
+      <p>
+        Notice the bounded format specifier <code>"%255s"</code>: a 256-byte character array can hold at most 255 visible characters plus the mandatory terminating NUL byte (<code>'\0'</code>, numeric value zero). Passing <code>handle</code> without <code>&amp;</code> works because an array name decays to a pointer to its first element.
+      </p>
+
+      <h3>Headers Are Declarations, Not Implementations</h3>
+      <p>
+        Adding <code>#include &lt;stdio.h&gt;</code> does not paste the implementation of <code>printf()</code> or <code>scanf()</code> into your program. Angle brackets instruct the preprocessor to search standard system include directories for function prototypes and type definitions so the compiler can verify argument types.
+      </p>
+      <p>
+        When the compiler translates your source file into object code, calls to external functions such as <code>printf()</code> and <code>scanf()</code> are recorded as <em>unresolved symbols</em>. A separate tool in the compiler toolchain&mdash;the <strong>linker</strong>&mdash;binds those unresolved references to compiled code inside the C Standard Library (<code>libc</code>).
+      </p>
+
+      <pre><code>Your Program              C Standard Library (libc)         Linux Kernel
+------------              -------------------------         ------------
+scanf("%255s", buf)  --&gt;  scanf(...) { ... read(...) }  --&gt;  read() transfers bytes
+printf("...", buf)   --&gt;  printf(...) { ... write(...) } --&gt; write() emits bytes</code></pre>
+
+      <p>
+        Inside <code>libc</code>, functions like <code>scanf()</code> and <code>printf()</code> eventually delegate the actual byte movement to lower-level primitives named <code>read()</code> and <code>write()</code>. Those primitives do not live in <code>libc</code> either&mdash;they are entry points into the operating system kernel itself.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Classic K&amp;R C snippets sometimes write <code>void main()</code>, which modern ISO C compilers flag because hosted C environments expect <code>int main(void)</code> returning an integer exit status to the parent process. We use standard <code>int main(void)</code> throughout this course.
+        </p>
+      </div>
+
+      <h2>System Resources and the Kernel API</h2>
+      <p>
+        Any data structure or device that software reads or alters is a <em>resource</em>. Variables in your program's own memory belong to your program, so it can modify them freely.
+      </p>
+      <p>
+        <strong>System resources</strong>, by contrast, are protected objects accessible only to the operating system. They fall into two broad categories:
+      </p>
+      <ul>
+        <li><strong>Hardware resources:</strong> CPU execution time, physical memory frames, storage controllers, displays, and network interfaces.</li>
+        <li><strong>Soft resources:</strong> Kernel-maintained abstractions such as open files, process tables, communication channels, and permission records.</li>
+      </ul>
+      <p>
+        To request access to protected resources, user-space code calls the operating system's <strong>Application Programming Interface (API)</strong>. Much like a class interface in object-oriented design exposes controlled methods around private state, the OS API exposes a fixed set of functions called <strong>system calls</strong>.
+      </p>
+
+      <h3>What Distinguishes a System Program?</h3>
+      <p>
+        An ordinary application treats the machine as if it owns the keyboard, screen, and storage exclusively, relying on high-level libraries to hide OS coordination.
+      </p>
+      <p>
+        A <strong>system program</strong> directly invokes the kernel's API&mdash;or builds and extends the operating environment itself. Utilities that query the system clock, inspect process tables, manage files, or translate source code (compilers, linkers, assemblers, shells, and terminal emulators) all operate as extensions of the operating system around the kernel.
+      </p>
+
+      <h2>The Unix Kernel and Dual-Mode Execution</h2>
+      <p>
+        While people sometimes use "operating system" to mean the entire distribution including editors and graphical desktops, systems engineers use the term narrowly to mean the <strong>kernel</strong>: the core program loaded into memory at boot that stays resident until power-off.
+      </p>
+      <p>
+        Unlike an ordinary C program with a single <code>main()</code> entry point, the kernel is structured like a massive library offering hundreds of distinct <strong>entry points</strong>. Whenever a process opens a file, spawns a child, or maps memory, execution jumps into one of these kernel entry points.
+      </p>
+
+      <h3>Core Kernel Responsibilities</h3>
+      <ul>
+        <li><strong>Exclusive hardware &amp; CPU control:</strong> Only the kernel talks to devices and decides which runnable program occupies each CPU core at any instant.</li>
+        <li><strong>Memory separation:</strong> Physical memory is partitioned into <em>kernel space</em> (reserved strictly for the kernel) and <em>user space</em> (where user programs execute). Any user program touching kernel space is immediately terminated.</li>
+        <li><strong>Process lifecycle management:</strong> Programs cannot load, run, or even terminate themselves unilaterally; they must ask the kernel to perform those transitions.</li>
+        <li><strong>Multiuser isolation &amp; virtualized illusion:</strong> Each user receives private address spaces, fair CPU slices, and isolated I/O streams so concurrent sessions never corrupt one another.</li>
+      </ul>
+
+      <p>
+        Hardware enforces this boundary through two CPU execution modes: <strong>unprivileged (user) mode</strong> and <strong>privileged (supervisor/kernel) mode</strong>. Instructions that alter global machine state&mdash;allocating physical memory, setting the hardware clock, raising scheduling priority, issuing disk commands, or switching processor modes&mdash;are <em>privileged instructions</em> restricted exclusively to the kernel.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Kernel Service Area</th>
+            <th>Primary Responsibility</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Process scheduling</td>
+            <td>Loading binaries, switching CPU contexts, and terminating tasks</td>
+          </tr>
+          <tr>
+            <td>I/O &amp; device handling</td>
+            <td>Transferring bytes across terminals, disks, and hardware controllers</td>
+          </tr>
+          <tr>
+            <td>Memory management</td>
+            <td>Allocating virtual address spaces and backing physical frames</td>
+          </tr>
+          <tr>
+            <td>Filesystems</td>
+            <td>Maintaining directory hierarchies, metadata, and on-disk blocks</td>
+          </tr>
+          <tr>
+            <td>IPC &amp; networking</td>
+            <td>Delivering signals, pipes, shared memory, and network packets</td>
+          </tr>
+          <tr>
+            <td>Protection &amp; security</td>
+            <td>Enforcing user/group identities and privilege boundaries</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.1</span>
+        <h3>Tracing Symbols Through Header, Compiler, and Linker</h3>
+        <p>
+          Suppose a colleague omits <code>#include &lt;stdio.h&gt;</code> from a program calling <code>printf()</code>, yet believes the binary fails because "the code for <code>printf</code> wasn't imported." Explain separately what the preprocessor/compiler needs from <code>&lt;stdio.h&gt;</code>, what the linker resolves, and where the final I/O transfer actually happens.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>&lt;stdio.h&gt;</code> supplies only the <em>declaration</em> (signature) of <code>printf()</code> so the compiler can type-check arguments. The compiled object file leaves <code>printf</code> as an unresolved symbol. The linker later resolves that symbol against the C Standard Library (<code>libc</code>), whose implementation formats the output in user space and invokes the kernel's <code>write()</code> system call to transfer bytes to the terminal.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.2</span>
+        <h3>Classifying Resources and Privilege Boundaries</h3>
+        <p>
+          For each operation below, identify whether it executes purely in user space or requires a kernel transition into privileged mode, and name the protected resource involved if applicable: (a) sorting an integer array in a local buffer, (b) adjusting the system wall-clock time, (c) writing 512 bytes to an open file, and (d) reading an element from kernel memory.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <strong>(a)</strong> Pure user space: the local buffer belongs to the process's own address space. <strong>(b)</strong> Privileged kernel operation: changing the hardware/system clock affects all users. <strong>(c)</strong> Kernel transition via <code>write()</code>: disk blocks and file offsets are protected system resources. <strong>(d)</strong> Illegal from user space: attempting to read kernel space triggers a hardware protection fault and causes the kernel to terminate the process.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.3</span>
+        <h3>Inspecting the Return Type of <code>read()</code></h3>
+        <p>
+          In the C library call chain <code>scanf()</code> &rarr; <code>read()</code>, <code>read()</code> is a POSIX/Linux system call. Run <code>man 2 read</code> in a terminal (or check the POSIX specification) to determine the exact return type of <code>read()</code> and why a plain unsigned type like <code>size_t</code> would not work.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>read()</code> returns <code>ssize_t</code> (signed size type, defined via <code>&lt;unistd.h&gt;</code>). It needs to return non-negative byte counts (including <code>0</code> for end-of-file) on success <em>and</em> <code>-1</code> to signal an error, which an unsigned <code>size_t</code> cannot represent cleanly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../../index.html" data-prev-link>&larr; Course Index</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 1b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

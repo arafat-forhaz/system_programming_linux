@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>1c: Files, Inodes, Directories &amp; The Single Hierarchy &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Unstructured byte streams, Unix file types, separating inode metadata from filenames, hard vs symbolic links, top-level directories, and pathnames."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-1-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 1 &middot; 1c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 1 &middot; Module 1c</p>
+        <h1>Files, Inodes, Directories &amp; The Single Hierarchy</h1>
+        <p>
+          How Unix models files as raw byte streams, separates metadata from names via inodes and directory tables, unifies storage devices under one rooted tree, and resolves links and pathnames.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 1 modules">
+          <a href="module-a.html" data-module-id="part-1-a">1a</a>
+          <a href="module-b.html" data-module-id="part-1-b">1b</a>
+          <a href="module-c.html" class="active" data-module-id="part-1-c">1c</a>
+          <a href="module-d.html" data-module-id="part-1-d">1d</a>
+          <a href="module-e.html" data-module-id="part-1-e">1e</a>
+          <a href="module-f.html" data-module-id="part-1-f">1f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Everything in Unix revolves around one unifying design choice: treat files as flat, kernel-agnostic streams of bytes, and expose devices and communication channels through that exact same file interface. By decoupling a file's data, its metadata (the inode), and its human-readable directory names, Linux lets one file carry multiple names, keeps I/O device-independent, and mounts all disks into a single tree.
+        </p>
+      </div>
+
+      <h2>Regular Files and Unix File Types</h2>
+      <p>
+        Unlike older operating systems that enforced record structures or attached file semantics to filename extensions, the Linux kernel views a <strong>regular file</strong> simply as a linear sequence of bytes. There is no embedded end-of-file byte; whether a file is human-readable text (lines separated by <code>\n</code>) or raw executable binary data is entirely up to user-space programs.
+      </p>
+      <p>
+        Filename suffixes such as <code>.c</code> or <code>.png</code> are conventions read by compilers and desktop tools, not rules enforced by the kernel. Beyond regular files, the kernel defines five other file types:
+      </p>
+      <ul>
+        <li><strong>Directories:</strong> Tables mapping filenames to internal file records.</li>
+        <li><strong>Symbolic links:</strong> Small files whose payload is the pathname of another file.</li>
+        <li><strong>Special files (device files, pipes, and sockets):</strong> Kernel-backed endpoints with no persistent data blocks of their own, enabling device-independent I/O and interprocess communication.</li>
+      </ul>
+
+      <h2>File Status (Inodes) vs. Contents and Names</h2>
+      <p>
+        Every file carries attributes—called <strong>file status</strong> or metadata—including owner UID, byte length, timestamps (access, modification, status change), and permission bits (the <em>file mode</em>).
+      </p>
+      <p>
+        The kernel stores this metadata in a dedicated structure called an <strong>inode</strong>, completely separate from the disk blocks holding the file's byte contents. Crucially, <strong>a file's name is not stored in its inode</strong>.
+      </p>
+
+      <h3>Directories and Hard Links</h3>
+      <p>
+        A directory does not physically contain files; it stores a table of <strong>directory entries</strong> (formally called <em>hard links</em>), each pairing a filename string with an inode reference number. Because directories can point to other directories on the same filesystem, the structure scales arbitrarily—and because a non-directory file can appear in several directories, one inode can simultaneously have multiple names on the same device.
+      </p>
+
+      <pre><code>Directory "project"
++--------+-----------+
+| Inode  | Name      |
++--------+-----------+
+|   53   | .         |  &lt;-- points to "project" itself
+|    2   | ..        |  &lt;-- points to parent directory
+|   12   | kernel    |
+|  282   | README    |
++--------+-----------+</code></pre>
+
+      <p>
+        Every directory always contains at least two predefined links: <code>.</code> (referring to the directory itself) and <code>..</code> (referring to its parent directory). Filenames are case-sensitive, bounded by <code>NAME_MAX</code> (typically 255 bytes), and may contain any byte except <code>/</code> and NUL (<code>'\0'</code>)—though sticking to letters, digits, underscores, and hyphens avoids shell quoting headaches.
+      </p>
+
+      <h2>The Single Directory Hierarchy</h2>
+      <p>
+        Rather than assigning separate drive letters per disk like Windows, Unix attaches every storage device into one unified hierarchy rooted at <code>/</code> (the <em>root directory</em>) through an operation called <strong>mounting</strong>. Strictly speaking, the resulting structure is a directed acyclic graph (DAG) rather than a pure tree, because a regular file with multiple hard links has multiple parent directories.
+      </p>
+      <p>
+        To prevent loops in the graph, POSIX systems normally forbid creating additional hard links to directories. Under <code>/</code>, top-level directories organize files by two orthogonal traits: <strong>shareability</strong> (host-specific vs. shareable across machines) and <strong>variability</strong> (static vs. continually modified).
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Directory</th>
+            <th>Role in Hierarchy</th>
+            <th>Traits &amp; Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>/dev</code></td>
+            <td>Device files</td>
+            <td>Required by POSIX.1-2024</td>
+          </tr>
+          <tr>
+            <td><code>/tmp</code></td>
+            <td>Short-lived temporary files</td>
+            <td>Required by POSIX.1-2024</td>
+          </tr>
+          <tr>
+            <td><code>/etc</code></td>
+            <td>Host-specific configuration files</td>
+            <td>Unshareable, static</td>
+          </tr>
+          <tr>
+            <td><code>/var</code></td>
+            <td>Logs, spools, runtime state</td>
+            <td>Variable (e.g., <code>/var/log</code>)</td>
+          </tr>
+          <tr>
+            <td><code>/usr</code></td>
+            <td>User binaries, libraries, headers</td>
+            <td>Shareable, static (<code>/usr/bin</code>, <code>/usr/local</code>)</td>
+          </tr>
+          <tr>
+            <td><code>/bin</code>, <code>/sbin</code>, <code>/lib</code></td>
+            <td>Essential boot/recovery binaries &amp; libraries</td>
+            <td>Needed before extra mounts</td>
+          </tr>
+          <tr>
+            <td><code>/home</code>, <code>/mnt</code>, <code>/media</code></td>
+            <td>User home trees &amp; mount points</td>
+            <td><code>/opt</code>, <code>/srv</code>, <code>/boot</code> also standard</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Symbolic Links and Pathnames</h2>
+      <p>
+        Because hard links cannot span different filesystems and normally cannot target directories, Unix provides <strong>symbolic links</strong> (<em>soft links</em>). A symlink is a special file whose contents hold a text pathname pointing to a target file.
+      </p>
+      <p>
+        When opened, the kernel automatically <em>dereferences</em> (follows) the symlink to its target. Unlike hard links, symlinks can point to directories, which introduces the hazard of circular directory loops that recursive tools must detect and break.
+      </p>
+      <p>
+        A <strong>pathname</strong> locates a file within the hierarchy in one of two ways:
+      </p>
+      <ul>
+        <li><strong>Absolute pathname:</strong> Begins with <code>/</code> and walks downward from the root directory (e.g., <code>/usr/local/share/man</code>). Extra consecutive slashes like <code>//</code> collapse into a single separator.</li>
+        <li><strong>Relative pathname:</strong> Does not start with <code>/</code> and resolves starting from the process's <strong>current working directory</strong> (tracked by the shell in <code>PWD</code> and inspected with <code>pwd</code>).</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Because symlinks and deep directories can expand paths significantly, POSIX defines <code>PATH_MAX</code> as the maximum byte length of a pathname including its terminating NUL byte (commonly <code>4096</code> bytes on Linux).
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.7</span>
+        <h3>Computing the Shortest Relative Pathname</h3>
+        <p>
+          Suppose your shell's current working directory is <code>/usr/share/gcc/python</code>. What is the shortest relative pathname that refers to <code>/usr/lib32/libc.so.6</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Count how many parent steps (<code>..</code>) reach the deepest common ancestor, <code>/usr</code>. From <code>/usr/share/gcc/python</code>, three <code>..</code> steps climb through <code>gcc</code>, <code>share</code>, and <code>usr</code>: <code>../../../lib32/libc.so.6</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.8</span>
+        <h3>Hard Links vs. Symbolic Links After Deletion</h3>
+        <p>
+          Suppose <code>report.txt</code> has a second hard link <code>backup.txt</code> and a symbolic link <code>latest.txt -&gt; report.txt</code>. If you remove <code>report.txt</code> with <code>rm report.txt</code>, what happens when you try to read <code>backup.txt</code> versus <code>latest.txt</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Removing <code>report.txt</code> deletes only that directory entry and decrements the inode's link count from 2 to 1. Because <code>backup.txt</code> still points directly to the inode, its data remains intact. By contrast, <code>latest.txt</code> stores the literal target string <code>report.txt</code>, so opening <code>latest.txt</code> now fails with a dangling-link error (<code>ENOENT</code>).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.9</span>
+        <h3>Inspecting File Status and Creation Time</h3>
+        <p>
+          Which standard Linux command displays a file's full inode status&mdash;including permissions, inode number, link count, size, and timestamps such as creation (birth) time where supported by the filesystem? Run it on a file in your home directory.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            The <code>stat</code> command prints inode metadata directly (e.g., <code>stat filename</code>). On modern Linux filesystems such as ext4 and Btrfs, the <code>Birth</code> line shows the file's creation timestamp (or <code>-</code> if the filesystem does not record birth time).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 1b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 1d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

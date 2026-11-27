@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>1b: Shells, Commands, Users, Groups &amp; Environments &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How shells parse commands and options, why builtins avoid process creation, how UID/GID permissions isolate users, and how environment variables propagate."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-1-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 1 &middot; 1b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 1 &middot; Module 1b</p>
+        <h1>Shells, Commands, Users, Groups &amp; Environments</h1>
+        <p>
+          Why Unix treats the command interpreter as an exchangeable user-space program, how command-line options are structured, how numeric identities govern access, and how environment lists configure new processes.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 1 modules">
+          <a href="module-a.html" data-module-id="part-1-a">1a</a>
+          <a href="module-b.html" class="active" data-module-id="part-1-b">1b</a>
+          <a href="module-c.html" data-module-id="part-1-c">1c</a>
+          <a href="module-d.html" data-module-id="part-1-d">1d</a>
+          <a href="module-e.html" data-module-id="part-1-e">1e</a>
+          <a href="module-f.html" data-module-id="part-1-f">1f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          The Linux kernel exposes system calls for running programs, not a built-in keyboard prompt. By keeping the shell in user space, Unix lets anyone replace or script their user interface without touching the kernel—while still tagging every running process with user/group credentials and an inherited key-value environment so programs know who launched them and how to behave.
+        </p>
+      </div>
+
+      <h2>Commands, Options, and Arguments</h2>
+      <p>
+        A command entered at a terminal prompt consists of a command name followed by zero or more <strong>options</strong> (which alter behavior) and <strong>arguments</strong> (the inputs the command operates on). Multiple simple commands can appear on one input line separated by <code>;</code>.
+      </p>
+
+      <pre><code>$ gcc -g -o app app.c
+$ gcc -g app.c ; ls -a</code></pre>
+
+      <p>
+        GNU/Linux tools distinguish two option styles, each with strict rules for attaching option arguments:
+      </p>
+      <ul>
+        <li><strong>Short options:</strong> A single dash followed by one letter (<code>-g</code>, <code>-a</code>). Required option arguments may appear right after the letter or separated by whitespace (<code>-oapp</code> or <code>-o app</code>).</li>
+        <li><strong>Long options:</strong> A double dash followed by a descriptive name (<code>--date</code>, <code>--file-type</code>). Option arguments attach with <code>=</code> and no spaces, as in <code>--date='Jan 01, 1970'</code>.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          POSIX.1-2024 does not require utilities to support long options, and in strict POSIX commands every option argument is mandatory. GNU extensions allow optional arguments (for example, <code>firefox -P</code> prompts interactively whereas <code>firefox -P work</code> selects a profile)—when an argument is optional, GNU conventions forbid whitespace before it so the parser is not confused.
+        </p>
+      </div>
+
+      <h2>The Unix Shell and Builtin Commands</h2>
+      <p>
+        In Unix, a <strong>shell</strong> is both an interactive command interpreter and a full programming language supporting variables, conditionals, loops, functions, and reusable <em>shell scripts</em>.
+      </p>
+      <p>
+        Historically, Seventh Edition Unix shipped Stephen Bourne's <code>sh</code>, later joined by <code>csh</code> and <code>ksh</code>. Because <code>/bin/sh</code> (or a POSIX-compatible Bourne shell) is assumed by countless administrative scripts, a Bourne-compatible shell remains mandatory on Unix-like systems; on GNU/Linux, the standard interactive shell is <code>bash</code> (Bourne Again SHell).
+      </p>
+      <p>
+        Frequently used commands like <code>cd</code>, <code>pwd</code>, and <code>exit</code> are implemented directly inside the shell as <strong>shell builtins</strong>. Calling an internal function avoids asking the kernel to launch a separate child process—and for operations like changing the shell's own working directory, running inside the shell process itself is the only way the change persists.
+      </p>
+
+      <h2>Users, Groups, and the Superuser</h2>
+      <p>
+        Every action on a Linux machine happens under an authenticated identity. Historically, accounts represented human users logging in with a username and encrypted password, recorded in system login logs. Today, a <strong>user</strong> is any entity capable of owning files and executing programs, including non-human service accounts such as <code>syslog</code> or <code>lp</code>.
+      </p>
+      <ul>
+        <li><strong>UID (User ID):</strong> A unique non-negative integer paired with each username.</li>
+        <li><strong>GID (Group ID):</strong> A unique non-negative integer naming a collection of users for shared file or executable permissions. Every user belongs to at least one <em>primary group</em> plus optional supplementary groups.</li>
+        <li><strong>Superuser (<code>root</code>):</strong> The privileged account at <code>UID 0</code>, exempt from ordinary permission checks and able to reconfigure the entire OS.</li>
+      </ul>
+
+      <pre><code>$ id
+uid=1000(alex) gid=1000(alex) groups=1000(alex),4(adm),27(sudo)
+$ groups syslog
+syslog : syslog adm</code></pre>
+
+      <h2>The Environment List</h2>
+      <p>
+        Before starting any program, the kernel passes it an array of NUL-terminated strings called the <strong>environment list</strong>. Each entry uses the exact format <code>NAME=value</code> with no whitespace surrounding <code>=</code>.
+      </p>
+      <p>
+        Even numeric settings such as terminal width (<code>COLUMNS=80</code>) are stored as plain text strings. Portable variable names use only uppercase ASCII letters, digits, and underscores, and never start with a digit. When a process spawns another program, the child inherits a private copy of its parent's environment that it can inspect or modify without affecting the parent.
+      </p>
+
+      <pre><code>$ printenv SHELL COLUMNS
+/bin/bash
+80</code></pre>
+
+      <p>
+        In C, programs look up individual variables using <code>getenv()</code> declared in <code>&lt;stdlib.h&gt;</code>. Always check for <code>NULL</code> before dereferencing or printing the returned pointer, because an environment variable might be unset.
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+
+int main(void) {
+    const char *shell = getenv("SHELL");
+    if (shell == NULL) {
+        printf("SHELL is not set.\n");
+    } else {
+        printf("Current shell: %s\n", shell);
+    }
+    return 0;
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.4</span>
+        <h3>Parsing Option Syntax and Portability</h3>
+        <p>
+          Compare the two invocations <code>gcc -g -o out main.c</code> and <code>gcc main.c -g -oout</code>. Why do both produce the same result on GNU/Linux, and which parts of those option styles go beyond strict POSIX.1-2024 requirements?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Short options with required arguments accept both attached (<code>-oout</code>) and space-separated (<code>-o out</code>) forms. Many GNU tools (including <code>gcc</code>) also permute options and positional arguments so <code>-g</code> can appear after <code>main.c</code>. Strict POSIX utility syntax guidelines expect options to precede operands and do not mandate long <code>--option</code> flags or optional arguments.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.5</span>
+        <h3>Defensive Environment Inspection in C</h3>
+        <p>
+          Write and compile a C program that reads <code>HOME</code> and <code>EDITOR</code> via <code>getenv()</code>. Test running it normally, and then run it in a stripped environment with <code>env -i ./myenv</code> to verify your code does not crash when variables are missing.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Include <code>&lt;stdlib.h&gt;</code> and check <code>if (val != NULL)</code> before passing the pointer to <code>printf("%s", val)</code>. Running <code>env -i ./myenv</code> starts the program with an empty environment list, immediately exposing missing <code>NULL</code> checks.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.6</span>
+        <h3>Builtins vs. Standalone Binaries</h3>
+        <p>
+          Explain why <code>cd</code> cannot be implemented as an external executable stored at <code>/usr/bin/cd</code> that runs in its own process, even if that executable calls the kernel's directory-changing system call.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Each process maintains its own current working directory inside the kernel. If <code>/usr/bin/cd</code> ran in a separate child process, changing directory would only alter the child's working directory before the child exited—leaving the interactive shell's directory completely unchanged. Implementing <code>cd</code> as a shell builtin runs it inside the shell process itself.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 1a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 1c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

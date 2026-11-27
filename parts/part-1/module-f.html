@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>1f: Unix History, POSIX &amp; C Standards &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How Unix evolved from AT&T and BSD to GNU/Linux, how POSIX.1-2024 and the Single UNIX Specification define portability, and how ISO C interacts with glibc."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-1-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 1 &middot; 1f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 1 &middot; Module 1f</p>
+        <h1>Unix History, POSIX &amp; C Standards</h1>
+        <p>
+          Why Unix fragmented into AT&amp;T, BSD, and GNU/Linux branches, how POSIX standardizes source-level portability, and how to separate ISO C guarantees from POSIX and GNU extensions.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 1 modules">
+          <a href="module-a.html" data-module-id="part-1-a">1a</a>
+          <a href="module-b.html" data-module-id="part-1-b">1b</a>
+          <a href="module-c.html" data-module-id="part-1-c">1c</a>
+          <a href="module-d.html" data-module-id="part-1-d">1d</a>
+          <a href="module-e.html" data-module-id="part-1-e">1e</a>
+          <a href="module-f.html" class="active" data-module-id="part-1-f">1f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Linux headers often look like a patchwork of conditional macros and competing functions. That complexity is the direct scar tissue of fifty years of parallel Unix evolution: two major historical lineages (AT&amp;T and BSD) diverged, commercial vendors added custom APIs, GNU built an independent userland around a brand-new Linux kernel, and standards committees stepped in to guarantee that portable C source compiles cleanly across all of them.
+        </p>
+      </div>
+
+      <h2>From Bell Labs to GNU/Linux</h2>
+      <p>
+        In 1969 at AT&amp;T Bell Labs, Ken Thompson wrote the first UNIX kernel in assembly language alongside a stripped-down compiler for B. Between 1971 and 1973, Dennis Ritchie designed <strong>C</strong>, and together they rewrote the UNIX kernel in C—making an operating system portable across distinct hardware architectures for the first time.
+      </p>
+      <p>
+        Early Bell Labs releases (<em>Research Editions</em> V1, V2, and onward) were licensed to universities. Two distinct forks quickly reshaped the ecosystem:
+      </p>
+      <ul>
+        <li><strong>AT&amp;T Commercial Line:</strong> Following AT&amp;T's 1982 breakup, AT&amp;T commercialized UNIX as <em>System V</em> (later SVR4).</li>
+        <li><strong>UC Berkeley (BSD):</strong> Starting from V4, Berkeley added networking, virtual memory, and shells under 1BSD through 4.3BSD—ultimately shedding all AT&amp;T code and inspiring FreeBSD, NetBSD, and OpenBSD.</li>
+        <li><strong>FSF and GNU (1983):</strong> Richard Stallman launched the Free Software Foundation and GNU Project to create a completely free Unix-compatible userland (compilers, editors, libraries, debuggers) while developing the Hurd kernel.</li>
+        <li><strong>Linux (1991):</strong> Inspired by Andrew Tanenbaum's teaching OS Minix, Linus Torvalds wrote a fresh Unix-like kernel from scratch for Intel 386 machines and paired it with the GNU toolchain and C library to form GNU/Linux.</li>
+      </ul>
+
+      <h2>POSIX and the Single UNIX Specification</h2>
+      <p>
+        With dozens of diverging Unix flavors in circulation, writing portable code required a shared contract. The IEEE developed <strong>POSIX</strong> (<em>Portable Operating System Interface</em>, formally IEEE Std 1003), while The Open Group consolidated portability guides (beginning with Spec 1170) into the <strong>Single UNIX Specification (SUS)</strong>.
+      </p>
+      <p>
+        Today, <strong>POSIX.1-2024</strong> (Open Group Base Specifications Issue 8) unifies POSIX.1 and SUSv4 into a single source-level portability standard organized into four volumes:
+      </p>
+      <ul>
+        <li><strong>Base Definitions:</strong> Core terminology, utility syntax conventions, and C header definitions.</li>
+        <li><strong>System Interfaces:</strong> C-language system call and library service contracts, error handling, and recovery rules.</li>
+        <li><strong>Shell and Utilities:</strong> Standard command interpreter behavior and user utilities (such as <code>grep</code>, <code>awk</code>, and <code>sed</code>).</li>
+        <li><strong>Rationale:</strong> Historical context explaining why committee decisions were made.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          POSIX guarantees <em>source-code</em> portability, not binary portability—and intentionally leaves graphics APIs, databases, and record-oriented I/O out of scope. Linux and FreeBSD are mostly POSIX-compliant rather than formally branded, meaning you must check <code>CONFORMING TO</code> / <code>STANDARDS</code> in man pages whenever portability matters.
+        </p>
+      </div>
+
+      <h2>ISO C Standards and GNU <code>glibc</code></h2>
+      <p>
+        POSIX defines its interfaces in C—POSIX.1-2024 builds directly on <strong>ISO C17</strong> (ISO/IEC 9899:2018), while the C language itself has progressed through ANSI/C90, C99, C11, C17, and C23. Meanwhile, Linux distributions pair the kernel with the <strong>GNU C Library (<code>glibc</code>)</strong>, which implements ISO C, POSIX interfaces, and many GNU-specific extensions.
+      </p>
+      <p>
+        Because <code>gcc</code> enables GNU extensions by default, passing strict standard flags lets you test whether your code relies on ISO C alone or depends on POSIX/GNU additions:
+      </p>
+
+      <pre><code>$ gcc -ansi hello.c -o hello       # Strict ANSI / C90 mode
+$ gcc -std=c11 hello.c -o hello    # Strict ISO C11 mode (no POSIX/GNU extensions)
+$ gcc -std=c11 -D_POSIX_C_SOURCE=200809L app.c -o app  # ISO C11 + POSIX.1-2008</code></pre>
+
+      <p>
+        Mastering Linux system programming means keeping three layers distinct in your head: what <strong>ISO C</strong> guarantees everywhere, what <strong>POSIX</strong> guarantees across Unix-like systems, and what <strong>Linux/glibc</strong> provides natively. Running <code>man 7 standards</code> summarizes every conformance tag used across your local manual pages.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.16</span>
+        <h3>Auditing Conformance Layers in Man Pages</h3>
+        <p>
+          Inspect the <code>STANDARDS</code> (or <code>CONFORMING TO</code>) section of the manual pages for <code>printf(3)</code>, <code>getpid(2)</code>, and <code>gettid(2)</code>, as well as <code>man 7 standards</code>. Which layer—ISO C, POSIX, or Linux-specific—defines each function?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>printf(3)</code> conforms to <strong>ISO C</strong> (and POSIX). <code>getpid(2)</code> conforms to <strong>POSIX.1</strong> (it is not part of ISO C). <code>gettid(2)</code> is <strong>Linux-specific</strong> and should not be assumed portable to BSD or macOS.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.17</span>
+        <h3>Testing Standard Isolation with <code>gcc -std=c11</code></h3>
+        <p>
+          Take the <code>getpid()</code> program from Module 1d and compile it with <code>gcc -std=c11 -Wall -Wextra pid.c</code>, then compile it again adding <code>-D_POSIX_C_SOURCE=200809L</code>. Why does strict <code>-std=c11</code> warn or error on POSIX-only declarations until a POSIX feature test macro is supplied?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Under strict <code>-std=c11</code>, glibc suppresses non-ISO-C symbols so user code can legally use identifiers like <code>getpid</code> or <code>fdopen</code> without namespace collisions. Defining <code>_POSIX_C_SOURCE=200809L</code> (or using default <code>-std=gnu11</code>) explicitly opts into the POSIX.1-2008 surface in headers such as <code>&lt;unistd.h&gt;</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 1e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../../index.html" data-next-link>Course Index &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

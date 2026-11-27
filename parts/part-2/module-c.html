@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>2c: Error Handling: errno, perror &amp; Library Conventions &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How Linux syscalls report failures via errno, critical rules for reading errno safely, diagnosing errors with switch, perror, and strerror, and the 4 library error models."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-2-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 2 &middot; 2c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 2 &middot; Module 2c</p>
+        <h1>Error Handling: <code>errno</code>, <code>perror</code> &amp; Library Conventions</h1>
+        <p>
+          How the Linux kernel and C wrappers report failures, strict rules to avoid clobbering <code>errno</code>, diagnostic helpers like <code>perror()</code> and <code>strerror()</code>, and the four error patterns used across C libraries.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 2 modules">
+          <a href="module-a.html" data-module-id="part-2-a">2a</a>
+          <a href="module-b.html" data-module-id="part-2-b">2b</a>
+          <a href="module-c.html" class="active" data-module-id="part-2-c">2c</a>
+          <a href="module-d.html" data-module-id="part-2-d">2d</a>
+          <a href="module-e.html" data-module-id="part-2-e">2e</a>
+          <a href="module-f.html" data-module-id="part-2-f">2f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          C has no exceptions—a failed system call simply returns a sentinel value and leaves the caller responsible for checking it. If a program ignores a failed <code>read()</code> or <code>gethostname()</code>, it silently operates on uninitialized buffers or missing data; robust system software treats every return value as untrusted until verified.
+        </p>
+      </div>
+
+      <h2>How System Calls Report Failures</h2>
+      <p>
+        On raw transition back from kernel mode, most Linux system calls indicate failure by returning a negative integer whose magnitude identifies the error (for example, <code>-2</code> for missing file). The <code>glibc</code> wrapper intercepts that negative value, stores its positive magnitude into <code>errno</code> (declared in <code>&lt;errno.h&gt;</code>), and returns <code>-1</code> to your program.
+      </p>
+      <p>
+        The <code>ERRORS</code> section of any Section 2 man page lists the symbolic error constants that call can produce (<code>ENOENT</code>, <code>EPERM</code>, <code>EINTR</code>, <code>EFAULT</code>, etc.). Always match against symbolic names—never hardcode raw integers. (If installed, <code>errno -l</code> from <code>moreutils</code> lists every symbolic name and description.)
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Follow three ironclad rules when working with <code>errno</code>:
+          <br />1. <strong>Never manually declare <code>extern int errno;</code></strong>—include <code>&lt;errno.h&gt;</code> instead (modern <code>glibc</code> defines <code>errno</code> as a thread-local macro, so a manual declaration hides the real variable).
+          <br />2. <strong>Read or save <code>errno</code> immediately</strong> after a failure; any subsequent library or system call (even <code>printf()</code>) can overwrite it.
+          <br />3. <strong>Check the return value first</strong>; successful calls do not reset <code>errno</code> to zero.
+        </p>
+      </div>
+
+      <h2>Handling Specific Errors: Worked Example with <code>gethostname()</code></h2>
+      <p>
+        Consider <code>int gethostname(char *name, size_t len);</code> from <code>&lt;unistd.h&gt;</code>, where <code>size_t</code> is POSIX's standard unsigned type for object sizes. The <code>gethostname(2)</code> man page documents three possible errors: <code>EFAULT</code> (bad pointer), <code>EINVAL</code> (invalid length), and <code>ENAMETOOLONG</code> (buffer smaller than the hostname).
+      </p>
+      <p>
+        POSIX.1-2024 also warns of a subtle edge case: if truncation occurs on some implementations without returning an error, whether the buffer remains NUL-terminated is unspecified. Inspecting <code>errno</code> explicitly lets your code branch on each failure mode:
+      </p>
+
+      <pre><code>#include &lt;errno.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void) {
+    char host[4];
+    if (gethostname(host, sizeof(host) - 1) == -1) {
+        switch (errno) {
+            case EFAULT:
+                fprintf(stderr, "Invalid buffer address\n");
+                break;
+            case EINVAL:
+                fprintf(stderr, "Invalid buffer length\n");
+                break;
+            case ENAMETOOLONG:
+                fprintf(stderr, "Buffer too small for hostname\n");
+                break;
+            default:
+                perror("gethostname");
+        }
+        return 1;
+    }
+    host[sizeof(host) - 1] = '\0';
+    printf("Host: %s\n", host);
+    return 0;
+}</code></pre>
+
+      <h2>Quick Diagnostics: <code>perror()</code> and <code>strerror()</code></h2>
+      <p>
+        When you do not need distinct recovery logic per error code, two locale-aware C library helpers convert <code>errno</code> into human-readable text:
+      </p>
+      <ul>
+        <li><strong><code>void perror(const char *s);</code></strong> (<code>&lt;stdio.h&gt;</code>): Prints your prefix <code>s</code>, a colon, the message for the current <code>errno</code>, and a newline straight to <code>stderr</code>. Call it immediately before anything else touches <code>errno</code>.</li>
+        <li><strong><code>char *strerror(int errnum);</code></strong> (<code>&lt;string.h&gt;</code>): Returns a pointer to the descriptive error string for <code>errnum</code> so you can format custom messages with <code>fprintf()</code>.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Standard <code>strerror()</code> is <strong>not thread-safe</strong> because implementations may return a pointer to a shared static buffer. In multithreaded code, use POSIX-standard <code>strerror_r()</code> or <code>strerror_l()</code> (documented on <code>man 3 strerror</code>).
+        </p>
+      </div>
+
+      <h2>Four Error Conventions Across C Libraries</h2>
+      <p>
+        Unlike system calls, Section 3 library functions do not follow a single uniform error convention. Always check the <code>RETURN VALUE</code> section of the function's man page to see which of the four patterns applies:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Convention</th>
+            <th>Failure Signal</th>
+            <th>Uses <code>errno</code>?</th>
+            <th>Representative Functions</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Syscall-style</td>
+            <td>Returns <code>-1</code></td>
+            <td>Yes</td>
+            <td><code>read()</code>, <code>write()</code>, <code>gethostname()</code></td>
+          </tr>
+          <tr>
+            <td>Pointer-returning</td>
+            <td>Returns <code>NULL</code></td>
+            <td>Yes</td>
+            <td><code>malloc()</code> (sets <code>ENOMEM</code>)</td>
+          </tr>
+          <tr>
+            <td>Stream / sentinel</td>
+            <td>Returns <code>EOF</code></td>
+            <td>Usually no (use <code>ferror()</code>)</td>
+            <td><code>fgetc()</code>, <code>getc()</code></td>
+          </tr>
+          <tr>
+            <td>POSIX Threads (<code>pthreads</code>)</td>
+            <td>Returns positive error code</td>
+            <td>No (returns code directly)</td>
+            <td><code>pthread_create()</code>, <code>pthread_mutex_lock()</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.5</span>
+        <h3>Catching Subtle <code>errno</code> Clobbering</h3>
+        <p>
+          Consider the following buggy error check after a failed call:
+          <br /><code>if (gethostname(buf, len) == -1) { fprintf(stderr, "call failed\n"); perror("detail"); }</code>
+          <br />Why might <code>perror("detail")</code> print <code>Success</code> or an unrelated error instead of the failure from <code>gethostname()</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Calling <code>fprintf()</code> invokes library/syscall I/O machinery that can modify <code>errno</code> before <code>perror()</code> executes. Always either save <code>int saved = errno;</code> immediately on failure or call <code>perror()</code> as the very first statement inside the error branch.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.6</span>
+        <h3>Comparing <code>perror()</code> vs. <code>switch (errno)</code></h3>
+        <p>
+          Suppose a daemon attempts to open a lockfile and wants to retry on <code>EINTR</code>, treat <code>EEXIST</code> as "already running," and abort on <code>EACCES</code>. Explain why calling <code>perror()</code> alone cannot satisfy this requirement, and how you would combine <code>switch (errno)</code> with <code>strerror_r()</code> or <code>perror()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>perror()</code> only formats and prints a message—it offers no programmatic branching on the underlying error cause. You should inspect <code>errno</code> in a <code>switch</code> or <code>if/else</code> chain immediately after the failed call to choose between retrying, exiting cleanly, or logging an error via <code>perror()</code>/<code>strerror_r()</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 2b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 2d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

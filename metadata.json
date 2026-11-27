@@ -1,0 +1,6 @@
+{
+  "name": "System Programming in Linux",
+  "description": "A personal text-based course on Linux system programming modeled after Full Stack Open, covering system calls, file I/O, processes, signals, IPC, concurrency, and sockets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

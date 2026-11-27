@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>2a: Object Libraries, Shared Objects &amp; glibc &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How static archives (.a) and shared ELF objects (.so) package reusable code, why dynamic linking saves RAM and improves security, and how to inspect binaries with ar, nm, readelf, and ldd."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-2-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 2 &middot; 2a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 2 &middot; Module 2a</p>
+        <h1>Object Libraries, Shared Objects &amp; <code>glibc</code></h1>
+        <p>
+          How Linux keeps the kernel minimal by packaging rich user-space routines into static archives and shared ELF libraries, and how binary inspection tools reveal what a program links against.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 2 modules">
+          <a href="module-a.html" class="active" data-module-id="part-2-a">2a</a>
+          <a href="module-b.html" data-module-id="part-2-b">2b</a>
+          <a href="module-c.html" data-module-id="part-2-c">2c</a>
+          <a href="module-d.html" data-module-id="part-2-d">2d</a>
+          <a href="module-e.html" data-module-id="part-2-e">2e</a>
+          <a href="module-f.html" data-module-id="part-2-f">2f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Unix keeps its kernel deliberately small—providing one raw block-level <code>read()</code> primitive instead of separate syscalls for characters, lines, and formatted numbers. To bridge that gap without duplicating utility code into every executable on disk, Linux bundles compiled functions into <strong>object libraries</strong> that binaries either embed at build time or share in memory at runtime.
+        </p>
+      </div>
+
+      <h2>Object Libraries and System Libraries</h2>
+      <p>
+        Copying helper source files from project to project quickly creates maintenance debt when a bug fix has to be tracked across dozens of directories. An <strong>object library</strong> solves this by archiving precompiled object modules (<code>.o</code> files) together with a symbol index table mapping function names to byte offsets.
+      </p>
+      <p>
+        Unlike executables, libraries have no <code>main()</code> entry point and cannot be launched directly; callers include a matching header file for declarations and link against the library.
+      </p>
+      <ul>
+        <li><strong>Pure user-space routines:</strong> String, sorting, and math helpers (e.g., <code>strlen()</code>) run completely in user mode with zero kernel transitions.</li>
+        <li><strong>Kernel-backed system libraries:</strong> Higher-level interfaces (like <code>printf()</code>, terminal control in <code>&lt;termios.h&gt;</code>, or POSIX threads) sit in user space and invoke kernel system calls underneath.</li>
+      </ul>
+
+      <h2>Static Archives vs. Shared Objects</h2>
+      <p>
+        Linux supports two fundamentally different library mechanisms, each trading binary self-containment against memory efficiency and updateability:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Property</th>
+            <th>Static Library (<code>.a</code>)</th>
+            <th>Shared Library (<code>.so</code>)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Naming convention</td>
+            <td>Archive suffix (<code>libc.a</code>, <code>libm.a</code>)</td>
+            <td>Shared object + version (<code>libc.so.6</code>)</td>
+          </tr>
+          <tr>
+            <td>When linking occurs</td>
+            <td>Build time via static linker (<code>ld</code>)</td>
+            <td>Load / runtime via dynamic linker (<code>ld-linux.so</code>)</td>
+          </tr>
+          <tr>
+            <td>Executable footprint</td>
+            <td>Larger (copies referenced routines in)</td>
+            <td>Smaller (stores symbolic references)</td>
+          </tr>
+          <tr>
+            <td>RAM &amp; patching</td>
+            <td>Private copy per binary; requires rebuild</td>
+            <td>Single shared code pages; drop-in security fixes</td>
+          </tr>
+          <tr>
+            <td>Address randomization</td>
+            <td>Only stack/heap move; fixed code addresses</td>
+            <td>Kernel randomizes library base addresses (ASLR)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        When building a statically linked binary, the link editor (<code>ld</code>) copies only the referenced object modules out of the <code>.a</code> archive into the final executable. Because everything is baked in, statically linked binaries run reliably even on minimal hosts missing specific shared libraries.
+      </p>
+      <p>
+        By contrast, dynamically linked <strong>ELF</strong> (<em>Executable and Linking Format</em>, which superseded legacy <code>a.out</code> and COFF) executables record unresolved dynamic symbols and rely on <code>ld-linux.so</code> at runtime to map <code>.so</code> files into memory and bind symbols lazily on first call.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Although shared libraries are sometimes called "dynamically linked libraries," Unix <code>.so</code> shared objects differ internally from Microsoft Windows DLLs. Use the term <em>shared library</em> on Linux to stay unambiguous.
+        </p>
+      </div>
+
+      <h2>Inspecting Libraries and Dependencies</h2>
+      <p>
+        Linux ships a suite of binary utilities for peering inside archives, ELF objects, and linked executables without needing source code:
+      </p>
+
+      <pre><code>$ ar t /usr/lib/x86_64-linux-gnu/libc.a      # List object members in a static archive
+$ objdump -a libcustom.a                      # Show archive member headers
+$ nm -j -D /lib/x86_64-linux-gnu/libc.so.6    # List dynamic symbols in a shared library
+$ readelf -s ./myprogram                      # Inspect ELF symbol tables (.dynsym / .symtab)
+$ ldd /bin/ls                                 # Print shared libraries required at runtime</code></pre>
+
+      <p>
+        Running <code>ldd</code> on even a tiny C executable typically displays three entries: the GNU C Library (<code>libc.so.6</code>), the dynamic linker itself (such as <code>ld-linux-x86-64.so.2</code>), and <code>linux-vdso.so.1</code> (a kernel-mapped virtual shared object used to accelerate select read-only system calls). For raw byte-level inspection, <code>hexdump</code> and <code>od</code> dump raw bytes in hex, octal, or ASCII.
+      </p>
+
+      <h2>The GNU C Library (<code>glibc</code>)</h2>
+      <p>
+        On GNU/Linux distributions, the C Standard Library is implemented by <strong><code>glibc</code></strong> (<code>libc.so.6</code>). Most distributions set the execute bit on <code>libc.so.6</code> itself so running it directly prints build metadata and version information.
+      </p>
+      <p>
+        When a program needs to adapt behavior at runtime based on the host's installed <code>glibc</code> release, it can query <code>gnu_get_libc_version()</code> from <code>&lt;gnu/libc-version.h&gt;</code>:
+      </p>
+
+      <pre><code>#include &lt;gnu/libc-version.h&gt;
+#include &lt;stdio.h&gt;
+
+int main(void) {
+    printf("glibc version: %s\n", gnu_get_libc_version());
+    return 0;
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.1</span>
+        <h3>Auditing Shared Library Dependencies Across <code>/usr/bin</code></h3>
+        <p>
+          Explore the binaries installed in <code>/usr/bin</code> on your Linux machine by running <code>ldd</code> across multiple executables (for instance using a shell loop or <code>xargs</code>, filtering out non-ELF scripts). Which shared libraries appear almost everywhere, and which binaries link against the largest number of distinct <code>.so</code> files?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Run a quick shell pipeline such as:
+            <br /><code>for f in /usr/bin/*; do ldd "$f" 2&gt;/dev/null | awk -v bin="$f" '/=&gt;/ {print $1}'; done | sort | uniq -c | sort -nr | head</code>
+            <br />You will find <code>libc.so.6</code> on virtually every dynamically linked C/C++ binary, followed closely by libraries like <code>libm.so.6</code>, <code>libz.so.1</code>, or <code>libselinux.so.1</code> depending on your distribution. To count libraries per executable, replace the inner print with <code>wc -l</code> per file.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.2</span>
+        <h3>Inspecting Unbound Symbols Before Runtime</h3>
+        <p>
+          Compile a small C program calling <code>printf()</code> and <code>gnu_get_libc_version()</code>, then inspect its dynamic symbol table with <code>readelf -s ./a.out</code>. Why do entries like <code>printf</code> show an address value of <code>0000000000000000</code> and section index <code>UND</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>UND</code> stands for <em>undefined</em> at link time. Because the binary is dynamically linked against <code>libc.so.6</code>, the static link editor leaves the symbol address as zero; the dynamic linker (<code>ld-linux.so</code>) resolves those entries to the actual virtual addresses inside the mapped shared library when the program executes.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-1/module-f.html" data-prev-link>&larr; Prev: 1f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 2b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

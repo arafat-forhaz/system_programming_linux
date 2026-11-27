@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>1e: Navigating Linux Documentation (man, info, &amp; Pagers) &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Using local man pages, the 8 manual sections, synopsis syntax, ERRORS and RETURN VALUE, searching with apropos, GNU info, and shell help."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-1-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 1 &middot; 1e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 1 &middot; Module 1e</p>
+        <h1>Navigating Linux Documentation (<code>man</code>, <code>info</code>, &amp; Pagers)</h1>
+        <p>
+          Why local manual pages beat web search for systems work, how the eight manual sections and page subsections are organized, how to decode synopsis syntax, and how to search with <code>apropos</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 1 modules">
+          <a href="module-a.html" data-module-id="part-1-a">1a</a>
+          <a href="module-b.html" data-module-id="part-1-b">1b</a>
+          <a href="module-c.html" data-module-id="part-1-c">1c</a>
+          <a href="module-d.html" data-module-id="part-1-d">1d</a>
+          <a href="module-e.html" class="active" data-module-id="part-1-e">1e</a>
+          <a href="module-f.html" data-module-id="part-1-f">1f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          System calls, header requirements, and <code>errno</code> codes vary subtly across kernel releases and C library versions. Random snippets found online often document a different OS or an outdated ABI, whereas the <em>local</em> manual pages installed alongside your kernel and glibc always describe the exact interfaces present on your machine—and remain available completely offline.
+        </p>
+      </div>
+
+      <h2>The Unix Manual and Its Eight Sections</h2>
+      <p>
+        Dating back to the 1971 <em>UNIX Programmer's Manual</em>, Linux systems ship a comprehensive local reference accessible via <code>man</code>. The manual is partitioned into eight numbered volumes (plus optional subsections like <code>7posix</code> or <code>3posix</code> when POSIX documentation packages are installed).
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Section</th>
+            <th>Topic</th>
+            <th>Examples</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>1</code></td>
+            <td>User commands &amp; shell utilities</td>
+            <td><code>man 1 ls</code>, <code>man 1 write</code></td>
+          </tr>
+          <tr>
+            <td><code>2</code></td>
+            <td>System calls (kernel entry points)</td>
+            <td><code>man 2 read</code>, <code>man 2 write</code></td>
+          </tr>
+          <tr>
+            <td><code>3</code></td>
+            <td>Library functions (<code>libc</code>, etc.)</td>
+            <td><code>man 3 printf</code>, <code>man 3 scanf</code></td>
+          </tr>
+          <tr>
+            <td><code>4</code></td>
+            <td>Special files &amp; device interfaces (<code>/dev</code>)</td>
+            <td><code>man 4 null</code>, <code>man 4 tty</code></td>
+          </tr>
+          <tr>
+            <td><code>5</code></td>
+            <td>File formats &amp; configuration conventions</td>
+            <td><code>man 5 passwd</code>, <code>man 5 proc</code></td>
+          </tr>
+          <tr>
+            <td><code>6</code></td>
+            <td>Games &amp; amusements</td>
+            <td>&mdash;</td>
+          </tr>
+          <tr>
+            <td><code>7</code></td>
+            <td>Miscellaneous, standards, &amp; macros</td>
+            <td><code>man 7 standards</code>, <code>man stdio.h</code></td>
+          </tr>
+          <tr>
+            <td><code>8</code></td>
+            <td>System administration commands</td>
+            <td><code>man 8 mount</code>, <code>man 8 useradd</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Specifying the section number matters whenever a command and a system call share a name: running <code>man write</code> defaults to Section 1 (the terminal chat utility), whereas <code>man 2 write</code> opens the kernel system call.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Avoid confusing <em>sections of the manual</em> (volumes 1 through 8) with <em>sections of a man page</em> (named headings like <code>NAME</code>, <code>SYNOPSIS</code>, and <code>ERRORS</code> inside a single page). POSIX-conforming development environments also provide header pages such as <code>man stdio.h</code> (typically in Section <code>7posix</code> or <code>0p</code>).
+        </p>
+      </div>
+
+      <h2>Anatomy of a Man Page and Synopsis Syntax</h2>
+      <p>
+        Each manual page organizes details under standard uppercase headings. When inspecting a C function or system call, prioritize these headings first:
+      </p>
+      <ul>
+        <li><strong><code>NAME</code>:</strong> Entry name(s) and a one-line summary (sometimes grouping related commands, e.g., <code>man view</code> opens <code>vim(1)</code>).</li>
+        <li><strong><code>SYNOPSIS</code>:</strong> Exact header files, feature test macro prerequisites, and function prototypes or command syntax.</li>
+        <li><strong><code>DESCRIPTION</code>:</strong> Detailed behavior, flags, and edge cases.</li>
+        <li><strong><code>RETURN VALUE</code> &amp; <code>ERRORS</code>:</strong> Crucial for C callers—specifies success/failure return values and every <code>errno</code> constant the call can set.</li>
+        <li><strong><code>CONFORMING TO</code> / <code>STANDARDS</code> &amp; <code>SEE ALSO</code>:</strong> Portability status (ISO C, POSIX.1, Linux-specific) and cross-referenced calls.</li>
+      </ul>
+
+      <h3>Decoding Command Synopsis Punctuation</h3>
+      <p>
+        Command synopses use compact notation to express valid argument combinations:
+      </p>
+      <ul>
+        <li><code>[ ... ]</code> &mdash; Optional element (omit or include; grouped letters like <code>[-aHv]</code> can combine freely).</li>
+        <li><code>a | b</code> &mdash; Mutual exclusion (choose at most one alternative).</li>
+        <li><code>&lt;placeholder&gt;</code> &mdash; User-supplied value; unbracketed items like <code>&lt;command&gt;</code> are mandatory.</li>
+        <li><code>...</code> &mdash; Repeatable item (one or more occurrences).</li>
+      </ul>
+
+      <h2>Navigating Pagers and Searching with <code>apropos</code></h2>
+      <p>
+        <code>man</code> decompresses pages and pipes them into a <strong>pager</strong>—usually <code>less</code> (configurable via the <code>PAGER</code> environment variable). Essential <code>less</code> keystrokes save constant scrolling:
+      </p>
+      <ul>
+        <li><code>Space</code> / <code>f</code> &mdash; Advance one screen; <code>b</code> &mdash; move back one screen; <code>q</code> &mdash; quit.</li>
+        <li><code>NG</code> / <code>G</code> &mdash; Jump to line <code>N</code> or the bottom of the page.</li>
+        <li><code>/term</code> / <code>?term</code> &mdash; Search forward or backward (<code>n</code> repeats in the same direction, <code>N</code> reverses).</li>
+      </ul>
+
+      <p>
+        When you know <em>what</em> task you need to accomplish but not the function name, search the manual's one-line <code>NAME</code> summaries using <code>man -k</code> (equivalent to <code>apropos</code>). For brute-force full-text searches across entire pages, use <code>man -K</code> narrowed to a specific section.
+      </p>
+
+      <pre><code>$ apropos -s2,3 file        # Match "file" substring in Sections 2 and 3
+$ apropos -e file           # Match exact whole word "file"
+$ apropos -a convert case   # Require ALL terms in the short description</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <code>apropos</code> flag behavior differs slightly across distributions (for example, Ubuntu's <code>-s3</code> automatically includes <code>3posix</code>, whereas other setups require explicit section lists). Check <code>man 1 apropos</code> on your host to confirm exact flags.
+        </p>
+      </div>
+
+      <h2>Other Local Documentation Sources</h2>
+      <ul>
+        <li><strong>GNU <code>info</code>:</strong> Texinfo hypertext manuals that often hold richer tutorials than man pages (e.g., <code>info ls</code>, or <code>info ls | less</code> to read with familiar pager keys; falls back to <code>man</code> if no info node exists).</li>
+        <li><strong><code>--help</code> &amp; <code>bash</code> builtins:</strong> Most GNU utilities support <code>--help</code>; shell builtins like <code>pwd</code> or <code>cd</code> are documented directly via <code>help pwd</code> inside <code>bash</code>.</li>
+        <li><strong>Package docs &amp; glibc manual:</strong> Local documentation trees in <code>/usr/share/doc/</code> and the downloadable <em>GNU C Library Reference Manual</em> cover library internals thoroughly.</li>
+      </ul>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.13</span>
+        <h3>Finding Package Authorship via <code>man</code></h3>
+        <p>
+          Use your local manual pages to identify the original author and primary maintainer(s) of the <code>bash</code> shell, and note which section of the man page records that information.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Run <code>man 1 bash</code>, then press <code>/AUTHORS</code> (or jump to the end with <code>G</code> and scroll up) to inspect the <code>AUTHORS</code> section. It credits Brian Fox (original author for the FSF) and Chet Ramey (long-time maintainer).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.14</span>
+        <h3>Discovering Required Headers from <code>SYNOPSIS</code></h3>
+        <p>
+          Consult Section 2 of the manual to list <em>all</em> header files required by POSIX/Linux to call each of the following functions cleanly: (a) <code>_exit()</code>, (b) <code>setuid()</code>, and (c) <code>fstat()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Run <code>man 2 _exit</code>, <code>man 2 setuid</code>, and <code>man 2 fstat</code> and read their <code>SYNOPSIS</code> blocks carefully:
+            <br />(a) <code>_exit()</code>: <code>&lt;unistd.h&gt;</code>.
+            <br />(b) <code>setuid()</code>: <code>&lt;unistd.h&gt;</code> (and older/BSD compatibility notes sometimes mention <code>&lt;sys/types.h&gt;</code> for <code>uid_t</code>).
+            <br />(c) <code>fstat()</code>: <code>&lt;sys/stat.h&gt;</code> (along with <code>&lt;sys/types.h&gt;</code> and <code>&lt;unistd.h&gt;</code> on older systems; POSIX.1 specifies <code>&lt;sys/stat.h&gt;</code>).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.15</span>
+        <h3>Targeted Keyword Discovery with <code>apropos</code></h3>
+        <p>
+          Suppose you want to find C library or system call functions that compare strings without case sensitivity, excluding unrelated user commands in Section 1. Construct an <code>apropos</code> command that restricts results to Sections 2 and 3 and requires multiple keywords.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Try <code>apropos -s 2,3 -a compare ignoring case</code> (or <code>man -k -s 2,3 strcase</code>). Requiring all keywords in Sections 2 and 3 surfaces <code>strcasecmp(3)</code> and <code>strncasecmp(3)</code> immediately without noise from Section 1 utilities.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 1d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 1f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

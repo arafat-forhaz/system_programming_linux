@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>2e: Command-Line Arguments, environ &amp; Program Names &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How the shell splits command lines into argc and argv, reading inherited environment variables safely with getenv() and environ, validating usage, and extracting base program names."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-2-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 2 &middot; 2e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 2 &middot; Module 2e</p>
+        <h1>Command-Line Arguments, <code>environ</code> &amp; Program Names</h1>
+        <p>
+          How the shell tokenizes commands into <code>argc</code> and <code>argv</code>, how programs inspect inherited environment variables safely, and how to validate usage errors and strip directory prefixes from <code>argv[0]</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 2 modules">
+          <a href="module-a.html" data-module-id="part-2-a">2a</a>
+          <a href="module-b.html" data-module-id="part-2-b">2b</a>
+          <a href="module-c.html" data-module-id="part-2-c">2c</a>
+          <a href="module-d.html" data-module-id="part-2-d">2d</a>
+          <a href="module-e.html" class="active" data-module-id="part-2-e">2e</a>
+          <a href="module-f.html" data-module-id="part-2-f">2f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A Linux executable never sees the raw string you typed at the shell prompt. Before your process starts, the shell expands quotes, globs, and variables, strips I/O redirections, and asks the kernel to hand <code>main()</code> two clean data structures: a <code>NULL</code>-terminated array of argument strings (<code>argv</code>) and a parallel array of <code>KEY=VALUE</code> environment strings (<code>environ</code>).
+        </p>
+      </div>
+
+      <h2>From Shell Words to <code>argc</code> and <code>argv</code></h2>
+      <p>
+        In a <strong>simple command</strong>, spaces or tabs split the line into words while a newline terminates the command. Single quotes or backslashes let embedded whitespace stay inside a single argument word, and shell redirection operators are consumed before execution—so <code>ls dir1 dir2 &gt; listing dir3</code> passes only <code>ls</code>, <code>dir1</code>, <code>dir2</code>, and <code>dir3</code> to the program.
+      </p>
+      <p>
+        To read those words, declare <code>main()</code> with its standard two-parameter signature (<code>argc</code> and <code>argv</code> are conventional names, though any valid identifiers work):
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+
+int main(int argc, char *argv[]) {
+    printf("Invoked as: %s\n", argv[0]);
+    for (int i = 1; i &lt; argc; i++) {
+        printf("arg %d: %s\n", i, argv[i]);
+    }
+    return 0;
+}</code></pre>
+
+      <p>
+        Under POSIX, <code>argc</code> is at least <code>1</code> because <code>argv[0]</code> holds the program invocation name, arguments occupy <code>argv[1]</code> through <code>argv[argc - 1]</code>, and <code>argv[argc]</code> is guaranteed to be a <code>NULL</code> pointer—allowing <code>while (argv[i] != NULL)</code> or pointer-walking loops without consulting <code>argc</code>.
+      </p>
+
+      <h2>Accessing Inherited Environment Variables</h2>
+      <p>
+        Every process inherits an unordered list of <code>NAME=VALUE</code> strings from its parent. C programs can inspect this environment in three ways, with clear trade-offs:
+      </p>
+
+      <h3>1. Targeted Lookups with <code>getenv()</code></h3>
+      <p>
+        Declared in <code>&lt;stdlib.h&gt;</code> as <code>char *getenv(const char *name);</code>, this function searches the environment for <code>name</code> and returns a pointer to its value string—or <code>NULL</code> if absent. Store the result in a <code>char *</code> variable, never in a fixed local <code>char buf[256]</code> array (arrays cannot be assigned to).
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+
+int main(void) {
+    const char *home = getenv("HOME");
+    if (home == NULL) {
+        fprintf(stderr, "HOME is not set\n");
+        return 1;
+    }
+    printf("HOME=%s\n", home);
+    return 0;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Never modify the string returned by <code>getenv()</code>—it may point directly into the live environment table. Furthermore, POSIX.1-2024 permits implementations to store the returned value in static memory overwritten by the next <code>getenv()</code> call. If you need multiple environment values simultaneously, copy each result into your own buffer (for example with <code>snprintf()</code>) before calling <code>getenv()</code> again.
+        </p>
+      </div>
+
+      <h3>2. Iterating Everything with <code>extern char **environ</code></h3>
+      <p>
+        When a program needs the entire environment (like <code>printenv</code>), it declares <code>extern char **environ;</code> and walks the <code>NULL</code>-terminated pointer array:
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+
+extern char **environ;
+
+int main(void) {
+    for (char **envp = environ; *envp != NULL; envp++) {
+        printf("%s\n", *envp);
+    }
+    return 0;
+}</code></pre>
+
+      <p>
+        Scanning <code>environ</code> manually for a single variable takes linear time proportional to the total number of characters across all environment strings, making <code>getenv()</code> far cleaner and faster for lookups.
+      </p>
+
+      <h3>3. Avoiding the Non-Standard <code>envp</code> Third Parameter</h3>
+      <p>
+        Many compilers accept <code>int main(int argc, char *argv[], char *envp[])</code>, but POSIX.1-2024 does <strong>not</strong> standardize a three-argument <code>main()</code>. Avoid it in favor of <code>getenv()</code> or <code>extern char **environ</code>.
+      </p>
+
+      <h2>Validating Arguments &amp; Extracting the Program Name</h2>
+      <p>
+        Always verify <code>argc</code> before indexing <code>argv[1]</code>, <code>argv[2]</code>, and so on—indexing past <code>argc</code> reads <code>NULL</code> or invalid memory and crashes. On usage mismatch, write diagnostics to <code>stderr</code> via <code>fprintf(stderr, ...)</code> and exit with a nonzero status (<code>EXIT_FAILURE</code> or <code>1</code>).
+      </p>
+      <p>
+        Because users might invoke your binary via a full path such as <code>/home/alex/bin/mytool</code>, printing raw <code>argv[0]</code> clutters usage messages. Stripping leading directories cleanly uses either <code>strrchr()</code> with pointer arithmetic or GNU <code>basename()</code>:
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+
+int main(int argc, char *argv[]) {
+    const char *slash = strrchr(argv[0], '/');
+    const char *progname = (slash != NULL) ? (slash + 1) : argv[0];
+
+    if (*progname == '\0') {
+        fprintf(stderr, "Program path ends with '/'\n");
+        return 1;
+    }
+    if (argc &lt; 3) {
+        fprintf(stderr, "usage: %s input_file output_file\n", progname);
+        return 1;
+    }
+    printf("%s: %s -&gt; %s\n", progname, argv[1], argv[2]);
+    return 0;
+}</code></pre>
+
+      <p>
+        Notice how <code>slash + 1</code> uses pointer arithmetic: adding <code>n</code> to a <code>T *</code> pointer advances it by <code>n * sizeof(T)</code> bytes—so adding <code>1</code> to a <code>char *</code> steps onto the first character after the rightmost <code>'/'</code>. If you prefer <code>basename()</code>, define <code>_GNU_SOURCE</code> and include <code>&lt;string.h&gt;</code>; the POSIX version in <code>&lt;libgen.h&gt;</code> may mutate its input string and exhibits documented edge-case quirks in <code>glibc</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.9</span>
+        <h3>Zero-Local-Variable <code>argv</code> Traversal</h3>
+        <p>
+          Rewrite the argument-printing loop from earlier so that it prints every command-line argument (excluding <code>argv[0]</code>, without line numbers), uses pointer arithmetic directly on <code>argv</code>, and declares <strong>zero local variables</strong> inside <code>main()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because <code>argv</code> is a function parameter of type <code>char **</code> and ends with a <code>NULL</code> pointer sentinel, you can advance <code>argv</code> itself in a <code>while</code> loop:
+            <br /><code>while (*++argv != NULL) printf("%s\n", *argv);</code>
+            <br />Pre-incrementing <code>++argv</code> skips <code>argv[0]</code> on the first iteration and stops cleanly when <code>*argv == NULL</code>, requiring neither <code>argc</code> nor any local counter.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.10</span>
+        <h3>Printing Arguments in Reverse Order</h3>
+        <p>
+          Write a C program that prints all user-supplied command-line arguments in reverse order, one per line, excluding the program name <code>argv[0]</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Remember that the last argument sits at <code>argv[argc - 1]</code>, not <code>argv[argc]</code>. Loop downward while <code>i &gt;= 1</code>:
+            <br /><code>for (int i = argc - 1; i &gt;= 1; i--) printf("%s\n", argv[i]);</code>
+            <br />When no arguments are passed (<code>argc == 1</code>), <code>i</code> starts at <code>0</code> and the loop performs zero iterations safely.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.11</span>
+        <h3>Sorting Command-Line Words by String Length</h3>
+        <p>
+          Write a program that sorts its command-line arguments (excluding <code>argv[0]</code>) from shortest string to longest using <code>strlen()</code> and prints them one per line. Ties in length may appear in any order.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            You can sort the slice <code>argv + 1</code> of <code>argc - 1</code> elements in place using <code>qsort()</code> from <code>&lt;stdlib.h&gt;</code> with a comparator taking <code>const void *</code> pointers to <code>char *</code> elements:
+            <br /><code>const char *a = *(const char * const *)p1;</code>
+            <br /><code>size_t la = strlen(a), lb = strlen(b);</code>
+            <br />Return <code>(la &gt; lb) - (la &lt; lb)</code> to avoid signed subtraction overflow, then print <code>argv[1..argc-1]</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 2d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 2f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

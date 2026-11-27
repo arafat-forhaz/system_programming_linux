@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>2d: Portability, Feature Test Macros, Limits &amp; Locales &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Writing portable Unix C code using feature test macros, querying POSIX system limits via limits.h, sysconf(), and pathconf(), and accommodating cultural locales."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-2-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 2 &middot; 2d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 2 &middot; Module 2d</p>
+        <h1>Portability, Feature Test Macros, Limits &amp; Locales</h1>
+        <p>
+          How Linux headers support multiple Unix and C standards at once through feature test macros, how programs adapt to system-specific limits, and why cultural conventions belong in locales rather than hard-coded assumptions.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 2 modules">
+          <a href="module-a.html" data-module-id="part-2-a">2a</a>
+          <a href="module-b.html" data-module-id="part-2-b">2b</a>
+          <a href="module-c.html" data-module-id="part-2-c">2c</a>
+          <a href="module-d.html" class="active" data-module-id="part-2-d">2d</a>
+          <a href="module-e.html" data-module-id="part-2-e">2e</a>
+          <a href="module-f.html" data-module-id="part-2-f">2f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Unix grew across three distinct lineages—BSD, System V, and GNU/Linux—leaving identically named functions with subtly different behavior and system extensions that exist on one host but vanish on another. Source-level portability relies on telling the C preprocessor up front which standards your code targets, then querying the host for its resource limits and regional formatting rules rather than hard-coding constants.
+        </p>
+      </div>
+
+      <h2>Why Unix Source Portability Is Subtle</h2>
+      <p>
+        Code written specifically for GNU/Linux can fail to compile or misbehave on BSD or commercial Unix systems if it relies on GNU-only extensions. Even functions sharing the same name across platforms can differ in edge-case semantics because they evolved independently before standards aligned them.
+      </p>
+      <p>
+        To keep C source portable across both operating systems and older POSIX revisions, compilers rely on conditional preprocessor directives inside standard headers—alongside careful attention to platform-varying details:
+      </p>
+      <ul>
+        <li><strong>Data type sizes:</strong> Widths of <code>long</code>, pointers, and system types vary across 32-bit and 64-bit ABIs.</li>
+        <li><strong>Structure layouts:</strong> Member ordering, padding, and optional extension fields differ across platforms.</li>
+        <li><strong>Configuration limits &amp; available macros:</strong> Maximum lengths, kernel parameters, and header definitions change from system to system.</li>
+      </ul>
+
+      <h2>Feature Test Macros</h2>
+      <p>
+        A <strong>feature test macro</strong> controls which declarations, constants, and prototypes standard headers expose during preprocessing. Inside <code>&lt;stdio.h&gt;</code>, for example, GNU-specific declarations like <code>fcloseall()</code> sit behind conditional guards derived from feature test macros:
+      </p>
+
+      <pre><code>#ifdef __USE_GNU
+/* Close all open stdio streams (GNU extension) */
+extern int fcloseall(void);
+#endif</code></pre>
+
+      <p>
+        When a man page's <code>SYNOPSIS</code> lists <em>Feature Test Macro Requirements for glibc</em> (documented in <code>man 7 feature_test_macros</code>), you must define the required macro <strong>before</strong> the very first <code>#include</code> in your source file—or pass it on the compiler command line with <code>-D</code>:
+      </p>
+
+      <pre><code>/* Option 1: Define before ANY #include directive */
+#define _POSIX_C_SOURCE 200809L
+#include &lt;stdio.h&gt;
+#include &lt;unistd.h&gt;
+
+/* Option 2: Define via compiler flag */
+$ gcc -D_POSIX_C_SOURCE=200809L reader.c -o reader</code></pre>
+
+      <h3>Reading <code>||</code> and <code>&amp;&amp;</code> Requirements in Man Pages</h3>
+      <p>
+        Man pages combine feature test macro expressions using C logical operators. For example, <code>getline()</code> needs <code>_POSIX_C_SOURCE &gt;= 200809L</code> on <code>glibc</code> 2.10+ (or <code>_GNU_SOURCE</code> on older releases), while <code>acct()</code> shows compound conditions such as <code>_DEFAULT_SOURCE</code> (since <code>glibc</code> 2.21) or earlier <code>_BSD_SOURCE || (_XOPEN_SOURCE &amp;&amp; _XOPEN_SOURCE &lt; 500)</code>. Either branch of <code>||</code> unlocks the prototype; <code>&amp;&amp;</code> requires both the macro and the numeric range check to hold.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Macro</th>
+            <th>Standards &amp; Extensions Exposed</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>_POSIX_SOURCE</code></td>
+            <td>ISO C features plus base POSIX.1 functionality (obsoleted by <code>_POSIX_C_SOURCE</code>)</td>
+          </tr>
+          <tr>
+            <td><code>_POSIX_C_SOURCE</code></td>
+            <td>Selects a specific POSIX revision by date value (e.g., <code>200809L</code> or <code>202405L</code>)</td>
+          </tr>
+          <tr>
+            <td><code>_XOPEN_SOURCE</code></td>
+            <td>Exposes POSIX.1, POSIX.2, and X/Open Single Unix extensions (e.g., <code>500</code>, <code>700</code>)</td>
+          </tr>
+          <tr>
+            <td><code>_GNU_SOURCE</code></td>
+            <td>Enables ISO C, POSIX, BSD, SVID, X/Open, LFS, and all GNU extensions (POSIX wins over BSD on conflict)</td>
+          </tr>
+          <tr>
+            <td><code>_BSD_SOURCE</code> / <code>_DEFAULT_SOURCE</code></td>
+            <td>Exposes 4.3 BSD, ISO C, and POSIX features (<code>_DEFAULT_SOURCE</code> replaced <code>_BSD_SOURCE</code> and <code>_SVID_SOURCE</code> in modern <code>glibc</code>)</td>
+          </tr>
+          <tr>
+            <td><code>_SVID_SOURCE</code></td>
+            <td>Legacy macro exposing System V Interface Definition (SVID) alongside ISO C, POSIX, and X/Open</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Defining a restrictive macro like <code>_POSIX_C_SOURCE</code> hides nonstandard symbols from standard headers, helping catch accidental GNU-isms at compile time—but it will not stop you from explicitly including a Linux-only header. Conversely, <code>_GNU_SOURCE</code> maximizes available APIs on GNU/Linux at the cost of non-GNU portability.
+        </p>
+      </div>
+
+      <h2>System Limits: Compile-Time vs. Runtime</h2>
+      <p>
+        Every Unix kernel caps system properties such as filename length, pathname length, hostname length, and maximum username size. POSIX.1-2024 defines baseline minimum guarantees (such as <code>_POSIX_NAME_MAX</code> or <code>_POSIX_HOST_NAME_MAX</code>) while sorting all system limits into three categories:
+      </p>
+      <ul>
+        <li><strong>Runtime invariant:</strong> Fixed for a given host/OS build (many exposed as constants in <code>&lt;limits.h&gt;</code>, such as <code>HOST_NAME_MAX</code>, or queried via <code>sysconf()</code>).</li>
+        <li><strong>Pathname variable:</strong> Tied to a specific mounted filesystem (for instance, maximum filename length on ext4 versus VFAT), queried at runtime with <code>pathconf()</code> or <code>fpathconf()</code>.</li>
+        <li><strong>Runtime increasable:</strong> Capabilities whose active ceiling a process or administrator can adjust while running, also inspected via <code>sysconf()</code>.</li>
+      </ul>
+
+      <h2>Internationalization and Locales</h2>
+      <p>
+        Hard-coding English-centric formatting causes silent corruption when software runs across regions:
+      </p>
+      <ul>
+        <li><strong>Ambiguous dates:</strong> <code>07/11/2033</code> means July 11 in US <code>MM/DD/YYYY</code> notation, but November 7 in European <code>DD/MM/YYYY</code> notation.</li>
+        <li><strong>Numeric separators:</strong> US formatting groups thousands with commas and uses a period as the <em>radix character</em> (<code>1,048,576.00</code>), whereas many European locales invert those symbols (<code>1.048.576,00</code>).</li>
+      </ul>
+      <p>
+        POSIX.1-2024 defines a <strong>locale</strong> as the subset of a user's environment governing language, character rules, currency, paper sizes, dates, and numeric formatting. Designing software to honor those settings—rather than baking one region's conventions into parsers and formatters—is called <strong>internationalization</strong>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.7</span>
+        <h3>Eliminating Hostname Truncation with <code>&lt;limits.h&gt;</code></h3>
+        <p>
+          Earlier in Module 2c, our <code>gethostname()</code> example used a tiny 4-byte buffer that failed with <code>ENAMETOOLONG</code>. Consult <code>man limits.h</code> (or <code>man 2 gethostname</code>) to locate the constant specifying the maximum hostname length on POSIX/Linux systems, and rewrite the program so buffer truncation cannot occur.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            On Linux, <code>&lt;limits.h&gt;</code> defines <code>HOST_NAME_MAX</code> (typically 64 bytes; POSIX specifies a minimum guaranteed maximum of <code>_POSIX_HOST_NAME_MAX</code>, 255). Allocate <code>char host[HOST_NAME_MAX + 1];</code> (adding 1 guarantees space for the terminating <code>'\0'</code> byte) and pass <code>sizeof(host)</code> to <code>gethostname(host, sizeof(host))</code>, guarding with <code>#ifndef HOST_NAME_MAX</code> fallback to <code>_POSIX_HOST_NAME_MAX</code> for cross-Unix portability.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 2.8</span>
+        <h3>Decoding Feature Test Macro Guards</h3>
+        <p>
+          Suppose a source file begins with <code>#include &lt;stdio.h&gt;</code> on line 1, followed by <code>#define _POSIX_C_SOURCE 200809L</code> on line 2, and then calls <code>getline()</code>. Why does the compiler still warn about an implicit declaration of <code>getline</code> under strict C mode (<code>gcc -std=c11</code>), and how do you fix it?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            The C preprocessor processes files sequentially top-to-bottom. By line 2, <code>&lt;stdio.h&gt;</code> has already been expanded without <code>_POSIX_C_SOURCE</code> defined, so the <code>getline()</code> prototype was skipped—and a subsequent <code>#include &lt;stdio.h&gt;</code> would be ignored by include guards. Move <code>#define _POSIX_C_SOURCE 200809L</code> above <em>every</em> <code>#include</code>, or pass <code>-D_POSIX_C_SOURCE=200809L</code> to <code>gcc</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 2c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 2e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>1d: Processes, Tasks &amp; Threads &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Programs vs running processes, ELF loading, PIDs and getpid(), POSIX threads vs Linux's unified task_struct model, and gettid() with _GNU_SOURCE."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-1-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 1 &middot; 1d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 1 &middot; Module 1d</p>
+        <h1>Processes, Tasks &amp; Threads</h1>
+        <p>
+          How passive binary files become live processes inside the kernel, how process IDs identify running instances, and how Linux unifies processes and threads under a single kernel task abstraction.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 1 modules">
+          <a href="module-a.html" data-module-id="part-1-a">1a</a>
+          <a href="module-b.html" data-module-id="part-1-b">1b</a>
+          <a href="module-c.html" data-module-id="part-1-c">1c</a>
+          <a href="module-d.html" class="active" data-module-id="part-1-d">1d</a>
+          <a href="module-e.html" data-module-id="part-1-e">1e</a>
+          <a href="module-f.html" data-module-id="part-1-f">1f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          An executable file sitting on disk is inert—just bytes containing machine instructions and metadata. To run that program safely alongside dozens of others, the kernel creates a live execution container called a <em>process</em> that owns memory, open files, and credentials; when a program needs parallel execution across multiple CPU cores without duplicating all that overhead, it spawns multiple <em>threads</em> inside the same container.
+        </p>
+      </div>
+
+      <h2>From Source Code to a Live Process</h2>
+      <p>
+        Compiled languages such as C are translated from human-readable <em>source code</em> into a binary <em>executable</em> by a compiler toolchain (<code>gcc prog.c -o prog</code>). (Interpreted languages skip this step, letting an interpreter process read source lines directly.)
+      </p>
+      <p>
+        Even an executable file cannot simply be copied into RAM and jumped to at byte zero. It packages machine code alongside symbol tables and directives for the system's <strong>linker/loader</strong>, which maps the binary and any required shared libraries into virtual memory and sets up the initial execution state before your <code>main()</code> runs.
+      </p>
+
+      <h3>Programs vs. Processes</h3>
+      <p>
+        Multiple users—or several terminal windows opened by the same user—can run the same binary file concurrently. Each independent running instance is a separate <strong>process</strong>.
+      </p>
+      <p>
+        Concretely, a process is the bundle of active kernel resources bound to that execution instance at any moment:
+      </p>
+      <ul>
+        <li>Private virtual-to-physical memory mappings and allocated storage/RAM regions.</li>
+        <li>Kernel bookkeeping tables (open file descriptors, signal dispositions, working directory).</li>
+        <li>Security credentials (UID, GID) and saved CPU register values (program counter, stack pointer).</li>
+      </ul>
+
+      <h2>Process Identifiers and <code>getpid()</code></h2>
+      <p>
+        Linux assigns every active process a unique non-negative integer called its <strong>process identifier (PID)</strong>. From the shell, <code>ps</code> lists processes attached to your terminal along with their PIDs:
+      </p>
+
+      <pre><code>$ ps
+  PID TTY          TIME CMD
+10278 pts/0    00:00:00 bash
+11087 pts/0    00:00:00 ps</code></pre>
+
+      <p>
+        From C, a running process retrieves its own PID by invoking the <code>getpid()</code> system call, declared in <code>&lt;unistd.h&gt;</code> (where most POSIX system call prototypes reside). Every invocation of the binary starts a brand-new process with a fresh PID:
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void) {
+    printf("Process ID: %d\n", getpid());
+    return 0;
+}</code></pre>
+
+      <h2>Threads and Linux's Unified Task Model</h2>
+      <p>
+        A traditional Unix process contains a single <em>thread of control</em>—one sequential instruction stream executing at a time. To exploit multicore CPUs, modern programs can host multiple threads inside one process (a <strong>multithreaded process</strong>).
+      </p>
+      <p>
+        POSIX.1-2024 defines a thread as an individual flow of control plus the minimal private state needed to sustain it. Within a multithreaded process, resources split cleanly into two groups:
+      </p>
+      <ul>
+        <li><strong>Global (shared) resources:</strong> Virtual address space (code, heap, global variables), open file descriptors, and working directory.</li>
+        <li><strong>Thread-local (private) resources:</strong> Execution stack, CPU registers, instruction pointer, and thread-specific signal mask.</li>
+      </ul>
+
+      <h3>Tasks, <code>task_struct</code>, and <code>gettid()</code></h3>
+      <p>
+        Unlike some Unix kernels that maintain separate scheduler structures for processes and threads, the Linux kernel treats both uniformly as schedulable <strong>tasks</strong>, each represented internally by a <code>struct task_struct</code>. What makes threads different from ordinary processes on Linux is simply that sibling threads share key kernel structures—chiefly their virtual address space—whereas independent processes share none.
+      </p>
+      <p>
+        Linux uses a two-part scheme for <strong>thread identifiers (TIDs)</strong>:
+      </p>
+      <ul>
+        <li>In a <strong>single-threaded process</strong>, the thread's TID equals the process's PID.</li>
+        <li>In a <strong>multithreaded process</strong>, every thread reports the same PID (the thread-group leader's ID), while each thread holds a distinct TID.</li>
+      </ul>
+
+      <pre><code>#define _GNU_SOURCE
+#include &lt;stdio.h&gt;
+#include &lt;unistd.h&gt;
+#include &lt;sys/types.h&gt;
+
+int main(void) {
+    printf("PID = %d, TID = %d\n", getpid(), gettid());
+    return 0;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Because <code>gettid()</code> is a Linux-specific interface rather than part of standard POSIX.1, glibc hides its declaration unless the <strong>feature test macro</strong> <code>_GNU_SOURCE</code> is defined <em>before</em> any <code>#include</code> directives. Always place feature test macros at the very top of a source file so headers evaluate them consistently.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.10</span>
+        <h3>Observing Fresh Process Creation</h3>
+        <p>
+          Compile and run the <code>getpid()</code> example twice in a row in your shell, and also run <code>ps</code> before and after. What proves that two runs of the same binary are distinct processes rather than a single reusable instance?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Each run outputs a different numeric PID because the shell asks the kernel to spawn a new process for every invocation. Notice also that your interactive <code>bash</code> shell keeps the <em>same</em> PID across commands while each <code>ps</code> or compiled binary receives a new one.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.11</span>
+        <h3>Header Order and <code>_GNU_SOURCE</code></h3>
+        <p>
+          Try compiling the <code>gettid()</code> program first with <code>#define _GNU_SOURCE</code> at line 1, and then after moving <code>#define _GNU_SOURCE</code> below <code>#include &lt;unistd.h&gt;</code> (or removing it altogether) using <code>gcc -Wall -Wextra -Werror</code>. Why does placement matter?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>&lt;unistd.h&gt;</code> (and <code>&lt;stdio.h&gt;</code>) pull in glibc's internal <code>&lt;features.h&gt;</code> header the first time a standard header is included, locking in feature-visibility flags. Defining <code>_GNU_SOURCE</code> after the first <code>#include</code> happens too late, causing the compiler to miss the prototype for <code>gettid()</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 1.12</span>
+        <h3>Shared vs. Private State in <code>task_struct</code></h3>
+        <p>
+          Suppose Thread A and Thread B belong to the same multithreaded process. Thread A allocates an array on the heap with <code>malloc()</code> and stores the pointer in a global variable, while Thread B declares a local <code>int counter = 0;</code> inside a function. Which thread(s) can safely observe each piece of data, and why?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because both threads share the process's virtual address space, both Thread A and Thread B see the same global variable and heap allocation (requiring synchronization if both read/write it concurrently). By contrast, each thread has its own private execution stack, so Thread B's local <code>counter</code> lives on Thread B's stack frame and is private to Thread B's execution flow.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 1c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 1e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>
