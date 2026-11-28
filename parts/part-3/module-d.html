@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3d: Tokenizing Adjustments, malloc()/free() &amp; getopt() Integration &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Splitting time-adjustment strings with strtok(), avoiding strstr() substring traps, allocating dynamic option buffers safely with malloc() and free(), and wiring spl_date3 with getopt()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-3-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 3 &middot; 3d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 3 &middot; Module 3d</p>
+        <h1>Tokenizing Adjustments, <code>malloc()</code>/<code>free()</code> &amp; <code>getopt()</code> Integration</h1>
+        <p>
+          How <code>strtok()</code> and <code>get_int()</code> turn time-adjustment arguments into a delta <code>struct tm</code>, avoiding substring matching bugs, managing heap buffers safely, and assembling <code>spl_date3</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 3 modules">
+          <a href="module-a.html" data-module-id="part-3-a">3a</a>
+          <a href="module-b.html" data-module-id="part-3-b">3b</a>
+          <a href="module-c.html" data-module-id="part-3-c">3c</a>
+          <a href="module-d.html" class="active" data-module-id="part-3-d">3d</a>
+          <a href="module-e.html" data-module-id="part-3-e">3e</a>
+          <a href="module-f.html" data-module-id="part-3-f">3f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Hand-written single-pass character scanners can shave nanoseconds off hot loops, yet for command-line arguments executed once per invocation, clarity and reliability matter far more than micro-optimizations. Composing battle-tested library calls—<code>strtok()</code>, <code>get_int()</code>, and <code>getopt()</code>—turns <code>spl_date3</code> into clean, maintainable C.
+        </p>
+      </div>
+
+      <h2>Tokenizing Pairs with <code>strtok()</code></h2>
+      <p>
+        Every <code>-d</code> string follows a repeating <code>&lt;number&gt; &lt;unit&gt;</code> cadence separated by spaces or tabs. Declared in <code>&lt;string.h&gt;</code>, <code>char *strtok(char *s, const char *delim);</code> scans for delimiter characters from <code>delim</code> (<code>" \t"</code>), overwrites each delimiter with <code>'\0'</code>, and hands back NUL-terminated tokens one by one.
+      </p>
+      <p>
+        Pass the target string on the <strong>first</strong> call to <code>strtok()</code>, then pass <code>NULL</code> on every subsequent call until it returns <code>NULL</code>. Inside <code>parse_time_adjustment()</code>, each iteration extracts two tokens: first an integer validated with <code>ONLY_DIGITS | NO_TRAILING</code>, then its paired time unit:
+      </p>
+
+      <pre><code>int parse_time_adjustment(char *time_adjust_string, struct tm *datetm) {
+    const char *delim = " \t";
+    char err_msg[STRING_MAX];
+    int flags = ONLY_DIGITS | NO_TRAILING;
+    int number, res;
+
+    char *token = strtok(time_adjust_string, delim);
+    while (token != NULL) {
+        res = get_int(token, flags, &amp;number, err_msg);
+        if (res != VALID_NUMBER)
+            fatal_error(res, err_msg);
+
+        token = strtok(NULL, delim);
+        if (token == NULL)
+            fatal_error(TIME_ADJUST_ERROR, "Missing a time unit\n");
+
+        if (strstr(token, "year") != NULL)        datetm-&gt;tm_year += number;
+        else if (strstr(token, "month") != NULL)  datetm-&gt;tm_mon  += number;
+        else if (strstr(token, "week") != NULL)   datetm-&gt;tm_mday += 7 * number;
+        else if (strstr(token, "day") != NULL)    datetm-&gt;tm_mday += number;
+        else if (strstr(token, "hour") != NULL)   datetm-&gt;tm_hour += number;
+        else if (strstr(token, "minute") != NULL) datetm-&gt;tm_min  += number;
+        else if (strstr(token, "second") != NULL) datetm-&gt;tm_sec  += number;
+        else
+            fatal_error(TIME_ADJUST_ERROR, "Invalid time unit in adjustment\n");
+
+        token = strtok(NULL, delim);
+    }
+    return 0;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice two subtleties above. First, <code>strtok()</code> mutates the input string in place by inserting <code>'\0'</code> bytes (and stores internal cursor state statically, so use POSIX <code>strtok_r()</code> in multithreaded code). Second, <code>strstr(token, "day")</code> checks for a <em>substring</em> rather than an exact match—meaning bogus words like <code>"megaday"</code> or <code>"saturday"</code> slip past as <code>day</code> unless tightened with <code>strcmp()</code>!
+        </p>
+      </div>
+
+      <h2>Applying Deltas &amp; Dynamic Heap Buffers</h2>
+      <p>
+        Once <code>parse_time_adjustment()</code> populates a delta <code>struct tm</code>, <code>adjust_time()</code> adds its six numeric components onto the current broken-down time and delegates rollover math to <code>mktime()</code>:
+      </p>
+
+      <pre><code>int adjust_time(struct tm *datetm, const struct tm *time_to_add) {
+    datetm-&gt;tm_year += time_to_add-&gt;tm_year;
+    datetm-&gt;tm_mon  += time_to_add-&gt;tm_mon;
+    datetm-&gt;tm_mday += time_to_add-&gt;tm_mday;
+    datetm-&gt;tm_hour += time_to_add-&gt;tm_hour;
+    datetm-&gt;tm_min  += time_to_add-&gt;tm_min;
+    datetm-&gt;tm_sec  += time_to_add-&gt;tm_sec;
+
+    errno = 0;
+    mktime(datetm);
+    if (errno != 0)
+        fatal_error(errno, NULL);
+    return 0;
+}</code></pre>
+
+      <p>
+        Because <code>strtok()</code> modifies its input string—and because <code>-d</code> takes an arbitrary-length expression—we duplicate <code>optarg</code> onto the heap with <code>malloc()</code> (declared in <code>&lt;stdlib.h&gt;</code>) and release it afterward with <code>free()</code>. Always allocate <code>strlen(optarg) + 1</code> bytes to reserve space for the terminating <code>'\0'</code> byte, verify the returned pointer is not <code>NULL</code> (which sets <code>errno = ENOMEM</code>), and never call <code>free()</code> twice on the same pointer.
+      </p>
+
+      <h2>Wiring <code>spl_date3</code> with <code>getopt()</code></h2>
+      <p>
+        With <code>opterr = 0</code> and <code>options = ":d:h"</code>, <code>getopt()</code> separates options from the optional trailing <code>+"FORMAT"</code> operand. Once the option loop finishes, <code>argc - optind == 0</code> signals that no format argument was given, defaulting to <code>"%c"</code>:
+      </p>
+
+      <pre><code>int main(int argc, char *argv[]) {
+    char formatted_date[MAXLEN];
+    char format_string[MAXLEN];
+    char usage_msg[512];
+    struct tm time_adjustment = {0};
+    BOOL d_option = FALSE;
+    char *d_arg = NULL;
+    int ch;
+
+    opterr = 0;
+    while ((ch = getopt(argc, argv, ":d:h")) != -1) {
+        switch (ch) {
+            case 'd':
+                d_option = TRUE;
+                d_arg = malloc(strlen(optarg) + 1);
+                if (d_arg == NULL)
+                    fatal_error(errno, NULL);
+                strcpy(d_arg, optarg);
+                break;
+            case 'h':
+                snprintf(usage_msg, sizeof(usage_msg),
+                         "%s [-d \"&lt;time adjustment&gt;\"] [+\"format specification\"]",
+                         basename(argv[0]));
+                usage_error(usage_msg);
+            case '?':
+                fprintf(stderr, "Found invalid option %c\n", optopt);
+                snprintf(usage_msg, sizeof(usage_msg),
+                         "%s [-d \"&lt;time adjustment&gt;\"] [+\"format specification\"]",
+                         basename(argv[0]));
+                usage_error(usage_msg);
+            case ':':
+                fprintf(stderr, "Missing required argument to -d\n");
+                snprintf(usage_msg, sizeof(usage_msg),
+                         "%s [-d \"&lt;time adjustment&gt;\"] [+\"format specification\"]",
+                         basename(argv[0]));
+                usage_error(usage_msg);
+        }
+    }
+
+    if (argc - optind == 0)
+        strcpy(format_string, FORMAT);
+    else
+        getformat(argc, argv, format_string);
+
+    time_t current_time = time(NULL);
+    struct tm *bdtime = localtime(&amp;current_time);
+    if (bdtime == NULL)
+        fatal_error(EOVERFLOW, "localtime");
+
+    if (d_option) {
+        parse_time_adjustment(d_arg, &amp;time_adjustment);
+        adjust_time(bdtime, &amp;time_adjustment);
+        free(d_arg);
+    }
+
+    if (strftime(formatted_date, sizeof(formatted_date), format_string, bdtime) == 0)
+        fatal_error(BAD_FORMAT_ERROR, "Conversion to date-time string failed\n");
+
+    printf("%s\n", formatted_date);
+    return 0;
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.7</span>
+        <h3>Hardening <code>parse_time_adjustment()</code> Against Substrings</h3>
+        <p>
+          Modify <code>parse_time_adjustment()</code> so that it rejects tokens containing valid unit names as strict substrings (such as <code>megaday</code> or <code>saturday</code>), accepting only exact singular or plural units (<code>year</code>/<code>years</code>, <code>month</code>/<code>months</code>, <code>week</code>/<code>weeks</code>, <code>day</code>/<code>days</code>, <code>hour</code>/<code>hours</code>, <code>minute</code>/<code>minutes</code>, <code>second</code>/<code>seconds</code>).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Replace <code>strstr(token, "day")</code> with a small helper or lookup table using <code>strcmp()</code>:
+            <br /><code>static int matches_unit(const char *tok, const char *singular, const char *plural) { return strcmp(tok, singular) == 0 || strcmp(tok, plural) == 0; }</code>
+            <br />Alternatively, store an array of <code>{ const char *singular; const char *plural; int field_id; }</code> structs so adding or checking units stays concise and avoids repeated <code>if/else</code> ladders.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.8</span>
+        <h3>Auditing Off-by-One Heap Allocation in <code>d_arg</code></h3>
+        <p>
+          Suppose a draft version of <code>spl_date3.c</code> writes:
+          <br /><code>d_arg_length = strlen(optarg);</code>
+          <br /><code>d_arg = malloc(d_arg_length * sizeof(char));</code>
+          <br /><code>strcpy(d_arg, optarg);</code>
+          <br />Explain why this causes a heap buffer overflow even though it may appear to work during casual tests, and demonstrate how AddressSanitizer (<code>-fsanitize=address</code>) catches it immediately.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>strlen(optarg)</code> counts characters <em>excluding</em> the trailing <code>'\0'</code> terminator, whereas <code>strcpy()</code> writes <code>strlen(optarg) + 1</code> bytes. That 1-byte write corrupts heap allocator metadata (or adjacent chunks) right after the buffer. Compile with <code>gcc -g -fsanitize=address</code> and run <code>./spl_date3 -d "1 day"</code> to observe ASan report a <code>WRITE of size 1</code> heap-buffer-overflow, then fix it with <code>malloc(d_arg_length + 1)</code> (or POSIX <code>strdup(optarg)</code>).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 3c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 3e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

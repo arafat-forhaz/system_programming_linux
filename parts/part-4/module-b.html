@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>4b: File Descriptors, Open File Descriptions &amp; Kernel Tables &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How POSIX models open file connections via open file descriptions (OFDs), the three-tier kernel file table hierarchy, reference counting across dup() and multiple open() calls, and standard file descriptors 0, 1, and 2."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-4-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 4 &middot; 4b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 4 &middot; Module 4b</p>
+        <h1>File Descriptors, Open File Descriptions &amp; Kernel Tables</h1>
+        <p>
+          What an integer file descriptor actually points to inside the kernel, how the three-tier file table hierarchy tracks file offsets and shared connections, and how shells wire descriptors <code>0</code>, <code>1</code>, and <code>2</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 4 modules">
+          <a href="module-a.html" data-module-id="part-4-a">4a</a>
+          <a href="module-b.html" class="active" data-module-id="part-4-b">4b</a>
+          <a href="module-c.html" data-module-id="part-4-c">4c</a>
+          <a href="module-d.html" data-module-id="part-4-d">4d</a>
+          <a href="module-e.html" data-module-id="part-4-e">4e</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A file descriptor is not the file itself—it is merely a small integer index into a per-process lookup array inside the kernel. Separating that integer index from the kernel's <strong>open file description (OFD)</strong> and the filesystem's <strong>inode</strong> lets multiple processes read the same file independently while also letting duplicated descriptors share a single cursor.
+        </p>
+      </div>
+
+      <h2>Open File Descriptions &amp; File Descriptors</h2>
+      <p>
+        Before reading or writing, a process must establish a kernel connection to the target file. POSIX terms that connection object an <strong>open file description (OFD)</strong>. Each OFD records the connection's access mode (read-only, write-only, or read/write), status flags, current <strong>file offset</strong> (the byte position of the next operation), a reference count, and pointers to the underlying file's inode and kernel I/O operations.
+      </p>
+      <p>
+        When a process opens a file, the kernel returns a small, nonnegative integer called a <strong>file descriptor</strong> referencing that OFD. Every subsequent I/O call passes this integer back to the kernel, following a strict three-step lifecycle:
+      </p>
+      <ol>
+        <li><strong>Open</strong> a connection to obtain a file descriptor.</li>
+        <li><strong>Read and/or write</strong> bytes through that descriptor.</li>
+        <li><strong>Close</strong> the descriptor to release resources and flush pending writes.</li>
+      </ol>
+
+      <h2>The Three-Tier Kernel Table Hierarchy</h2>
+      <p>
+        Linux coordinates simultaneous file access across processes using three linked tables in kernel space:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Table</th>
+            <th>Scope</th>
+            <th>What Each Entry Holds</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>File descriptor table</strong></td>
+            <td>Per process</td>
+            <td>Descriptor flags (e.g., close-on-exec) + pointer to an OFD</td>
+          </tr>
+          <tr>
+            <td><strong>Open file table (file structure table)</strong></td>
+            <td>System-wide</td>
+            <td>OFDs: current file offset, access mode, status flags, refcount, inode pointer</td>
+          </tr>
+          <tr>
+            <td><strong>Active inode table</strong></td>
+            <td>System-wide (per filesystem)</td>
+            <td>In-memory file metadata and disk block locations for each open inode</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        POSIX permits multiple processes—or the same process—to open the same file concurrently without blocking (unless advisory file locks are used). Every call to <code>open()</code> allocates a <em>brand-new OFD</em> with its own independent file offset, even if both OFDs point to the exact same inode. By contrast, duplicating a descriptor with <code>dup()</code> or <code>dup2()</code> (or inheriting descriptors across <code>fork()</code>) creates a second descriptor pointing to the <strong>same OFD</strong>, incrementing its reference count so both descriptors share one file offset.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Closing a file descriptor removes only that process's slot and decrements the OFD's reference count. Only when the final descriptor referencing an OFD closes does the kernel free the OFD itself—and if the file was previously unlinked via <code>unlink()</code>, delete the file's data blocks from disk. Neglecting to close descriptors after writing can also leave dirty data sitting in kernel buffers or leak file descriptor slots.
+        </p>
+      </div>
+
+      <h2>Standard File Descriptors (<code>0</code>, <code>1</code>, <code>2</code>)</h2>
+      <p>
+        Every program launched by a shell begins execution with three descriptors already opened and ready for immediate I/O—no <code>open()</code> or <code>close()</code> calls required:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>FD</th>
+            <th><code>&lt;unistd.h&gt;</code> Constant</th>
+            <th>Stream Name</th>
+            <th>Default Interactive Target</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>0</code></td>
+            <td><code>STDIN_FILENO</code></td>
+            <td>Standard input</td>
+            <td>Terminal keyboard</td>
+          </tr>
+          <tr>
+            <td><code>1</code></td>
+            <td><code>STDOUT_FILENO</code></td>
+            <td>Standard output</td>
+            <td>Terminal display</td>
+          </tr>
+          <tr>
+            <td><code>2</code></td>
+            <td><code>STDERR_FILENO</code></td>
+            <td>Standard error</td>
+            <td>Terminal display</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        When you run a command with shell redirection (such as <code>cmd &lt; in.txt &gt; out.txt</code>) or inside a pipeline, the shell rewires descriptors <code>0</code>, <code>1</code>, or <code>2</code> before your program starts—and the kernel automatically closes all open descriptors when the process terminates.
+      </p>
+
+      <pre><code>#include &lt;unistd.h&gt;
+
+int main(void) {
+    const char msg[] = "Written straight to STDOUT_FILENO\n";
+    write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    return 0;
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.3</span>
+        <h3>Independent Offsets Across Two <code>open()</code> Calls</h3>
+        <p>
+          Suppose a single process calls <code>fd1 = open("data.txt", O_RDONLY);</code> and then <code>fd2 = open("data.txt", O_RDONLY);</code> on a 100-byte file, and reads 20 bytes from <code>fd1</code>. At what byte offset will the very first <code>read(fd2, buf, 20)</code> begin, and how many open file descriptions exist in the kernel?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Each call to <code>open()</code> creates a separate OFD in the system-wide open file table, both pointing to the same inode in the active inode table. Advancing <code>fd1</code>'s offset to byte <code>20</code> does <em>not</em> change <code>fd2</code>'s OFD—so <code>read(fd2, buf, 20)</code> still starts at offset <code>0</code>. Two OFDs exist while both descriptors remain open.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.4</span>
+        <h3>Inspecting Live Process Descriptors in <code>/proc/self/fd</code></h3>
+        <p>
+          On Linux, every running process exposes its descriptor table under <code>/proc/self/fd/</code> (or <code>/proc/&lt;pid&gt;/fd/</code>). Run <code>ls -l /proc/self/fd</code> in your terminal, and then run <code>ls -l /proc/self/fd &lt;/etc/hosts &gt;/tmp/fd_out.txt; cat /tmp/fd_out.txt</code>. Which file descriptors appear, and what happens to descriptor <code>1</code> in the second command?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            In the interactive command, symlinks <code>0</code>, <code>1</code>, and <code>2</code> all point to your terminal's pseudo-terminal device (e.g., <code>/dev/pts/0</code>), alongside a temporary descriptor <code>3</code> that <code>ls</code> opened to read <code>/proc/self/fd</code> itself. With redirection, descriptor <code>0</code> points to <code>/etc/hosts</code> and descriptor <code>1</code> points to <code>/tmp/fd_out.txt</code> while descriptor <code>2</code> still points to your terminal.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 4a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 4c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>10b: Executable Files &amp; Parsing the ELF Binary Format &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Inside Linux ELF binaries: linking view sections vs. execution view segments, MMU virtual paging, readelf inspection, <elf.h> headers (Elf64_Ehdr, Elf64_Phdr), INTERP dynamic linker path, and building print_elfphdr.c."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-10-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 10 &middot; 10b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 10 &middot; Module 10b</p>
+        <h1>Executable Files &amp; Parsing the ELF Binary Format</h1>
+        <p>
+          How compiled programs package instructions, data, and linker metadata inside Executable and Linking Format (ELF) binaries, dual section-versus-segment views, and reading program headers directly in C via <code>&lt;elf.h&gt;</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 10 modules">
+          <a href="module-a.html" data-module-id="part-10-a">10a</a>
+          <a href="module-b.html" class="active" data-module-id="part-10-b">10b</a>
+          <a href="module-c.html" data-module-id="part-10-c">10c</a>
+          <a href="module-d.html" data-module-id="part-10-d">10d</a>
+          <a href="module-e.html" data-module-id="part-10-e">10e</a>
+          <a href="module-f.html" data-module-id="part-10-f">10f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          An executable file on disk is a blueprint, not a raw memory dump. It serves two different masters: the <strong>link editor</strong> needs fine-grained <em>sections</em> to stitch object files together, while the <strong>kernel loader</strong> needs page-aligned <em>segments</em> to map code and data into virtual memory quickly. ELF overlays both views on the exact same file bytes.
+        </p>
+      </div>
+
+      <h2>Anatomy of an Executable &amp; ELF Types</h2>
+      <p>
+        Every compiled program binary must bundle machine instructions (<strong>text</strong>), the starting <strong>entry point</strong> address, relocation tables, symbol and string tables, initialized data, and the pathname of any runtime dynamic linker (such as <code>/lib64/ld-linux-x86-64.so.2</code>). Although <code>gcc</code> still names a default output <code>a.out</code> for historical reasons, modern Linux executables use the <strong>Executable and Linking Format (ELF)</strong>.
+      </p>
+      <p>
+        The ELF 1.2 specification defines four file roles: <strong>relocatable object files</strong> (<code>.o</code> inputs for linking), <strong>executable files</strong> (process memory blueprints), <strong>shared object files</strong> (<code>.so</code> dynamic libraries), and <strong>core dump files</strong> (post-mortem memory snapshots).
+      </p>
+
+      <h2>Linking View vs. Execution View</h2>
+      <p>
+        Every ELF binary starts with an <strong>ELF header</strong> acting as a road map to two parallel tables:
+      </p>
+      <ul>
+        <li><strong>Linking view (sections):</strong> Indexed by the <em>section header table</em> near the end of the file; separates <code>.text</code>, <code>.rodata</code>, <code>.data</code>, <code>.bss</code>, <code>.symtab</code>, and string tables for linkers and debuggers.</li>
+        <li><strong>Execution view (segments):</strong> Indexed by the <em>program header table</em> immediately after the ELF header; groups adjacent sections into page-aligned <code>LOAD</code> segments mapped to virtual addresses by the kernel and MMU.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Program headers specify <strong>virtual addresses</strong>, not physical RAM locations. Under virtual memory paging, the CPU's Memory Management Unit (MMU) translates each process's uniform virtual pages onto arbitrary physical page frames managed by the kernel.
+        </p>
+      </div>
+
+      <h2>Inspecting Binaries with <code>readelf</code></h2>
+      <p>
+        On GNU/Linux, <code>readelf</code> decodes ELF metadata cleanly: <code>-h</code> displays the ELF header, <code>-lW</code> prints program headers plus section-to-segment mappings, <code>-S</code> lists sections, and <code>-s</code> inspects symbols (showing <code>UND</code> for unresolved external calls like <code>printf@GLIBC_2.2.5</code> versus resolved local addresses like <code>main</code>).
+      </p>
+      <p>
+        Notice in <code>readelf -lW</code> that a single section can belong to multiple segments: <code>.data</code> and <code>.got</code> sit inside a writable <code>LOAD</code> segment while also appearing in a non-loadable <code>GNU_RELRO</code> header telling the dynamic linker to mark those pages read-only after relocations finish.
+      </p>
+
+      <h2>Parsing Program Headers in <code>print_elfphdr.c</code></h2>
+      <p>
+        The standard header <code>&lt;elf.h&gt;</code> (documented in <code>elf(5)</code>) defines fixed-width 32-bit and 64-bit structures. The first 16 bytes (<code>e_ident[EI_NIDENT]</code>) always begin with magic bytes <code>0x7f 'E' 'L' 'F'</code>, followed by <code>ident[EI_CLASS]</code> (<code>ELFCLASS32</code> or <code>ELFCLASS64</code>) indicating which struct size to read:
+      </p>
+
+      <pre><code>#include &lt;elf.h&gt;
+
+unsigned char ident[EI_NIDENT];
+Elf64_Ehdr *ehdr = calloc(1, sizeof(Elf64_Ehdr));
+
+read(fd, ident, EI_NIDENT);
+if (ident[EI_CLASS] != ELFCLASS64)
+    fatal_error(-1, "Expecting 64-bit ELF file");
+
+lseek(fd, 0, SEEK_SET);
+read(fd, ehdr, sizeof(Elf64_Ehdr));
+
+/* Program header table lives at byte offset e_phoff */
+lseek(fd, ehdr-&gt;e_phoff, SEEK_SET);
+Elf64_Phdr *phtab = calloc(ehdr-&gt;e_phnum, ehdr-&gt;e_phentsize);
+read(fd, phtab, ehdr-&gt;e_phnum * ehdr-&gt;e_phentsize);</code></pre>
+
+      <p>
+        To print the <code>[Requesting program interpreter: ...]</code> line just like <code>readelf -l</code>, check when <code>phtab[i].p_type == PT_INTERP</code>, seek to <code>phtab[i].p_offset</code>, and read <code>phtab[i].p_filesz</code> bytes from the file.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.3</span>
+        <h3>Supporting 32-Bit Binaries in <code>print_elfphdr.c</code> (Chapter Ex 7)</h3>
+        <p>
+          <code>print_elfphdr.c</code> aborts whenever <code>ident[EI_CLASS]</code> is not <code>ELFCLASS64</code>. Extend it to handle <code>ELFCLASS32</code> executables and shared objects cleanly as well.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            After checking <code>ident[0..3] == {ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3}</code>, dispatch on <code>ident[EI_CLASS]</code>: call a 32-bit helper reading <code>Elf32_Ehdr</code> and <code>Elf32_Phdr[]</code> when <code>ELFCLASS32</code>, or the 64-bit helper when <code>ELFCLASS64</code>. Print 32-bit offsets/addresses with <code>0x%08x</code> (or cast to <code>uint64_t</code> for unified formatting) and reject unknown classes cleanly. Don't forget to <code>free()</code> both the header and table buffers before returning!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.4</span>
+        <h3>Listing ELF Sections &amp; Extracting <code>.text</code> Size (Chapter Exs 8 &amp; 9)</h3>
+        <p>
+          Write <code>print_elfsect_info &lt;elffile&gt;</code> to display the name and byte size of every section in an object or executable file, then adapt it to print just the size of the executable's <code>.text</code> code section.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Read <code>Elf64_Ehdr</code>, seek to <code>ehdr.e_shoff</code>, and read <code>ehdr.e_shnum</code> entries of <code>Elf64_Shdr</code> (each of size <code>ehdr.e_shentsize</code>). The section header storing all section names as NUL-terminated strings is at index <code>ehdr.e_shstrndx</code> (<code>shdr[ehdr.e_shstrndx]</code>)! Seek to that string table's <code>sh_offset</code>, read <code>sh_size</code> bytes into <code>char *shstrtab</code>, and then for each section <code>i</code>, its name is <code>&amp;shstrtab[shdr[i].sh_name]</code> and its size is <code>shdr[i].sh_size</code>. Filtering with <code>strcmp(name, ".text") == 0</code> gives the text section size directly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 10a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 10c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

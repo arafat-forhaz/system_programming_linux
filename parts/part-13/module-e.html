@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>13e: Named Pipes (FIFOs): Creation, Persistence &amp; Opening Semantics &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Connecting unrelated processes via named pipes (FIFOs): shell mkfifo vs. mknod, choosing /tmp vs. /var/tmp vs. /run, programmatic mkfifo(), POSIX open() synchronization rules (Table 13-3), ENXIO, and the dummy write descriptor pattern."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-13-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 13 &middot; 13e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 13 &middot; Module 13e</p>
+        <h1>Named Pipes (FIFOs): Creation, Persistence &amp; Opening Semantics</h1>
+        <p>
+          Giving a pipe a filesystem path so unrelated processes can meet: creating FIFOs with <code>mkfifo()</code>, directory placement rules, POSIX <code>open()</code> rendezvous semantics, and the dummy write descriptor pattern.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 13 modules">
+          <a href="module-a.html" data-module-id="part-13-a">13a</a>
+          <a href="module-b.html" data-module-id="part-13-b">13b</a>
+          <a href="module-c.html" data-module-id="part-13-c">13c</a>
+          <a href="module-d.html" data-module-id="part-13-d">13d</a>
+          <a href="module-e.html" class="active" data-module-id="part-13-e">13e</a>
+          <a href="module-f.html" data-module-id="part-13-f">13f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          An unnamed pipe disappears when its last process exits and can only connect relatives descended from a common <code>fork()</code>. A <strong>FIFO</strong> (named pipe) pins a rendezvous name onto the filesystem tree—complete with permissions and ownership—while still shipping every single byte purely through kernel memory with zero disk I/O.
+        </p>
+      </div>
+
+      <h2>1. Creating &amp; Testing FIFOs in the Shell</h2>
+      <p>
+        At the shell level, POSIX recommends <code>mkfifo</code> over the lower-level <code>mknod</code> utility. Listing a FIFO with <code>ls -l</code> displays file type <code>p</code> and a byte size of <code>0</code> because no data is ever stored on disk:
+      </p>
+
+      <pre><code>$ mkfifo /tmp/MYFIFO
+$ ls -l /tmp/MYFIFO
+prw-r--r-- 1 stewart stewart 0 May 29 09:53 /tmp/MYFIFO
+
+$ mkfifo -m644 /tmp/FIFO1     # Explicit octal permissions</code></pre>
+
+      <p>
+        Notice that on Linux, <code>mkfifo -m</code> bypasses <code>umask</code>, whereas POSIX.1-2024 requires the resulting permissions to be at least as restrictive as <code>-m</code>. You can watch a FIFO synchronize two unrelated shells immediately: running <code>cat &lt; /tmp/MYFIFO</code> in Terminal 1 blocks until Terminal 2 executes <code>echo "hello" &gt; /tmp/MYFIFO</code>, prints the line, and exits as soon as <code>echo</code> closes the write end.
+      </p>
+
+      <h2>2. Programmatic <code>mkfifo()</code> &amp; Where to Place Public FIFOs</h2>
+      <p>
+        In C programs, create a FIFO with <code>mkfifo()</code>, declared in <code>&lt;sys/stat.h&gt;</code>, and remove its directory entry later with <code>unlink()</code>. Unlike the shell command's <code>-m</code> option, the <code>mkfifo()</code> library function always applies the process's file mode creation mask (<code>mode &amp; ~umask</code>):
+      </p>
+
+      <pre><code>#include &lt;sys/types.h&gt;
+#include &lt;sys/stat.h&gt;
+
+int mkfifo(const char *pathname, mode_t mode);  /* 0 on success, -1 on error */</code></pre>
+
+      <p>
+        A <strong>public (well-known) FIFO</strong> uses a documented path so any client can locate the server, whereas a <strong>private FIFO</strong> uses a path shared only with specific peers (for example, embedded inside a request sent to a public FIFO—covered in Chapter 14). Choose the directory carefully based on lifetime and privilege:
+      </p>
+      <ul>
+        <li><strong><code>/tmp</code>:</strong> World-writable with the sticky bit (<code>drwxrwxrwt</code>) so only the owner or root can delete an entry; typically wiped on reboot.</li>
+        <li><strong><code>/var/tmp</code>:</strong> Better suited for unprivileged FIFOs that must survive system reboots.</li>
+        <li><strong><code>/run/&lt;servername&gt;/</code>:</strong> Ideal for root-owned system daemons, purged only across reboots and immune to untrusted-user symlink attacks inside shared directories.</li>
+      </ul>
+
+      <h2>3. Opening FIFOs: POSIX Rendezvous Semantics (Table 13-3)</h2>
+      <p>
+        Once opened, a FIFO obeys the exact same <code>read()</code>, <code>write()</code>, and <code>PIPE_BUF</code> rules as an unnamed pipe. What makes FIFOs subtly trickier is <code>open()</code> itself: POSIX designs FIFO <code>open()</code> calls to synchronize reader and writer startup. If the opposite end is already open, <code>open()</code> returns immediately; otherwise, Table 13-3 governs what happens:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Open Operation</th>
+            <th>Blocking Mode (Default)</th>
+            <th>Nonblocking Mode (<code>O_NONBLOCK</code>)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>open(path, O_RDONLY)</code></td>
+            <td>Blocks until another process opens the FIFO for writing</td>
+            <td>Succeeds immediately (<code>0</code> bytes buffered; subsequent reads return <code>0</code> until a writer opens/writes)</td>
+          </tr>
+          <tr>
+            <td><code>open(path, O_WRONLY)</code></td>
+            <td>Blocks until another process opens the FIFO for reading</td>
+            <td>Fails immediately with <code>-1</code> and sets <code>errno = ENXIO</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Although Linux permits opening a FIFO with <code>O_RDWR</code> (bypassing the block because the process acts as both reader and writer), POSIX leaves <code>O_RDWR</code> on FIFOs undefined and warns against it for portable code. Instead, portable servers achieve the exact same effect safely using two separate descriptors: first <code>public_fd = open(PUBLIC, O_RDONLY)</code>, immediately followed by <code>dummy_fd = open(PUBLIC, O_WRONLY)</code>.
+        </p>
+      </div>
+
+      <h2>4. Why Servers Need a Dummy Write Descriptor</h2>
+      <p>
+        Consider what happens if a server opens its public FIFO solely with <code>O_RDONLY</code> and loops <code>while (read(public_fd, buf, PIPE_BUF) &gt; 0)</code>. First, <code>open(PUBLIC, O_RDONLY)</code> blocks until Client #1 arrives. Second—and far worse—as soon as Client #1 writes one request and closes its write end, zero writers remain, so the server's next <code>read()</code> returns <code>0</code> (EOF), exits the loop, and shuts down the server before Client #2 ever connects!
+      </p>
+
+      <pre><code>/* Portable long-lived FIFO server open pattern */
+if ((public_fd = open(PUBLIC_FIFO, O_RDONLY)) == -1)
+    fatal_error(errno, "open O_RDONLY");
+
+/* Hold one write end open so read() blocks instead of returning 0 (EOF)
+   between sequential clients; never write to dummy_fd! */
+if ((dummy_fd = open(PUBLIC_FIFO, O_WRONLY)) == -1)
+    fatal_error(errno, "open O_WRONLY");</code></pre>
+
+      <p>
+        Opening <code>dummy_fd</code> keeps the kernel's writer reference count at &ge; <code>1</code> even when all external clients disconnect, so the server sleeps quietly inside <code>read()</code> awaiting the next client. Notice the critical rule: unlike an unnamed pipe (where holding the write end open inside the reader is a bug), a long-lived FIFO server <em>must</em> hold a dummy write descriptor open—until shutdown cleanup closes both descriptors and calls <code>unlink(PUBLIC_FIFO)</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.9</span>
+        <h3>Probing Blocking vs. <code>O_NONBLOCK</code> FIFO Opens</h3>
+        <p>
+          Write a small test program accepting <code>r</code>, <code>rn</code>, <code>w</code>, or <code>wn</code> on the command line (blocking read, nonblocking read, blocking write, nonblocking write) against <code>/tmp/TEST_FIFO</code>. Run every combination across two terminals to verify all four cells of Table 13-3, including <code>ENXIO</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Create <code>/tmp/TEST_FIFO</code> with <code>mkfifo(..., 0666)</code> ignoring <code>EEXIST</code>. Map <code>r</code> &rarr; <code>O_RDONLY</code>, <code>rn</code> &rarr; <code>O_RDONLY | O_NONBLOCK</code>, <code>w</code> &rarr; <code>O_WRONLY</code>, <code>wn</code> &rarr; <code>O_WRONLY | O_NONBLOCK</code>, printing timestamps before and after <code>open()</code> (and printing <code>strerror(errno)</code> on failure). Running <code>./probe wn</code> alone immediately fails with <code>ENXIO</code> (<em>No such device or address</em>); running <code>./probe rn</code> alone returns immediately without blocking, after which a <code>read()</code> returns <code>0</code>! Running <code>./probe r</code> blocks in Terminal 1 until Terminal 2 runs <code>./probe wn</code> or <code>./probe w</code>, unblocking both simultaneously.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.10</span>
+        <h3>Verifying the Dummy Descriptor Against Sequential Clients</h3>
+        <p>
+          Build a minimal server loop reading from <code>/tmp/SEQ_FIFO</code> without opening <code>dummy_fd</code>, feed it two short <code>echo</code> commands from another shell, observe why it terminates after the first <code>echo</code>, and then add <code>dummy_fd</code> (opened <code>O_WRONLY</code>) to confirm it stays alive across ten consecutive writers.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Without <code>dummy_fd</code>, the first <code>echo "one" &gt; /tmp/SEQ_FIFO</code> opens for writing, emits <code>"one\n"</code>, and closes—dropping open writers to zero so the server's second <code>read()</code> returns <code>0</code> and breaks the loop. Adding <code>dummy_fd = open(FIFO_PATH, O_WRONLY)</code> right after <code>open(..., O_RDONLY)</code> keeps one kernel writer open permanently; note that <code>open(FIFO_PATH, O_RDONLY)</code> still blocks until the <em>very first</em> client opens for writing unless you open <code>O_RDONLY | O_NONBLOCK</code> first, open <code>dummy_fd</code>, and clear <code>O_NONBLOCK</code> with <code>fcntl()</code>!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 13d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 13f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>12f: Asynchronous Message Notification (mq_notify) &amp; ulogger &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Event-driven POSIX message queue notifications with mq_notify() and struct sigevent: empty-to-non-empty transition rules, one-shot reregistration before draining with O_NONBLOCK, and the ulogger / ulogger_client case study."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-12-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 12 &middot; 12f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 12 &middot; Module 12f</p>
+        <h1>Asynchronous Message Notification (<code>mq_notify()</code>) &amp; <code>ulogger</code></h1>
+        <p>
+          Reacting immediately when messages arrive in an empty queue without blocking or polling: <code>mq_notify()</code>'s three strict rules, reregistering before non-blocking drains, and the <code>ulogger</code> notification case study.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 12 modules">
+          <a href="module-a.html" data-module-id="part-12-a">12a</a>
+          <a href="module-b.html" data-module-id="part-12-b">12b</a>
+          <a href="module-c.html" data-module-id="part-12-c">12c</a>
+          <a href="module-d.html" data-module-id="part-12-d">12d</a>
+          <a href="module-e.html" data-module-id="part-12-e">12e</a>
+          <a href="module-f.html" class="active" data-module-id="part-12-f">12f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A busy process cannot freeze on a blocking <code>mq_receive()</code> and shouldn't waste CPU timers polling an empty queue. Calling <code>mq_notify()</code> asks the kernel to tap you on the shoulder with a signal (or thread) the instant an <em>empty</em> queue receives its first new message—provided you reregister <em>before</em> draining the queue!
+        </p>
+      </div>
+
+      <h2>How <code>mq_notify()</code> Works—and Its Three Rules</h2>
+      <p>
+        Reusing the <code>struct sigevent</code> mechanism we saw for POSIX timers in Part 9, <code>mq_notify()</code> lets a process register for asynchronous delivery (either <code>SIGEV_SIGNAL</code> or <code>SIGEV_THREAD</code>; pass <code>NULL</code> to unregister):
+      </p>
+
+      <pre><code>#include &lt;mqueue.h&gt;
+
+int mq_notify(mqd_t mqdes, const struct sigevent *sevp);</code></pre>
+
+      <p>
+        Before writing notification code, internalize the three constraints built into <code>mq_notify()</code>:
+      </p>
+      <ol>
+        <li><strong>Empty-to-non-empty edge trigger only:</strong> Notification fires <em>only</em> when a message arrives in an empty queue. If messages are already waiting when <code>mq_notify()</code> is called, no signal fires until the queue is completely emptied and a fresh message arrives afterward.</li>
+        <li><strong>Single subscriber:</strong> At most one process can hold a notification registration on a given queue at any time (attempting a second registration fails with <code>EBUSY</code>).</li>
+        <li><strong>One-shot delivery:</strong> Once the kernel delivers a notification, the registration is automatically removed—so the process must call <code>mq_notify()</code> again to hear about future arrivals.</li>
+      </ol>
+
+      <h2>The Critical Handler Sequence: Reregister Before Draining</h2>
+      <p>
+        When using <code>SIGEV_SIGNAL</code> (commonly with a real-time signal like <code>SIGRTMIN</code> and an <code>SA_SIGINFO</code> handler checking <code>info-&gt;si_code == SI_MESGQ</code>), the queue descriptor <strong>must</strong> be opened with <code>O_NONBLOCK</code> so the handler can drain bursts without blocking. Follow this exact order inside the handler:
+      </p>
+
+      <pre><code>void msg_handler(int signo, siginfo_t *info, void *context)
+{
+    if (info-&gt;si_code != SI_MESGQ)
+        return;
+
+    /* 1. Read the arriving message */
+    ssize_t n = mq_receive(mqdes, msg_buffer, msg_size, NULL);
+
+    /* 2. Reregister notification BEFORE draining remaining messages! */
+    mq_notify(mqdes, &amp;sev);
+
+    /* 3. Drain any extra messages until EAGAIN leaves the queue empty */
+    while (mq_receive(mqdes, msg_buffer, msg_size, NULL) != -1) {
+        /* process additional message */
+    }
+    /* When errno == EAGAIN, the queue is empty and armed for next edge */
+}</code></pre>
+
+      <p>
+        Why must <code>mq_notify()</code> precede the drain loop? If you drained first and a new message arrived during the tiny window between the last <code>EAGAIN</code> and calling <code>mq_notify()</code>, the queue would already be non-empty when <code>mq_notify()</code> ran—and no future notification would ever fire!
+      </p>
+
+      <h2>Case Study: <code>ulogger</code> &amp; <code>ulogger_client</code></h2>
+      <p>
+        In <code>ulogger.h</code>, <code>ulogger_client.c</code>, and <code>ulogger.c</code>, clients pack a <code>msgtype</code> struct (containing a nickname and TTY line) and send it as raw bytes with <code>mq_send(mqdes, (const char *)&amp;msg, sizeof(msg), 0)</code>.
+      </p>
+      <p>
+        The <code>ulogger</code> display process opens <code>/MQ_logger</code> with <code>O_CREAT | O_RDONLY | O_NONBLOCK</code>, queries terminal height with <code>ioctl(STDIN_FILENO, TIOCGWINSZ, &amp;size)</code>, registers <code>SIGMSGAVAIL</code> (<code>SIGRTMIN</code>) via <code>mq_notify()</code>, and blocks <code>SIGUPDATE</code> (<code>SIGRTMIN + 1</code>) in <code>main()</code> while waiting inside <code>sigwait(&amp;mask, &amp;signo)</code>. Each arriving message triggers <code>msg_handler()</code>, which reads the sender's PID/UID from <code>info-&gt;si_uid</code>, appends the login record, reregisters and drains the queue, and calls <code>raise(SIGUPDATE)</code> so <code>main()</code> refreshes the terminal table cleanly.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice how <code>ulogger.c</code>'s demo handler keeps code readable at the expense of calling non-async-signal-safe functions like <code>localtime()</code> and <code>printf()</code> inside <code>msg_handler()</code>. In production services, keep the signal handler strictly async-signal-safe (or use a dedicated notification thread / <code>sigwaitinfo()</code> event loop) and move formatting and terminal drawing entirely into the main loop!
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.11</span>
+        <h3>Tracing the Drain-Before-Notify Race Condition</h3>
+        <p>
+          Walk step by step through what happens in a high-rate sender/receiver pair if a developer accidentally puts the <code>while (mq_receive(...) != -1)</code> drain loop <em>above</em> <code>mq_notify(mqdes, &amp;sev)</code> inside <code>msg_handler()</code>. How can you also prevent missing messages that were already sitting in the queue before startup?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Suppose the drain loop sees <code>EAGAIN</code> (queue empty) and exits the <code>while</code> loop. Before the CPU reaches the next line (<code>mq_notify()</code>), the sender calls <code>mq_send()</code>, putting 1 message into the queue. Next, the receiver runs <code>mq_notify()</code>—which succeeds silently, yet because the queue is now <em>non-empty</em>, no edge transition occurs and the receiver stalls indefinitely! Calling <code>mq_notify()</code> <em>before</em> draining guarantees that if a message slips in during the drain, the loop consumes it; and if one arrives right after the loop hits <code>EAGAIN</code>, the already-armed registration triggers immediately. At startup, always arm <code>mq_notify()</code> first and then drain any pre-existing messages left in a persistent queue.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.12</span>
+        <h3>Upgrading <code>ulogger</code> to Safe Main-Loop Processing &amp; Logout Messages</h3>
+        <p>
+          Refactor <code>ulogger.h</code> and <code>ulogger.c</code> so <code>msgtype</code> includes an action flag (<code>LOGIN</code> vs. <code>LOGOUT</code>) and <code>msg_handler()</code> does nothing except reregister/wake <code>main()</code> (or push raw bytes via a self-pipe / signal), moving all <code>mq_receive()</code>, <code>localtime()</code>, array updates, and terminal printing safely into the <code>sigwait()</code> loop.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Block <code>SIGRTMIN</code> in <code>main()</code> with <code>sigprocmask(SIG_BLOCK, &amp;mask, NULL)</code> instead of installing an asynchronous <code>sa_sigaction</code> handler, arm <code>mq_notify(mqdes, &amp;sev)</code> with <code>SIGEV_SIGNAL</code> / <code>SIGRTMIN</code>, and wait synchronously using <code>sigwaitinfo(&amp;mask, &amp;info)</code>! Because the signal is handled synchronously inside <code>main()</code>, you can safely call <code>mq_notify()</code>, drain with non-blocking <code>mq_receive()</code>, call <code>localtime()</code> and <code>printf()</code>, and handle <code>LOGIN</code> (append) or <code>LOGOUT</code> (remove matching nickname/line from <code>users[]</code>) with zero async-signal-safety hazards.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 12e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-13/module-a.html" data-next-link>Next: 13a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

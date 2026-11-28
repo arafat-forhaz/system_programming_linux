@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>4c: Opening &amp; Closing Files Safely (open, fsync, close) &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Using open() access modes and creation flags (O_CREAT, O_EXCL, O_TRUNC), specifying mode permissions safely, diagnosing close() failures, and flushing writes with fsync() before closing."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-4-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 4 &middot; 4c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 4 &middot; Module 4c</p>
+        <h1>Opening &amp; Closing Files Safely (<code>open</code>, <code>fsync</code>, <code>close</code>)</h1>
+        <p>
+          Mastering the <code>open()</code> bit masks for reading, creating, truncating, and exclusively locking files, setting safe initial permissions, and handling subtle writeback errors during <code>fsync()</code> and <code>close()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 4 modules">
+          <a href="module-a.html" data-module-id="part-4-a">4a</a>
+          <a href="module-b.html" data-module-id="part-4-b">4b</a>
+          <a href="module-c.html" class="active" data-module-id="part-4-c">4c</a>
+          <a href="module-d.html" data-module-id="part-4-d">4d</a>
+          <a href="module-e.html" data-module-id="part-4-e">4e</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Opening and closing a file act as bookends around every I/O operation, yet both hold hidden traps. Forgetting <code>O_TRUNC</code> overwrites only the start of an existing file; forgetting the <code>mode</code> argument with <code>O_CREAT</code> leaves garbage permissions; and ignoring <code>close()</code> or <code>fsync()</code> can silently lose an out-of-space error until data is already gone.
+        </p>
+      </div>
+
+      <h2>The <code>open()</code> System Call &amp; Flags</h2>
+      <p>
+        Searching Section 2 with <code>apropos -s2 open</code> reveals <code>creat()</code> (an older special case of <code>open()</code>), <code>openat()</code> (directory-relative opens), Linux-specific <code>openat2()</code> (which lacks a <code>glibc</code> wrapper and isn't in POSIX.1-2024), and the workhorse <code>open()</code>. Unlike most syscalls, <code>open()</code> is declared in <code>&lt;fcntl.h&gt;</code> alongside <code>&lt;sys/stat.h&gt;</code> and optional <code>&lt;sys/types.h&gt;</code>:
+      </p>
+
+      <pre><code>#include &lt;fcntl.h&gt;
+#include &lt;sys/stat.h&gt;
+
+int open(const char *pathname, int flags);
+int open(const char *pathname, int flags, mode_t mode);</code></pre>
+
+      <p>
+        On success, <code>open()</code> allocates a fresh OFD and returns the <strong>lowest-numbered unused file descriptor</strong> in the process. On failure, it returns <code>-1</code> and sets <code>errno</code> (for instance <code>ENOENT</code>, <code>EACCES</code>, <code>EEXIST</code>, or <code>EINVAL</code>).
+      </p>
+      <p>
+        The <code>flags</code> bit mask must combine <em>exactly one</em> access mode with zero or more creation or status flags via bitwise OR (<code>|</code>):
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Flag</th>
+            <th>Category</th>
+            <th>Effect</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>O_RDONLY</code> / <code>O_WRONLY</code> / <code>O_RDWR</code></td>
+            <td>Access mode</td>
+            <td>Open for reading only, writing only, or both</td>
+          </tr>
+          <tr>
+            <td><code>O_CREAT</code></td>
+            <td>Creation flag</td>
+            <td>Create <code>pathname</code> if it does not yet exist (requires <code>mode</code>)</td>
+          </tr>
+          <tr>
+            <td><code>O_EXCL</code></td>
+            <td>Creation flag</td>
+            <td>Used with <code>O_CREAT</code>: fail atomically with <code>EEXIST</code> if file exists</td>
+          </tr>
+          <tr>
+            <td><code>O_TRUNC</code></td>
+            <td>Creation flag</td>
+            <td>If regular file exists, truncate its length to <code>0</code> before writing</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Passing <code>O_WRONLY | O_CREAT</code> without <code>O_TRUNC</code> on an existing file keeps bytes past your writes intact—corrupting shorter replacements. Use <code>O_WRONLY | O_CREAT | O_TRUNC</code> to replace or create, and <code>O_WRONLY | O_CREAT | O_EXCL</code> to create safely without clobbering. Be cautious with <code>O_RDWR | O_CREAT | O_TRUNC</code>, which erases everything before you can read a single byte.
+      </p>
+
+      <h2>Attributes &amp; Permissions of Created Files</h2>
+      <p>
+        When <code>open()</code> creates a new file via <code>O_CREAT</code>, its owner is the process's effective UID, and its group is the effective GID (or the parent directory's GID under certain mount/setgid rules). Always supply the third <code>mode</code> argument whenever <code>O_CREAT</code> is present; omitting it causes the kernel to read uninitialized stack data as permission bits!
+      </p>
+      <p>
+        Actual file permissions equal <code>mode &amp; ~umask</code>. You can pass octal literals like <code>0644</code> or combine symbolic constants from <code>&lt;sys/stat.h&gt;</code>:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>User</th>
+            <th>Group</th>
+            <th>Others</th>
+            <th>Octal Mask</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>S_IRWXU</code> (<code>00700</code>)</td>
+            <td><code>S_IRWXG</code> (<code>00070</code>)</td>
+            <td><code>S_IRWXO</code> (<code>00007</code>)</td>
+            <td>Read + Write + Execute</td>
+          </tr>
+          <tr>
+            <td><code>S_IRUSR</code> (<code>00400</code>)</td>
+            <td><code>S_IRGRP</code> (<code>00040</code>)</td>
+            <td><code>S_IROTH</code> (<code>00004</code>)</td>
+            <td>Read</td>
+          </tr>
+          <tr>
+            <td><code>S_IWUSR</code> (<code>00200</code>)</td>
+            <td><code>S_IWGRP</code> (<code>00020</code>)</td>
+            <td><code>S_IWOTH</code> (<code>00002</code>)</td>
+            <td>Write</td>
+          </tr>
+          <tr>
+            <td><code>S_IXUSR</code> (<code>00100</code>)</td>
+            <td><code>S_IXGRP</code> (<code>00010</code>)</td>
+            <td><code>S_IXOTH</code> (<code>00001</code>)</td>
+            <td>Execute</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Closing Descriptors &amp; Flushing with <code>fsync()</code></h2>
+      <p>
+        Declared in <code>&lt;unistd.h&gt;</code>, <code>int close(int fd);</code> returns <code>0</code> on success or <code>-1</code> on failure. Several faults can surface inside <code>close()</code>: <code>EBADF</code> (invalid descriptor), <code>EINTR</code> (interrupted by a signal), <code>EIO</code> (dropped network mount or hardware failure), or delayed write errors like <code>ENOSPC</code> (disk full) and <code>EDQUOT</code> (quota exceeded).
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Never retry <code>close(fd)</code> after an error (even <code>EINTR</code>). On Linux, <code>close()</code> releases the descriptor slot immediately before checking errors, so another thread calling <code>open()</code> could reuse that exact integer—meaning a second <code>close()</code> would silently close another thread's file!
+        </p>
+      </div>
+
+      <p>
+        To detect storage errors reliably before relinquishing the descriptor, <code>close(2)</code> recommends flushing disk writes first with <code>fsync(fd)</code>. Because <code>fsync()</code> returns <code>EINVAL</code> on non-disk descriptors (such as pipes or terminals), ignore <code>EINVAL</code> cleanly and exit on genuine hardware or space failures:
+      </p>
+
+      <pre><code>errno = 0;
+if (fsync(fd) == -1) {
+    if (errno != EINVAL)
+        fatal_error(errno, "fsync");
+}
+
+errno = 0;
+if (close(fd) == -1)
+    fatal_error(errno, "close");</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.5</span>
+        <h3>Atomic Exclusive Creation with <code>O_CREAT | O_EXCL</code></h3>
+        <p>
+          Write a short C program that attempts to create a lockfile <code>/tmp/app.lock</code> using <code>open("/tmp/app.lock", O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)</code>. Run it twice in a row. Why is combining <code>O_CREAT | O_EXCL</code> in a single syscall safer than calling <code>access()</code> or opening with <code>O_RDONLY</code> first to check existence?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Checking existence in one call and creating in a second introduces a <em>TOCTOU</em> (Time-of-Check to Time-of-Use) race condition: another process could create the file in between. <code>O_CREAT | O_EXCL</code> performs the existence check and inode creation atomically inside the kernel, failing with <code>errno == EEXIST</code> on the second invocation.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.6</span>
+        <h3>Testing <code>fsync()</code> Across Regular Files and Pipes</h3>
+        <p>
+          Write a small utility that calls <code>fsync(STDOUT_FILENO)</code> and prints whether it succeeded or failed (printing <code>strerror(errno)</code> on failure). Invoke it first redirected to a regular file (<code>./test_fsync &gt; /tmp/out.txt</code>) and then piped into <code>cat</code> (<code>./test_fsync | cat</code>). Observe which <code>errno</code> value appears on the pipe and why the guard <code>if (errno != EINVAL)</code> matters.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Redirecting <code>stdout</code> to a regular file makes <code>fsync(STDOUT_FILENO)</code> succeed (returning <code>0</code>). Piping to <code>cat</code> attaches descriptor <code>1</code> to an anonymous kernel pipe, which cannot be synced to disk—so <code>fsync()</code> returns <code>-1</code> with <code>errno == EINVAL</code> (<code>Invalid argument</code>). Ignoring <code>EINVAL</code> lets your flush-then-close cleanup work uniformly across regular files and streams.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 4b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 4d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

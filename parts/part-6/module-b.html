@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>6b: Ext2/3/4 Block Groups, Inodes, Indirect Blocks &amp; Performance &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Inside an Ext2/3/4 partition: boot block, block groups, redundant superblocks and group descriptors, allocation bitmaps, inode tables, 15-pointer direct and multi-level indirect addressing up to 4 TB, and internal fragmentation."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-6-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 6 &middot; 6b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 6 &middot; Module 6b</p>
+        <h1>Ext2/3/4 Block Groups, Inodes, Indirect Blocks &amp; Performance</h1>
+        <p>
+          How a Linux partition organizes metadata and file payloads: boot blocks, equal-sized block groups, superblocks and allocation bitmaps, 15-pointer inode block trees, and the tradeoff between block size and internal fragmentation.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 6 modules">
+          <a href="module-a.html" data-module-id="part-6-a">6a</a>
+          <a href="module-b.html" class="active" data-module-id="part-6-b">6b</a>
+          <a href="module-c.html" data-module-id="part-6-c">6c</a>
+          <a href="module-d.html" data-module-id="part-6-d">6d</a>
+          <a href="module-e.html" data-module-id="part-6-e">6e</a>
+          <a href="module-f.html" data-module-id="part-6-f">6f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Storing a file as one rigid contiguous run wastes disk space in tiny leftover gaps; storing a single giant inode table at the front of a disk forces long seeks back and forth on every read. Ext2/3/4 solves both at once: it slices the partition into self-contained <strong>block groups</strong> that co-locate inodes right next to their data blocks, and uses a tree of 15 inode pointers so tiny files pay zero indirection while giant files scale past 4 TB.
+        </p>
+      </div>
+
+      <h2>Partition &amp; Block Group Layout</h2>
+      <p>
+        An Ext2/3/4 partition begins with a <strong>boot block</strong> (only the first partition's boot block normally boots the machine), followed by a sequence of equal-sized <strong>block groups</strong>—a geometry-independent evolution of BSD FFS's physical <em>cylinder groups</em>:
+      </p>
+
+      <pre><code>[ Boot block ] [ Block group 0 ] [ Block group 1 ] ... [ Block group n ]
+                      |
+                      +--&gt; [ Superblock (1 blk) | Group desc (n blks) | Data bitmap (1 blk)
+                             | Inode bitmap (1 blk) | Inode table (k blks) | Data blocks (m blks) ]</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Component</th>
+            <th>Role in Each Block Group</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Superblock</strong></td>
+            <td>100+ filesystem-wide metadata fields (total blocks/inodes, block size, mount flags, timestamps). Kernel mounts Group 0's copy; other groups hold backups for recovery.</td>
+          </tr>
+          <tr>
+            <td><strong>Group descriptors</strong></td>
+            <td>Starting block addresses and free counts for all groups in the partition (e.g., <code>struct ext4_group_desc</code>), replicated across groups for resilience.</td>
+          </tr>
+          <tr>
+            <td><strong>Data block bitmap</strong></td>
+            <td>1 block where 1 bit = 1 data block (<code>1</code> = allocated, <code>0</code> = free). At 4096 bytes, <code>8 &times; 4096 = 2<sup>15</sup></code> bits cap a group at <code>2<sup>15</sup> &times; 4096 = 128 MiB</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Inode bitmap</strong></td>
+            <td>1 block tracking free vs. allocated inodes in the group's inode table (also up to <code>2<sup>15</sup></code> inodes per 4 KiB block).</td>
+          </tr>
+          <tr>
+            <td><strong>Inode table</strong></td>
+            <td>Array of fixed-size inodes (<code>128 B</code> in Ext2/3 &rarr; <code>32</code> inodes per 4 KiB block; expandable in Ext4 via <code>i_extra_isize</code> to hold fields like creation time <code>i_crtime</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>Data block area</strong></td>
+            <td>Pool of blocks holding file payloads; the allocator tries to keep a file's data blocks in the same group as its inode.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Inodes &amp; Multi-Level Block Addressing</h2>
+      <p>
+        In Unix, file metadata (mode, ownership, timestamps, link count, size, and block pointers) lives inside the <strong>inode</strong>, completely separate from file names and data payloads. A classic Unix/Ext2/3 inode stores an array of <strong>15 four-byte block pointers</strong>—balancing fast O(1) lookup for small files with massive capacity for large ones:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Pointer Slot(s)</th>
+            <th>Indirection Level</th>
+            <th>4 KiB Block Capacity (4-Byte Addresses, 1024 per Block)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>0..11</code> (12 slots)</td>
+            <td>Direct blocks</td>
+            <td><code>12 &times; 4 KiB = 48 KiB</code></td>
+          </tr>
+          <tr>
+            <td><code>12</code> (13th slot)</td>
+            <td>Single-indirect</td>
+            <td><code>+ 1024 &times; 4 KiB = +4 MiB</code> (up to <code>48 KiB + 4 MiB</code>)</td>
+          </tr>
+          <tr>
+            <td><code>13</code> (14th slot)</td>
+            <td>Double-indirect</td>
+            <td><code>+ 1024<sup>2</sup> &times; 4 KiB = +4 GiB</code></td>
+          </tr>
+          <tr>
+            <td><code>14</code> (15th slot)</td>
+            <td>Triple-indirect</td>
+            <td><code>+ 1024<sup>3</sup> &times; 4 KiB = +4 TiB</code> (total &gt; 4 TB)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          While direct blocks take a single lookup, reading a byte near the end of a multi-gigabyte file via double- or triple-indirect blocks requires traversing multiple pointer blocks in sequence. Kernel buffer caching absorbs most of those repeated indirect-block reads in RAM, while Ext4 also introduces <em>extents</em> to map contiguous runs compactly.
+        </p>
+      </div>
+
+      <h2>Fragmentation &amp; Block Size Trade-offs</h2>
+      <p>
+        Dividing files into noncontiguous blocks eliminates external free-space gaps, yet introduces <strong>internal fragmentation</strong>: files receive whole blocks only, so the final block of almost every file is half empty on average (<code>50%</code> wasted).
+      </p>
+      <p>
+        With a 4 KiB block size, a <code>100 KiB</code> file wastes ~<code>2 KiB / 100 KiB = 2%</code>, whereas a <code>16 KiB</code> file wastes ~<code>2 KiB / 16 KiB = 12.5%</code>. Because real-world files skew small (a classic study of 12 million files found a 2 KiB median and 22 KiB mean), smaller blocks save disk space on root partitions while larger blocks speed up sequential I/O on large-file volumes.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.3</span>
+        <h3>Counting Indirect Blocks for 5120 KB &amp; 2048 GB Files</h3>
+        <p>
+          Assume a filesystem uses <code>4096</code>-byte (4 KiB) blocks and <code>4</code>-byte disk block addresses (<code>1024</code> addresses per indirect block), with 12 direct pointers, 1 single-indirect, 1 double-indirect, and 1 triple-indirect pointer per inode. How many <em>indirect blocks</em> (excluding the data blocks themselves) are required for:
+          <br />(a) A file of size <code>5120 KiB</code>?
+          <br />(b) A file of size <code>2048 GiB</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <strong>(a)</strong> <code>5120 KiB / 4 KiB = 1280</code> data blocks. Subtract <code>12</code> direct blocks &rarr; <code>1268</code> remain. The single-indirect block maps <code>1024</code> data blocks (<strong>1 indirect block</strong>), leaving <code>244</code> blocks in the double-indirect tree: 1 root double-indirect block + 1 leaf single-indirect block (<strong>2 more indirect blocks</strong>). Total = <strong>3 indirect blocks</strong>.
+            <br /><strong>(b)</strong> <code>2048 GiB = 2048 &times; 262,144 = 536,870,912</code> data blocks. Direct + single + double-indirect cover <code>12 + 1024 + 1,048,576 = 1,049,612</code> blocks (using <code>1 + (1 + 1024) = 1026</code> indirect blocks). The remaining <code>535,821,300</code> data blocks sit under the triple-indirect pointer: <code>&lceil;535,821,300 / 1024&rceil; = 523,263</code> leaf single-indirect blocks, pointed to by <code>&lceil;523,263 / 1024&rceil; = 511</code> mid-level double-indirect blocks, plus <code>1</code> root triple-indirect block. Grand total = <code>1026 + 1 + 511 + 523,263 = 524,801</code> indirect blocks.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.4</span>
+        <h3>Address Lookups for the Last Block of a 1 TB File</h3>
+        <p>
+          Suppose a file is <code>1 TiB</code> (<code>2<sup>40</sup></code> bytes) on a <code>4 KiB</code>-block filesystem, and its inode is already loaded into memory. How many disk addresses must be traversed to obtain the starting address of the very last data block of the file?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>1 TiB</code> (<code>2<sup>28</sup></code> = 268,435,456 blocks) far exceeds direct + single + double-indirect capacity (~4 GiB), so the final block lives under the <strong>triple-indirect</strong> pointer (slot 14). Starting from the in-memory inode, the kernel follows: (1) the inode's triple-indirect pointer to read the root triple-indirect block, (2) a double-indirect address inside it, (3) a single-indirect address inside that, and (4) the final data-block address inside the leaf single-indirect block—<strong>4 disk addresses traversed</strong> (3 indirect block reads from disk once the inode is in memory).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.5</span>
+        <h3>Maximum Block-Group Capacity from Bitmap Geometry</h3>
+        <p>
+          If every block in a block group is <code>2<sup>B</sup></code> bytes and the data block bitmap must fit inside a single block, express the maximum number of data-storage bytes possible in one block group purely as a power of 2 in terms of <code>B</code>. Verify your formula for <code>4096</code>-byte blocks.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            A single bitmap block holds <code>2<sup>B</sup></code> bytes = <code>8 &times; 2<sup>B</sup> = 2<sup>B + 3</sup></code> bits. Since each bit tracks one <code>2<sup>B</sup></code>-byte data block, maximum capacity is <code>2<sup>B + 3</sup> &times; 2<sup>B</sup> = 2<sup>2B + 3</sup></code> bytes. For <code>4096 = 2<sup>12</sup></code> (<code>B = 12</code>), this equals <code>2<sup>27</sup> = 134,217,728</code> bytes (<strong>128 MiB</strong>).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 6a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 6c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

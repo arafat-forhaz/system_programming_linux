@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>9d: POSIX Interval Timers &amp; progress_bar2 &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Moving beyond obsolete setitimer() to POSIX interval timers: timer_create(), struct sigevent, timer_settime(), struct itimerspec, timer_getoverrun(), timer_delete(), and upgrading progress_bar2.c with absolute clock_nanosleep()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-9-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 9 &middot; 9d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 9 &middot; Module 9d</p>
+        <h1>POSIX Interval Timers &amp; <code>progress_bar2</code></h1>
+        <p>
+          Sub-second periodic timers with <code>timer_create()</code> and <code>timer_settime()</code>, configuring <code>sigevent</code> notifications, tracking missed ticks with <code>timer_getoverrun()</code>, and fixing sleep-shortening bugs in <code>progress_bar2.c</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 9 modules">
+          <a href="module-a.html" data-module-id="part-9-a">9a</a>
+          <a href="module-b.html" data-module-id="part-9-b">9b</a>
+          <a href="module-c.html" data-module-id="part-9-c">9c</a>
+          <a href="module-d.html" class="active" data-module-id="part-9-d">9d</a>
+          <a href="module-e.html" data-module-id="part-9-e">9e</a>
+          <a href="module-f.html" data-module-id="part-9-f">9f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Re-arming <code>alarm()</code> inside a handler suffers from 1-second coarseness and cumulative drift because every tick waits for handler entry before starting the next countdown. A true <strong>interval timer</strong> separates initial delay from repeat period inside the kernel, reloading itself automatically at nanosecond precision.
+        </p>
+      </div>
+
+      <h2>From <code>setitimer()</code> to the POSIX Timer API</h2>
+      <p>
+        Earlier Unix systems (4.2BSD and SVR4) introduced <code>setitimer()</code> and <code>getitimer()</code>, which delivered <code>SIGALRM</code>, <code>SIGVTALRM</code>, or <code>SIGPROF</code> at microsecond intervals. Because POSIX.1-2008 marked those calls obsolete, modern Linux code uses the POSIX timer API—giving processes multiple independent timers per clock, nanosecond resolution, and flexible notification mechanisms.
+      </p>
+      <p>
+        Every interval timer carries two fields: an <strong>initial expiration</strong> (&alpha;) and a <strong>repeat interval</strong> (&beta;). Started at time t<sub>0</sub>, it fires at t<sub>0</sub> + &alpha;, t<sub>0</sub> + &alpha; + &beta;, t<sub>0</sub> + &alpha; + 2&beta;, and so on until disarmed or deleted.
+      </p>
+
+      <h2>Creating, Configuring &amp; Deleting Timers</h2>
+      <p>
+        A POSIX timer is allocated unarmed via <code>timer_create()</code> (link with <code>-lrt</code> on glibc older than 2.17) and freed with <code>timer_delete()</code> once finished. While <code>timer_delete()</code> disarms an active timer immediately, Linux leaves any already-queued signals pending rather than discarding them.
+      </p>
+
+      <pre><code>#include &lt;signal.h&gt;
+#include &lt;time.h&gt;
+
+int timer_create(clockid_t clockid, struct sigevent *sevp, timer_t *timerid);
+int timer_delete(timer_t timerid);</code></pre>
+
+      <p>
+        The second argument, <code>struct sigevent *sevp</code>, controls how the kernel alerts your process (passing <code>NULL</code> defaults to <code>SIGEV_SIGNAL</code> sending <code>SIGALRM</code> with the timer ID in <code>si_value</code>):
+      </p>
+      <ul>
+        <li><code>SIGEV_NONE</code>: Suppresses notifications; useful when polling remaining time with <code>timer_gettime()</code>.</li>
+        <li><code>SIGEV_SIGNAL</code>: Sends <code>sigev_signo</code> with payload <code>sigev_value</code>; a <code>SA_SIGINFO</code> handler receives <code>si_code == SI_TIMER</code>.</li>
+        <li><code>SIGEV_THREAD</code>: Spawns a detached thread executing <code>sigev_notify_function(sigev_value)</code> on each expiration.</li>
+        <li><code>SIGEV_THREAD_ID</code>: Linux-specific variant directing <code>sigev_signo</code> to a specific kernel thread ID (<code>sigev_notify_thread_id</code>).</li>
+      </ul>
+
+      <h2>Arming, Disarming &amp; Counting Overruns</h2>
+      <p>
+        To start or stop a timer, pass a <code>struct itimerspec</code> to <code>timer_settime()</code>. Setting <code>it_value</code> to <code>{0, 0}</code> disarms the timer; setting <code>it_interval</code> to <code>{0, 0}</code> configures a one-shot timer; passing <code>TIMER_ABSTIME</code> in <code>flags</code> interprets <code>it_value</code> as an absolute timestamp on <code>clockid</code>.
+      </p>
+
+      <pre><code>struct itimerspec {
+    struct timespec it_interval; /* Repeat period (0 = one-shot) */
+    struct timespec it_value;    /* Initial delay (0 = disarm)   */
+};
+
+int timer_settime(timer_t timerid, int flags,
+                  const struct itimerspec *new_value,
+                  struct itimerspec *old_value);
+int timer_getoverrun(timer_t timerid);</code></pre>
+
+      <p>
+        If scheduling delays or a blocked signal mask prevent delivery before the timer expires again, the kernel queues <strong>at most one pending signal per timer</strong>. Extra expirations are recorded as <strong>timer overruns</strong>, which you inspect via <code>timer_getoverrun(timerid)</code> while the timer remains active (once disarmed, it returns <code>0</code>).
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Always arm, read overruns, and disarm with awareness of timer lifetime: <code>timer_getoverrun()</code> only reports valid missed counts while the timer is still active, and <code>SIGEV_SIGNAL</code> delivers the same signal number sequentially unless you inspect the overrun count to account for skipped ticks.
+        </p>
+      </div>
+
+      <h2>Upgrading to <code>progress_bar2.c</code></h2>
+      <p>
+        Replacing <code>alarm()</code> with a <code>CLOCK_MONOTONIC</code> POSIX timer emitting <code>SIGUSR1</code> lets users supply any sub-second refresh interval (such as <code>0.1</code> seconds) on the command line, bounded cleanly between <code>0.001</code> and <code>MIN_SIMULATION_SECS / 2.0</code>.
+      </p>
+      <p>
+        However, fast refresh intervals expose a subtle timing bug in <code>lengthy_task()</code>. Previously, each <code>0.48</code>-second step used <code>nanosleep(&amp;dt, &amp;rem)</code>; when <code>SIGUSR1</code> arrives every <code>0.1</code> seconds, <code>nanosleep()</code> is interrupted mid-sleep and the code only restarts <code>rem</code> once, cutting simulated work drastically short. Even restarting in a loop introduces drift or signal overruns if masked.
+      </p>
+
+      <pre><code>/* Excerpt from lengthy_task() in progress_bar2.c */
+if (-1 == clock_gettime(CLOCK_MONOTONIC, &amp;startts))
+    fatal_error(errno, "clock_gettime");
+timespec_add(dt, startts, &amp;endts);
+do {
+    ret = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &amp;endts, NULL);
+    if (ret != EINTR &amp;&amp; ret &gt; 0)
+        fatal_error(ret, "clock_nanosleep");
+} while (ret != 0);</code></pre>
+
+      <p>
+        Switching to absolute <code>clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &amp;endts, NULL)</code> keeps the wake-up deadline fixed despite frequent <code>SIGUSR1</code> deliveries. After <code>lengthy_task()</code> finishes, <code>short_pause()</code> waits <code>max(3.0, refresh_secs)</code> seconds so the 100% bar stays visible before <code>main()</code> zeroes <code>it_value</code> and calls <code>clean_up()</code> (which sets <code>SIGUSR1</code> to <code>SIG_IGN</code> and erases the line).
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.7</span>
+        <h3>Building a Locale-Aware <code>wallclock</code> (Chapter Ex 5)</h3>
+        <p>
+          Write a program named <code>wallclock</code> that clears the terminal and displays the current wall-clock time formatted according to the user's <code>LC_TIME</code> locale on the top line, overwriting the previous timestamp once per second until terminated.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Call <code>setlocale(LC_ALL, "")</code> at startup so <code>strftime(..., "%c", localtime(&amp;now))</code> honors <code>LC_TIME</code>. Should <code>wallclock</code> use <code>time()</code> or <code>clock_gettime()</code>? Because wall-clock displays step once per second, <code>clock_gettime(CLOCK_REALTIME, &amp;ts)</code> lets you align wake-ups to exact second boundaries (<code>target.tv_sec = ts.tv_sec + 1; target.tv_nsec = 0</code>) via <code>clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &amp;target, NULL)</code>—or drive updates with a <code>CLOCK_REALTIME</code> POSIX interval timer—preventing slow <code>+0.005s</code> drift that causes skipped seconds! Remember to check <code>ret == EINTR</code>, not <code>errno</code>, for <code>clock_nanosleep()</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.8</span>
+        <h3>Experimenting with Nanosecond Timer Overruns (Chapter Ex 6)</h3>
+        <p>
+          Write or run a program <code>timer_overrun_demo &lt;duration_secs&gt; &lt;interval_nsecs&gt;</code> that creates a <code>CLOCK_MONOTONIC</code> timer firing <code>SIGRTMIN</code> every <code>interval_nsecs</code> nanoseconds for <code>duration_secs</code> seconds, sums <code>1 + timer_getoverrun(timerid)</code> in its handler, and prints the total. Test intervals of <code>1000000</code>, <code>100000</code>, <code>10000</code>, and <code>1000</code> ns repeatedly—why do overrun counts fluctuate and diverge at tiny intervals?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            For <code>duration = 2</code> seconds and <code>interval = 10000</code> ns, 200,000 expirations are theoretically scheduled. At sub-10-microsecond periods, kernel timer resolution, interrupt coalescing, CPU scheduling jitter, and the time spent entering/exiting the signal handler prevent individual expirations from resolving independently. Furthermore, because the kernel stops accumulating overruns when the timer is disarmed or if <code>DELAYTIMER_MAX</code> is reached (and the process may sleep or contend for a core during the run), identical runs yield varying totals that underestimate theoretical ticks once the period drops below hardware/kernel timer granularity.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 9c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 9e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

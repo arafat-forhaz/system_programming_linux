@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>13c: Descriptor Redirection (<code>dup</code>, <code>dup2</code>) &amp; Building <code>shellpipe_demo</code> &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How Unix shells wire standard input and output across external programs using dup() and atomic dup2(), lowest-numbered descriptor pitfalls, implementing shellpipe_demo.c, and pipe best practices."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-13-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 13 &middot; 13c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 13 &middot; Module 13c</p>
+        <h1>Descriptor Redirection (<code>dup</code>, <code>dup2</code>) &amp; Building <code>shellpipe_demo</code></h1>
+        <p>
+          Connecting unmodified filter binaries with <code>dup2()</code>, why <code>dup()</code> suffers from signal race conditions, avoiding self-close bugs on closed standard descriptors, and implementing a multi-stage shell pipeline.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 13 modules">
+          <a href="module-a.html" data-module-id="part-13-a">13a</a>
+          <a href="module-b.html" data-module-id="part-13-b">13b</a>
+          <a href="module-c.html" class="active" data-module-id="part-13-c">13c</a>
+          <a href="module-d.html" data-module-id="part-13-d">13d</a>
+          <a href="module-e.html" data-module-id="part-13-e">13e</a>
+          <a href="module-f.html" data-module-id="part-13-f">13f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Existing utilities such as <code>ls</code>, <code>cat</code>, and <code>grep</code> know nothing about your <code>pipefd[]</code> array—they hardcode writes to descriptor <code>1</code> (<code>STDOUT_FILENO</code>) and reads from descriptor <code>0</code> (<code>STDIN_FILENO</code>). Because open file descriptors survive <code>execve()</code>, a shell simply overwrites slot <code>1</code> in the left child and slot <code>0</code> in the right child right after <code>fork()</code> and right before calling <code>exec*</code>.
+        </p>
+      </div>
+
+      <h2>1. Duplicating Descriptors: <code>dup()</code> vs. Atomic <code>dup2()</code></h2>
+      <p>
+        POSIX guarantees that any descriptor-allocating call (<code>open()</code>, <code>pipe()</code>, <code>creat()</code>, <code>socket()</code>, <code>dup()</code>) always picks the <strong>lowest-numbered unused file descriptor</strong> in that process. Traditionally, redirecting <code>stdout</code> required closing descriptor <code>1</code> and immediately calling <code>dup(fd)</code>:
+      </p>
+
+      <pre><code>#include &lt;unistd.h&gt;
+
+int dup(int oldfd);                 /* Lowest unused slot */
+int dup2(int oldfd, int newfd);     /* Atomically replaces newfd with oldfd */</code></pre>
+
+      <p>
+        However, the two-step sequence <code>close(1); dup(pipefd[1]);</code> has a subtle race condition: if an asynchronous signal arrives right after <code>close(1)</code> and the signal handler opens a file, that handler grabs slot <code>1</code>—causing <code>dup()</code> to land in slot <code>3</code> instead of standard output! For that reason, <code>dup()</code> is considered obsolete for redirection in favor of <code>dup2(oldfd, newfd)</code>, which closes <code>newfd</code> (if open) and duplicates <code>oldfd</code> into <code>newfd</code> in a single atomic kernel step. (Linux also offers <code>dup3(oldfd, newfd, O_CLOEXEC)</code> to set close-on-exec atomically.)
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Beware of an edge case when standard descriptors start out closed (e.g., daemonized environments): if descriptor <code>0</code> or <code>1</code> was closed before calling <code>pipe(pipefd)</code>, <code>pipe()</code> itself receives <code>0</code> or <code>1</code>! Calling <code>dup2(pipefd[0], STDIN_FILENO)</code> followed unconditionally by <code>close(pipefd[0])</code> would then become <code>dup2(0, 0); close(0);</code>—closing the very standard input you intended to keep! Always guard with <code>if (pipefd[0] != STDIN_FILENO)</code> before calling <code>dup2()</code> and closing <code>pipefd[0]</code>.
+        </p>
+      </div>
+
+      <h2>2. Simulating a Shell Pipeline: <code>shellpipe_demo.c</code></h2>
+      <p>
+        Putting <code>pipe()</code>, <code>fork()</code>, <code>dup2()</code>, and <code>execlp()</code> together yields a working two-command shell pipeline simulator (e.g., <code>./shellpipe_demo ls wc</code>). Notice how each child closes <em>both</em> original <code>fd[READ_FD]</code> and <code>fd[WRITE_FD]</code> descriptors after wiring <code>dup2()</code>, and the parent closes both ends as well before waiting:
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;unistd.h&gt;
+
+enum { READ_FD = 0, WRITE_FD = 1 };
+
+int main(int argc, char *argv[])
+{
+    int fd[2];
+
+    if (argc &lt; 3) {
+        fprintf(stderr, "Usage: %s &lt;prog1&gt; &lt;prog2&gt;\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (pipe(fd) == -1) {
+        perror("pipe");
+        return EXIT_FAILURE;
+    }
+
+    switch (fork()) { /* Child 1: stdout -&gt; pipe write end */
+    case -1: perror("fork"); return EXIT_FAILURE;
+    case 0:
+        if (fd[WRITE_FD] != STDOUT_FILENO) {
+            if (dup2(fd[WRITE_FD], STDOUT_FILENO) == -1) {
+                perror("dup2");
+                _exit(EXIT_FAILURE);
+            }
+        }
+        if (fd[READ_FD] != STDOUT_FILENO) close(fd[READ_FD]);
+        if (fd[WRITE_FD] != STDOUT_FILENO) close(fd[WRITE_FD]);
+        execlp(argv[1], argv[1], (char *)NULL);
+        perror("execlp");
+        _exit(EXIT_FAILURE);
+    default:
+        break;
+    }
+
+    switch (fork()) { /* Child 2: stdin &lt;- pipe read end */
+    case -1: perror("fork"); return EXIT_FAILURE;
+    case 0:
+        if (fd[READ_FD] != STDIN_FILENO) {
+            if (dup2(fd[READ_FD], STDIN_FILENO) == -1) {
+                perror("dup2");
+                _exit(EXIT_FAILURE);
+            }
+        }
+        if (fd[READ_FD] != STDIN_FILENO) close(fd[READ_FD]);
+        if (fd[WRITE_FD] != STDIN_FILENO) close(fd[WRITE_FD]);
+        execlp(argv[2], argv[2], (char *)NULL);
+        perror("execlp");
+        _exit(EXIT_FAILURE);
+    default:
+        break;
+    }
+
+    close(fd[READ_FD]);
+    close(fd[WRITE_FD]);
+    for (int i = 0; i &lt; 2; i++)
+        if (wait(NULL) == -1) break;
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <h2>3. Consolidated Pipe Best-Practices Checklist</h2>
+      <p>
+        Before writing production code around pipes or FIFOs, keep these invariants firmly in mind:
+      </p>
+      <ul>
+        <li><strong>Reader exits early:</strong> Writing to a pipe with zero open read ends triggers <code>SIGPIPE</code> (default fatal); if caught or ignored, <code>write()</code> returns <code>-1</code> with <code>errno = EPIPE</code>.</li>
+        <li><strong>Writer hangs / EOF:</strong> As long as even one open write descriptor exists anywhere, <code>read()</code> on an empty pipe blocks; EOF (<code>0</code>) arrives only after the <em>last</em> write descriptor closes.</li>
+        <li><strong>Writer blocking threshold:</strong> A blocking <code>write()</code> to a nearly full pipe suspends until at least <code>PIPE_BUF</code> free bytes exist (or all <code>n</code> bytes fit when <code>n &lt;= PIPE_BUF</code>).</li>
+        <li><strong>Exclusive destructive reads:</strong> If multiple processes read from the same pipe, they compete—no two readers receive the same bytes.</li>
+        <li><strong>Atomicity vs. chunking:</strong> Writes &le; <code>PIPE_BUF</code> are atomic; non-empty blocking reads return immediately with whatever bytes are currently buffered (up to requested size) unless a sleeping writer triggers the full-count rule.</li>
+      </ul>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.5</span>
+        <h3>Extending <code>shellpipe_demo</code> to Arbitrary-Length Pipelines (Chapter Ex 1)</h3>
+        <p>
+          Generalize <code>shellpipe_demo.c</code> so that invoking <code>./shellpipe_demo cmd1 '|' cmd2 '|' cmd3 ... '|' cmdK</code> splits arguments on literal <code>"|"</code> tokens (supporting command options/arguments too!) and executes an <code>N</code>-stage pipeline matching <code>cmd1 | cmd2 | ... | cmdK</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Parse <code>argv[1..argc-1]</code> into an array of <code>char **cmds[]</code> segments (replacing each standalone <code>"|"</code> pointer with <code>NULL</code> to terminate the preceding command's <code>execvp()</code> vector!). For <code>N</code> commands, loop <code>i = 0 .. N-1</code> keeping track of <code>prev_read = -1</code>. If <code>i &lt; N - 1</code>, create <code>pipe(cur_pipe)</code> before <code>fork()</code>. In child <code>i</code>: if <code>prev_read != -1</code>, wire <code>dup2(prev_read, STDIN_FILENO)</code> and close <code>prev_read</code>; if <code>i &lt; N - 1</code>, wire <code>dup2(cur_pipe[1], STDOUT_FILENO)</code> and close both <code>cur_pipe[0]</code> and <code>cur_pipe[1]</code>; then call <code>execvp(cmds[i][0], cmds[i])</code>. In the parent: close <code>prev_read</code> (if valid), close <code>cur_pipe[1]</code>, and set <code>prev_read = cur_pipe[0]</code> before advancing, finally waiting for all <code>N</code> children.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.6</span>
+        <h3>Testing the Closed-<code>stdin</code> Redirection Trap</h3>
+        <p>
+          Write a short C test that calls <code>close(STDIN_FILENO)</code> right before <code>pipe(fd)</code>, then compares what happens when Child 2 naively executes <code>dup2(fd[0], STDIN_FILENO); close(fd[0]);</code> versus guarding with <code>if (fd[0] != STDIN_FILENO)</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because <code>STDIN_FILENO</code> (<code>0</code>) was closed first, <code>pipe(fd)</code> allocates <code>fd[0] = 0</code> and <code>fd[1] = 3</code> (or <code>1</code> if stdout was closed). Without the guard, <code>dup2(0, 0)</code> is a no-op (returning <code>0</code>), and the very next line <code>close(0)</code> closes standard input! Any <code>exec</code>'d filter then immediately fails with <code>EBADF</code> on <code>read(0, ...)</code>. Guarding with <code>if (fd[0] != STDIN_FILENO) { dup2(...); close(fd[0]); }</code> preserves descriptor <code>0</code> intact.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 13b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 13d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

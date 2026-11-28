@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>9f: Real-Time Signals &amp; Coordinating Multiple Timers &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Scaling beyond SIGUSR1 and SIGUSR2 using POSIX.1-2001 real-time signals (SIGRTMIN to SIGRTMAX), FIFO queuing and priority delivery order, building posix_timer_demo1.c, and comparing all Linux sleep and timer APIs."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-9-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 9 &middot; 9f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 9 &middot; Module 9f</p>
+        <h1>Real-Time Signals &amp; Coordinating Multiple Timers</h1>
+        <p>
+          Assigning dedicated POSIX real-time signals from <code>SIGRTMIN</code> to <code>SIGRTMAX</code> to concurrent timers, understanding FIFO queuing versus priority delivery, dissecting <code>posix_timer_demo1.c</code>, and choosing the right timer or sleep API.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 9 modules">
+          <a href="module-a.html" data-module-id="part-9-a">9a</a>
+          <a href="module-b.html" data-module-id="part-9-b">9b</a>
+          <a href="module-c.html" data-module-id="part-9-c">9c</a>
+          <a href="module-d.html" data-module-id="part-9-d">9d</a>
+          <a href="module-e.html" data-module-id="part-9-e">9e</a>
+          <a href="module-f.html" class="active" data-module-id="part-9-f">9f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A process only has two unassigned standard signals (<code>SIGUSR1</code> and <code>SIGUSR2</code>), and blocked standard signals coalesce into a single bit. When an application animates multiple sprites or tracks several independent peripherals at once, <strong>real-time signals</strong> provide a guaranteed pool of queued, prioritized signal channels—one per timer.
+        </p>
+      </div>
+
+      <h2>POSIX Real-Time Signals: Queuing &amp; Priority</h2>
+      <p>
+        Introduced in Linux 2.2 and standardized in POSIX.1-2001, real-time signals carry no predefined kernel meaning and occupy the numeric range <code>SIGRTMIN</code> through <code>SIGRTMAX</code>. Every conforming system provides at least 8 real-time signals (Linux exposes 32 on x86-64, though glibc reserves a couple internally for threading).
+      </p>
+      <p>
+        Three properties distinguish real-time signals from standard signals (numbers 1–31):
+      </p>
+      <ul>
+        <li><strong>Dynamic bounds:</strong> Never hardcode numbers; always refer to <code>SIGRTMIN + n</code> after verifying <code>SIGRTMIN + n &lt;= SIGRTMAX</code>.</li>
+        <li><strong>FIFO queuing:</strong> Multiple instances of the same blocked real-time signal queue up in arrival order instead of collapsing into one pending bit.</li>
+        <li><strong>Numeric priority:</strong> When distinct pending real-time signals unblock simultaneously, lower-numbered signals (such as <code>SIGRTMIN + 1</code>) are delivered before higher-numbered ones (<code>SIGRTMIN + 7</code>).</li>
+      </ul>
+
+      <h2>Driving Eight Timers in <code>posix_timer_demo1.c</code></h2>
+      <p>
+        To observe concurrent timers and real-time priority ordering in action, <code>posix_timer_demo1.c</code> creates 8 <code>CLOCK_MONOTONIC</code> timers whose repeat periods are multiples of the first eight primes (<code>{2, 3, 5, 7, 11, 13, 17, 19} * 0.4s</code>). Each timer sends a unique signal <code>SIGRTMIN + 1 + i</code> to a single shared <code>SA_SIGINFO | SA_RESTART</code> handler.
+      </p>
+
+      <pre><code>/* Handler &amp; timer registration pattern in posix_timer_demo1.c */
+sa.sa_flags = SA_SIGINFO | SA_RESTART;
+sa.sa_sigaction = sighandler;
+sigfillset(&amp;sa.sa_mask); /* Block all other signals while handler runs */
+for (i = 0; i &lt; numtimers; i++) {
+    if (-1 == sigaction(SIGRTMIN + 1 + i, &amp;sa, NULL))
+        fatal_error(errno, "sigaction");
+}
+
+sev.sigev_notify = SIGEV_SIGNAL;
+for (i = 0; i &lt; numtimers; i++) {
+    sev.sigev_signo = SIGRTMIN + 1 + i;
+    sev.sigev_value.sival_int = i; /* Pass index cleanly via union sigval */
+    if (-1 == timer_create(CLOCKID, &amp;sev, &amp;timerid[i]))
+        fatal_error(errno, "timer_create");
+}</code></pre>
+
+      <p>
+        Because <code>sigfillset(&amp;sa.sa_mask)</code> blocks all other signals whenever <code>sighandler()</code> executes, any timers expiring while the handler is busy queue their real-time signals. Once the handler returns, pending signals drain in lowest-number-first order—printing smaller prime intervals before larger ones while <code>main()</code> waits for <code>'q'</code>.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <code>union sigval</code> contains both <code>int sival_int</code> and <code>void *sival_ptr</code>. Passing the small integer index <code>i</code> in <code>sival_int</code> avoids pointer dereferencing altogether inside the signal handler—or if passing <code>&amp;timerid[i]</code> in <code>sival_ptr</code>, treat the dereferenced value as an opaque <code>timer_t</code> handle to compare against <code>timerid[]</code>, never as an array subscript.
+        </p>
+      </div>
+
+      <h2>Chapter 9 Reference: Sleep &amp; Timer APIs</h2>
+      <p>
+        Choosing the right timing primitive depends on whether your process wants to block passively or continue running between periodic notifications, and whether signal interactions or cumulative drift matter:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>API</th>
+            <th>Blocks Caller?</th>
+            <th>Resolution</th>
+            <th>Notes &amp; Recommendation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>sleep()</code> / <code>usleep()</code></td>
+            <td>Yes</td>
+            <td>1 s / 1 &mu;s</td>
+            <td>Legacy; may interact with <code>SIGALRM</code> and obsolete in POSIX.1-2008.</td>
+          </tr>
+          <tr>
+            <td><code>nanosleep()</code></td>
+            <td>Yes</td>
+            <td>Nanosecond</td>
+            <td>Signal-safe; returns remainder on <code>EINTR</code> (relative drift if restarted often).</td>
+          </tr>
+          <tr>
+            <td><code>clock_nanosleep()</code></td>
+            <td>Yes</td>
+            <td>Nanosecond</td>
+            <td>Selects clock + <code>TIMER_ABSTIME</code> to eliminate drift; returns errno directly.</td>
+          </tr>
+          <tr>
+            <td><code>alarm()</code></td>
+            <td>No</td>
+            <td>1 s</td>
+            <td>One-shot <code>SIGALRM</code>; cancels previous alarm and returns seconds left.</td>
+          </tr>
+          <tr>
+            <td><code>setitimer()</code></td>
+            <td>No</td>
+            <td>Microsecond</td>
+            <td>Marked obsolete in POSIX.1-2008; one timer per domain.</td>
+          </tr>
+          <tr>
+            <td><code>timer_create()</code> / <code>timer_settime()</code></td>
+            <td>No</td>
+            <td>Nanosecond</td>
+            <td>Modern POSIX standard; multiple timers, <code>sigevent</code>, and <code>timer_getoverrun()</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.11</span>
+        <h3>Fixing Pointer-Index &amp; Stdio Bugs in <code>posix_timer_demo1.c</code></h3>
+        <p>
+          In Listing 9-13 (p. 485), <code>main()</code> sets <code>sev.sigev_value.sival_ptr = &amp;(timerid[i]);</code> and <code>sighandler()</code> does <code>long timerid = *(long*)(si-&gt;si_value.sival_ptr); write(..., idstr[timerid], ...); fflush(stdout);</code>. Identify the two serious defects here and fix the program cleanly.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            First, <code>timer_t</code> on Linux/glibc is an opaque kernel timer handle (often a large memory pointer or kernel ID, <em>not</em> an integer <code>0..7</code>), so indexing <code>idstr[timerid]</code> causes an out-of-bounds crash (<code>SIGSEGV</code>). Replace that with <code>sev.sigev_value.sival_int = i;</code> at creation and <code>int idx = si-&gt;si_value.sival_int;</code> inside <code>sighandler()</code> (or compare <code>sig - SIGRTMIN - 1</code>). Second, remove <code>fflush(stdout);</code> from <code>sighandler()</code>: <code>write(STDOUT_FILENO, ...)</code> writes directly to the file descriptor without touching stdio buffers, whereas <code>fflush()</code> is not async-signal-safe!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.12</span>
+        <h3>Comparing Queued Real-Time Signals vs. Standard Signals Under Load</h3>
+        <p>
+          Modify your corrected <code>posix_timer_demo1.c</code> to replace <code>SIGRTMIN + 1 + i</code> with <code>SIGUSR1</code>/<code>SIGUSR2</code> for two timers running at <code>0.05s</code> and <code>0.07s</code> while adding a <code>0.25s</code> <code>nanosleep()</code> inside the handler (keeping <code>sigfillset(&amp;sa.sa_mask)</code>). Explain the difference in how fast-ticking expirations behave compared to real-time signals.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            While the handler sleeps for <code>0.25s</code>, the <code>0.05s</code> timer expires five times. With standard signals (<code>SIGUSR1</code>), the kernel merges all five blocked signals into a single pending bit—the handler runs once upon unblock, dropping four events (though <code>timer_getoverrun()</code> could still count them). With real-time signals (<code>SIGRTMIN + 1</code>), remember that per-timer signal queuing still caps pending signals from a single POSIX timer to one (incrementing overruns), whereas multiple distinct timers or <code>sigqueue()</code> events queue separately and drain in lowest-number-first priority order!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 9e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-10/module-a.html" data-next-link>Next: 10a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>11e: Asynchronous Reaping with SIGCHLD &amp; Zombie Prevention &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing reliable asynchronous child reaping with SIGCHLD: why synchronous wait/polling falls short, six classic SIGCHLD handler pitfalls, SIG_IGN vs. SA_NOCLDWAIT, SA_SIGINFO si_pid/si_code reaping, and compensating for coalesced signals."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-11-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 11 &middot; 11e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 11 &middot; Module 11e</p>
+        <h1>Asynchronous Reaping with <code>SIGCHLD</code> &amp; Zombie Prevention</h1>
+        <p>
+          Reaping children without blocking or wasting CPU cycles in polling loops: the six pitfalls of <code>SIGCHLD</code> handlers, opting out with <code>SIG_IGN</code> or <code>SA_NOCLDWAIT</code>, <code>SA_SIGINFO</code> reaping, and sweeping coalesced signals.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 11 modules">
+          <a href="module-a.html" data-module-id="part-11-a">11a</a>
+          <a href="module-b.html" data-module-id="part-11-b">11b</a>
+          <a href="module-c.html" data-module-id="part-11-c">11c</a>
+          <a href="module-d.html" data-module-id="part-11-d">11d</a>
+          <a href="module-e.html" class="active" data-module-id="part-11-e">11e</a>
+          <a href="module-f.html" data-module-id="part-11-f">11f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Children terminate asynchronously with respect to their parent—a shell launching a background job cannot block on <code>wait()</code> and shouldn't spin polling with <code>WNOHANG</code>. Instead, the kernel delivers <code>SIGCHLD</code> when a child exits or stops, letting the parent do real work and reap children only when notified.
+        </p>
+      </div>
+
+      <h2>Six Traps in <code>SIGCHLD</code> Handler Design</h2>
+      <p>
+        Moving <code>waitpid()</code> inside a <code>SIGCHLD</code> handler looks simple at first glance, yet subtle kernel and library interactions can leave zombies behind or corrupt program state unless you handle six rules:
+      </p>
+      <ol>
+        <li><strong>Standard signals are not queued:</strong> If several children terminate nearly simultaneously while <code>SIGCHLD</code> is blocked inside the handler, extra pending <code>SIGCHLD</code> signals merge into one—leaving uncollected zombies unless the parent performs a non-blocking sweep or loops on <code>waitpid(-1, &amp;status, WNOHANG)</code>.</li>
+        <li><strong>Avoid <code>SA_NODEFER</code> reentrancy hazards:</strong> Leaving <code>SIGCHLD</code> unmasked inside its own handler risks nested reentrancy over non-reentrant state.</li>
+        <li><strong>Call only async-signal-safe functions:</strong> Never use buffered <code>printf()</code> inside a production handler; write diagnostics with <code>write()</code>.</li>
+        <li><strong>Save and restore <code>errno</code>:</strong> Every <code>wait*()</code> call can overwrite the single process-wide <code>errno</code>; save <code>int saved_errno = errno;</code> on entry and restore it before returning.</li>
+        <li><strong>Target specific PIDs via <code>SA_SIGINFO</code>:</strong> Rather than reaping an arbitrary child with <code>wait(&amp;status)</code>, inspect <code>siginfo-&gt;si_pid</code> and <code>siginfo-&gt;si_code</code> (<code>CLD_EXITED</code>, <code>CLD_KILLED</code>, <code>CLD_DUMPED</code>, <code>CLD_STOPPED</code>, <code>CLD_CONTINUED</code>).</li>
+        <li><strong>Install the handler before <code>fork()</code>:</strong> If a child exits before <code>sigaction(SIGCHLD, ...)</code> runs, the signal is lost.</li>
+      </ol>
+
+      <h2>Opting Out: <code>SIG_IGN</code> vs. <code>SA_NOCLDWAIT</code></h2>
+      <p>
+        If a parent never needs a child's exit status and simply wants to prevent zombies, POSIX provides two ways to opt out—both distinct from leaving <code>SIGCHLD</code> at its default <code>SIG_DFL</code> (which ignores the signal <em>while still creating zombies</em>):
+      </p>
+      <ul>
+        <li><strong><code>SIG_IGN</code> disposition:</strong> Setting <code>SIGCHLD</code> to <code>SIG_IGN</code> tells the kernel not to send <code>SIGCHLD</code> and to discard child exit statuses immediately without creating zombies.</li>
+        <li><strong><code>SA_NOCLDWAIT</code> flag:</strong> Setting <code>sigact.sa_flags = SA_NOCLDWAIT</code> (with <code>SIG_DFL</code> or a handler) likewise prevents zombies by discarding child statuses. However, on Linux a <code>SIGCHLD</code> signal is still generated—so calling <code>wait()</code> inside the handler fails with <code>ECHILD</code> after all children finish. Never combine <code>SA_NOCLDWAIT</code> with a reaping handler.</li>
+      </ul>
+
+      <h2>Hybrid Reaping: Handler + Final Non-Blocking Sweep</h2>
+      <p>
+        In <code>sighandler_wait_demo.c</code>, the parent registers an <code>SA_SIGINFO</code> handler that saves <code>errno</code>, waits explicitly on <code>siginfo-&gt;si_pid</code> with <code>WUNTRACED | WCONTINUED</code>, and increments a <code>volatile sig_atomic_t sigchld_count</code> whenever a child terminates.
+      </p>
+
+      <pre><code>void handle_sigchld(int signum, siginfo_t *siginfo, void *unused)
+{
+    int status;
+    int saved_errno = errno;
+    pid_t pid = waitpid(siginfo-&gt;si_pid, &amp;status, WUNTRACED | WCONTINUED);
+
+    if (pid &gt; 0 &amp;&amp; (siginfo-&gt;si_code == CLD_EXITED ||
+                    siginfo-&gt;si_code == CLD_KILLED ||
+                    siginfo-&gt;si_code == CLD_DUMPED)) {
+        sigchld_count++;
+    }
+    errno = saved_errno;
+}</code></pre>
+
+      <p>
+        Because simultaneous exits (such as launching four children that all <code>sleep(1)</code> and exit together) can coalesce <code>SIGCHLD</code> signals, <code>main()</code> blocks <code>SIGCHLD</code> with <code>sigprocmask(SIG_BLOCK, &amp;blocked_set, NULL)</code> before exiting and drains any remaining zombies using <code>while (waitpid(-1, &amp;status, WNOHANG) &gt; 0)</code>. Blocking <code>SIGCHLD</code> during that final sweep prevents the handler and <code>main()</code> from racing on the same child.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice the alternative production pattern: inside a <code>SIGCHLD</code> handler registered without <code>SA_NOCLDWAIT</code>, looping <code>while ((pid = waitpid(-1, &amp;status, WNOHANG)) &gt; 0)</code> automatically reaps every child that exited while signals were coalesced, eliminating leftover zombies in a single handler invocation.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.9</span>
+        <h3><code>SIGCHLD</code> Handler Semantics &amp; Synchronous <code>sigwait()</code> (Chapter Ex 5)</h3>
+        <p>
+          Answer these two questions without guessing: (a) If a program installs a <code>SIGCHLD</code> handler that does <em>not</em> call any <code>wait()</code> function, and <code>main()</code> calls <code>wait()</code> after a child exits and the handler returns, is the child's status still available to reap? (b) If instead a program blocks <code>SIGCHLD</code> with <code>sigmask</code> and calls <code>sigwait(&amp;sigmask, &amp;sig)</code>, what must it still do when <code>sig == SIGCHLD</code> to prevent a zombie?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <strong>(a) Yes:</strong> Catching <code>SIGCHLD</code> only notifies the parent; unless the disposition was set to <code>SIG_IGN</code> or <code>SA_NOCLDWAIT</code> was enabled, the child stays in the zombie state until a <code>wait()</code>-family call explicitly reaps it, so <code>wait()</code> in <code>main()</code> still succeeds. <strong>(b) Call <code>wait()</code> or <code>waitpid()</code>:</strong> <code>sigwait()</code> merely consumes the pending <code>SIGCHLD</code> signal notification from the queue; it never collects the child's exit status or frees its process-table slot. The program must still call <code>waitpid(-1, &amp;status, WNOHANG)</code> (typically in a loop) after <code>sigwait()</code> returns <code>SIGCHLD</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.10</span>
+        <h3>Implementing <code>cascade</code> with Sequential <code>SIGTERM</code> Chains (Chapter Ex 4)</h3>
+        <p>
+          Write a program <code>cascade &lt;N&gt;</code> (assume <code>N &lt; 128</code>) that forks <code>N</code> children <code>p1, p2, ..., pN</code>. Each child prints its PID and suspends itself; after 10 seconds, <code>main()</code> sends <code>SIGTERM</code> to <code>p1</code>. When <code>p1</code> catches it, it prints <code>Process &lt;pid1&gt; terminated</code> and triggers <code>p2</code>, which triggers <code>p3</code>, and so on down to <code>pN</code> before the parent reaps all children and exits.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            If child <code>i</code> only knows the PIDs of children created <em>before</em> it (from the parent's <code>pid[]</code> array inherited at <code>fork()</code>), have the parent send <code>SIGTERM</code> to the <em>last</em> child or store all PIDs in reverse—or even cleaner, fork in reverse order (or pass the next PID via a shared pipe/file, or fork <code>pN</code> down to <code>p1</code> so <code>p1</code> already inherits <code>p2</code>'s PID, <code>p2</code> inherits <code>p3</code>'s PID, etc.!). In each child, install a <code>sigaction(SIGTERM, ...)</code> handler that sets a <code>volatile sig_atomic_t got_term = 1</code> flag, wait in a <code>sigsuspend()</code> loop, print <code>Process &lt;pid&gt; terminated\n</code>, call <code>kill(next_pid, SIGTERM)</code> if <code>next_pid &gt; 0</code>, and <code>_exit(0)</code>. Finally, the parent waits for all <code>N</code> children to avoid zombies.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 11d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 11f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

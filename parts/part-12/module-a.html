@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>12a: IPC Taxonomy: Shared Memory vs. Data Transfer &amp; POSIX vs. System V &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Foundations of Unix interprocess communication (IPC): why disjoint process address spaces require IPC, shared memory vs. kernel data-transfer channels, System V vs. POSIX IPC APIs, and comparing message queues, semaphores, and shared memory."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-12-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 12 &middot; 12a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 12 &middot; Module 12a</p>
+        <h1>IPC Taxonomy: Shared Memory vs. Data Transfer &amp; POSIX vs. System V</h1>
+        <p>
+          How isolated Linux processes exchange data safely: why disk files fall short, shared-memory mappings versus kernel-mediated data channels, and choosing between POSIX and System V IPC APIs.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 12 modules">
+          <a href="module-a.html" class="active" data-module-id="part-12-a">12a</a>
+          <a href="module-b.html" data-module-id="part-12-b">12b</a>
+          <a href="module-c.html" data-module-id="part-12-c">12c</a>
+          <a href="module-d.html" data-module-id="part-12-d">12d</a>
+          <a href="module-e.html" data-module-id="part-12-e">12e</a>
+          <a href="module-f.html" data-module-id="part-12-f">12f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Threads inside a single process share global variables automatically, whereas separate processes live inside completely disjoint virtual address spaces. Every <strong>interprocess communication (IPC) facility</strong> bridges that isolation in one of two ways: either by mapping a piece of physical RAM into multiple processes at once, or by asking the kernel to shuttle bytes through a protected channel.
+        </p>
+      </div>
+
+      <h2>Why Disk Files Aren't Enough</h2>
+      <p>
+        Multi-process architectures—such as web browsers isolating tabs, database engines, and desktop environments—must coordinate actions and pass data continuously. In Part 11, our parent and child communicated by writing and reading a shared disk file using ad-hoc signals (<code>sync_io_demo.c</code>) or <code>O_APPEND</code> plus <code>pread()</code> (<code>waitpid_demo.c</code>).
+      </p>
+      <p>
+        While workable as a learning exercise, exchanging data through regular files is slow due to filesystem and storage overhead, forces the programmer to guard against offset races manually, and leaves the file exposed to unrelated third-party processes unless advisory file locks are added. Dedicated Unix IPC facilities solve both speed and coordination cleanly.
+      </p>
+
+      <h2>Shared Memory vs. Data Transfer IPC</h2>
+      <p>
+        Almost every Unix IPC facility falls into one of two architectural models, trading programmer effort against kernel involvement:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Dimension</th>
+            <th>Shared Memory IPC</th>
+            <th>Data Transfer IPC</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Mechanism</td>
+            <td>Maps a shared RAM region (or file) into each process's virtual address space.</td>
+            <td>Copies bytes through a kernel-managed buffer (pipes, sockets, message queues).</td>
+          </tr>
+          <tr>
+            <td>Data Operations</td>
+            <td>Direct CPU loads and stores—no system call per read/write after setup.</td>
+            <td>System calls on every transfer (<code>read()</code>/<code>write()</code> or <code>mq_send()</code>/<code>mq_receive()</code>).</td>
+          </tr>
+          <tr>
+            <td>Performance</td>
+            <td>Fastest IPC available; zero kernel copying during data exchange.</td>
+            <td>Slower due to user/kernel transitions and data copying into kernel buffers.</td>
+          </tr>
+          <tr>
+            <td>Synchronization</td>
+            <td>Programmer must prevent race conditions explicitly (e.g., via semaphores).</td>
+            <td>Kernel enforces mutual exclusion on channel operations automatically.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Two Classic Unix APIs: System V vs. POSIX</h2>
+      <p>
+        Running <code>apropos interprocess communication</code> turns up documentation for signals, pipes (<code>pipe(3posix)</code>), local sockets (<code>unix(7)</code>), and two parallel families providing <strong>message queues</strong>, <strong>semaphores</strong>, and <strong>shared memory</strong>:
+      </p>
+      <ul>
+        <li><strong>System V IPC (<code>svipc(7)</code> / <code>sysvipc(7)</code>):</strong> Introduced in AT&amp;T's 1983 System V release (<code>shmget</code>, <code>semget</code>, <code>msgget</code>). Widely supported on legacy Unix systems, but uses integer IPC keys and separate creation/initialization steps that complicate code.</li>
+        <li><strong>POSIX IPC:</strong> A newer, cleaner interface modeled after traditional Unix file I/O (<code>shm_open</code>, <code>sem_open</code>, <code>mq_open</code>). All three POSIX facilities share consistent slash-prefixed naming (<code>/name</code>), file-style permission modes, and descriptor/unlink semantics.</li>
+      </ul>
+
+      <h2>Preview of the Three Core Facilities</h2>
+      <p>
+        Before diving into each API across the rest of Part 12, compare what each POSIX/System V facility actually models:
+      </p>
+      <ul>
+        <li><strong>Shared Memory:</strong> Creates a shareable memory object (or segment) mapped directly into multiple processes' virtual address spaces for high-throughput, zero-copy reads and writes.</li>
+        <li><strong>Semaphores:</strong> Not a data-transfer channel, but a synchronization primitive—an integer restricted to non-negative values with atomic increment (<code>sem_post()</code>) and decrement (<code>sem_wait()</code>, which blocks at <code>0</code>) to serialize access to shared resources.</li>
+        <li><strong>Message Queues:</strong> Kernel-managed priority mailboxes where senders enqueue discrete messages and receivers retrieve one complete, highest-priority message at a time via destructive reads.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Even signals qualify as an IPC facility under the broad definition of coordinating multi-process execution—as we saw when synchronizing parent and child I/O in Part 11. Part 12 focuses on POSIX shared memory, POSIX semaphores (with a brief look at System V semaphores), and POSIX message queues; pipes, FIFOs, and sockets follow in later chapters.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.1</span>
+        <h3>Choosing Between Shared Memory and Data Transfer IPC</h3>
+        <p>
+          Suppose Process A captures 4K video frames at 60 fps for Process B to encode, while Process C occasionally dispatches urgent shutdown or bitrate commands to Process B. Which IPC category fits each stream, and why?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            High-bandwidth 4K video frames (~1.5 GB/s raw) belong in <strong>shared memory IPC</strong> (paired with semaphores for frame handoff) because copying gigabytes per second through kernel buffers via data-transfer syscalls would saturate CPU and memory bandwidth. Low-volume control commands benefit from <strong>data-transfer IPC</strong> such as a POSIX message queue, where discrete message boundaries, priority ordering (urgent shutdown ahead of routine updates), and built-in kernel synchronization keep the code simple and race-free.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.2</span>
+        <h3>Inspecting Live POSIX and System V IPC Objects on Linux</h3>
+        <p>
+          Use standard Linux inspection tools to list active System V IPC resources alongside active POSIX shared memory and semaphore objects on your machine. Identify where POSIX objects appear in the virtual filesystem.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Run <code>ipcs -a</code> (or <code>lsipc</code>) to inspect System V message queues, semaphore arrays, and shared memory segments currently allocated in the kernel. On Linux, POSIX shared memory objects and named semaphores live inside the in-memory <code>tmpfs</code> mounted at <code>/dev/shm</code> (named <code>sem.&lt;name&gt;</code> for named semaphores), so <code>ls -la /dev/shm</code> reveals them directly, while POSIX message queues appear in the <code>mqueue</code> virtual filesystem when mounted (commonly at <code>/dev/mqueue</code>).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-11/module-f.html" data-prev-link>&larr; Prev: 11f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 12b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>5c: The Password Database, getpwuid() &amp; getpwent() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Translating between numeric UIDs and usernames using /etc/passwd, struct passwd, getpwuid(), getpwnam(), and iterating all user accounts safely with setpwent(), getpwent(), and endpwent()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-5-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 5 &middot; 5c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 5 &middot; Module 5c</p>
+        <h1>The Password Database, <code>getpwuid()</code> &amp; <code>getpwent()</code></h1>
+        <p>
+          Mapping numeric user IDs back to human-readable login names via <code>/etc/passwd</code>, avoiding static-buffer overwrites in <code>getpwuid()</code>, and iterating every system account cleanly with <code>getpwent()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 5 modules">
+          <a href="module-a.html" data-module-id="part-5-a">5a</a>
+          <a href="module-b.html" data-module-id="part-5-b">5b</a>
+          <a href="module-c.html" class="active" data-module-id="part-5-c">5c</a>
+          <a href="module-d.html" data-module-id="part-5-d">5d</a>
+          <a href="module-e.html" data-module-id="part-5-e">5e</a>
+          <a href="module-f.html" data-module-id="part-5-f">5f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Binary kernel structures store numeric <code>uid_t</code> values rather than variable-length usernames. To turn those numbers back into names like <code>root</code> or <code>stewart</code>—or to walk every user account in order—Linux provides a standardized library iterator API over <code>/etc/passwd</code> (and network directories like LDAP/NIS), sparing your code from parsing colon-delimited lines by hand.
+        </p>
+      </div>
+
+      <h2>Finding the User Database API</h2>
+      <p>
+        Running <code>apropos -s2,3 user | grep name</code> filters manual pages in Sections 2 and 3 to locate user-lookup routines. While <code>getlogin()</code> only returns the calling session's username, <code>getpwnam(3)</code> and its <code>SEE ALSO</code> sibling <code>getpwuid(3)</code> query the system user database by name or by numeric UID.
+      </p>
+      <p>
+        Every Linux account has an entry in the world-readable plaintext file <code>/etc/passwd</code> (documented in <code>passwd(5)</code>). Each line holds seven colon-separated fields (POSIX.1-2024 requires five, treating password and comment fields as optional):
+      </p>
+
+      <pre><code>linus:x:501:600:Linus Torvalds:/home/linus:/bin/bash</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Field</th>
+            <th><code>struct passwd</code> Member</th>
+            <th>Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>linus</code></td>
+            <td><code>char *pw_name</code></td>
+            <td>Account username</td>
+          </tr>
+          <tr>
+            <td><code>x</code></td>
+            <td><code>char *pw_passwd</code></td>
+            <td>Encrypted password, or <code>x</code> when stored in <code>/etc/shadow</code></td>
+          </tr>
+          <tr>
+            <td><code>501</code></td>
+            <td><code>uid_t pw_uid</code></td>
+            <td>Numeric User ID</td>
+          </tr>
+          <tr>
+            <td><code>600</code></td>
+            <td><code>gid_t pw_gid</code></td>
+            <td>Primary numeric Group ID</td>
+          </tr>
+          <tr>
+            <td><code>Linus Torvalds</code></td>
+            <td><code>char *pw_gecos</code></td>
+            <td>GECOS / comment field (usually full name)</td>
+          </tr>
+          <tr>
+            <td><code>/home/linus</code></td>
+            <td><code>char *pw_dir</code></td>
+            <td>Absolute path to home directory</td>
+          </tr>
+          <tr>
+            <td><code>/bin/bash</code></td>
+            <td><code>char *pw_shell</code></td>
+            <td>Default login shell</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Looking Up a Single User: <code>getpwuid()</code> &amp; <code>getpwnam()</code></h2>
+      <p>
+        Declared in <code>&lt;pwd.h&gt;</code>, <code>getpwuid(uid_t uid)</code> returns a pointer to a <code>struct passwd</code> matching <code>uid</code>, or <code>NULL</code> if not found or on error. Always verify the returned pointer is non-<code>NULL</code> before dereferencing <code>pw_name</code>.
+      </p>
+
+      <pre><code>/* getpwuid_demo.c — Display current process UID and username */
+#include "common_hdrs.h"
+#include &lt;pwd.h&gt;
+
+int main(void)
+{
+    uid_t userid = getuid();
+    struct passwd *pwd;
+
+    errno = 0;
+    pwd = getpwuid(userid);
+    if (pwd == NULL) {
+        if (errno != 0)
+            fatal_error(errno, "getpwuid");
+        fprintf(stderr, "No passwd entry for uid %d\n", (int)userid);
+        return EXIT_FAILURE;
+    }
+
+    printf("uid=%d(%s)\n", (int)userid, pwd-&gt;pw_name);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Both <code>getpwuid()</code> and <code>getpwnam()</code> typically return pointers to <strong>static internal storage</strong>. Calling either function again (or calling <code>getpwent()</code>) overwrites both the struct and the strings its pointers reference! Copy fields you need later (for instance via <code>strdup()</code>), or use the thread-safe reentrant variants <code>getpwuid_r()</code> and <code>getpwnam_r()</code> with caller-supplied buffers.
+        </p>
+      </div>
+
+      <h2>Iterating All Users: <code>setpwent()</code>, <code>getpwent()</code> &amp; <code>endpwent()</code></h2>
+      <p>
+        To walk every entry in the password database sequentially, <code>&lt;pwd.h&gt;</code> supplies an iterator trio:
+      </p>
+      <ul>
+        <li><code>void setpwent(void);</code> &mdash; rewinds the iterator to the first entry.</li>
+        <li><code>struct passwd *getpwent(void);</code> &mdash; returns the next entry, or <code>NULL</code> at EOF or on error.</li>
+        <li><code>void endpwent(void);</code> &mdash; closes the password database stream.</li>
+      </ul>
+      <p>
+        These functions carry feature test macro requirements: define <code>_XOPEN_SOURCE 500</code> (or <code>_DEFAULT_SOURCE</code> on modern glibc) before system headers. Because <code>getpwent()</code> returns <code>NULL</code> both at normal end-of-file and on failure, reset <code>errno = 0</code> before <em>every</em> call inside the loop.
+      </p>
+
+      <pre><code>/* showallusers.c — Print every username from the passwd database */
+#define _GNU_SOURCE
+#define _XOPEN_SOURCE 500
+#include "common_hdrs.h"
+#include &lt;pwd.h&gt;
+
+int main(void)
+{
+    struct passwd *pwd;
+
+    if (setlocale(LC_ALL, "") == NULL)
+        fatal_error(LOCALE_ERROR, "setlocale() failed");
+
+    setpwent();
+    errno = 0;
+    while ((pwd = getpwent()) != NULL) {
+        printf("%s\n", pwd-&gt;pw_name);
+        errno = 0;
+    }
+
+    /* Note: glibc may set errno = ENOENT upon reaching EOF */
+    if (errno != 0 &amp;&amp; errno != ENOENT)
+        fatal_error(errno, "getpwent");
+
+    endpwent();
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Note one subtle glibc quirk: when <code>getpwent()</code> reaches the end of the database, some NSS backends leave <code>errno</code> set to <code>ENOENT</code> (<code>2</code>, <em>"No such file or directory"</em>). Checking <code>errno != 0 &amp;&amp; errno != ENOENT</code> prevents a false alarm at normal termination while still catching genuine read failures.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.5</span>
+        <h3>Observing Static-Buffer Overwrites in <code>getpwuid()</code></h3>
+        <p>
+          Write a program that calls <code>struct passwd *p1 = getpwuid(0);</code> (typically <code>root</code>) followed immediately by <code>struct passwd *p2 = getpwuid(getuid());</code>, and then prints <code>p1-&gt;pw_name</code> and <code>p2-&gt;pw_name</code>. Why do both pointers often print the second user's name? Fix it by copying <code>p1-&gt;pw_name</code> safely before the second call.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because <code>getpwuid()</code> reuses a single static <code>struct passwd</code> and backing string buffer across calls, <code>p1</code> and <code>p2</code> point to the exact same memory address, so the second call clobbers the first result. Copy the username before calling <code>getpwuid()</code> again (e.g., <code>char *first = strdup(p1-&gt;pw_name);</code> and <code>free(first)</code> afterward), or switch to <code>getpwuid_r()</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.6</span>
+        <h3>Filtering System vs. Login Accounts with <code>getpwent()</code></h3>
+        <p>
+          Extend <code>showallusers.c</code> to print three columns—<code>pw_uid</code>, <code>pw_name</code>, and <code>pw_shell</code>—for every user in the password database, and count how many accounts use an interactive shell (such as <code>/bin/bash</code> or <code>/bin/zsh</code>) versus <code>/usr/sbin/nologin</code> or <code>/bin/false</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Inside the <code>while ((pwd = getpwent()) != NULL)</code> loop, compare <code>pwd-&gt;pw_shell</code> against <code>"/usr/sbin/nologin"</code>, <code>"/sbin/nologin"</code>, and <code>"/bin/false"</code> using <code>strcmp()</code>. Keep <code>errno = 0;</code> at the end of every iteration and call <code>endpwent()</code> once the loop finishes.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 5b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 5d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

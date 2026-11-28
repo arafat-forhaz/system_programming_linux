@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>7c: Directory Trees, Mounting, Duplicate Inodes &amp; Recursive Walks &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Why the Unix directory hierarchy is a graph rather than a strict tree, how mounting masks directories and creates duplicate inode numbers (inode 2), detecting mount points via st_dev, and writing recursive directory walkers with readdir() and scandir()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-7-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 7 &middot; 7c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 7 &middot; Module 7c</p>
+        <h1>Directory Trees, Mounting, Duplicate Inodes &amp; Recursive Walks</h1>
+        <p>
+          Understanding why Unix hierarchies form graphs rather than strict trees, how filesystem mounting masks underlying directories and introduces duplicate inode numbers across <code>st_dev</code> boundaries, and how to turn flat directory readers into safe recursive tree walkers.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 7 modules">
+          <a href="module-a.html" data-module-id="part-7-a">7a</a>
+          <a href="module-b.html" data-module-id="part-7-b">7b</a>
+          <a href="module-c.html" class="active" data-module-id="part-7-c">7c</a>
+          <a href="module-d.html" data-module-id="part-7-d">7d</a>
+          <a href="module-e.html" data-module-id="part-7-e">7e</a>
+          <a href="module-f.html" data-module-id="part-7-f">7f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Moving from a single directory to the whole filesystem hierarchy introduces two structural surprises: first, a mounted partition grafts an entire second inode table onto an ordinary directory, creating multiple distinct files with identical inode numbers; second, a recursive walker cannot pass bare <code>d_name</code> strings to <code>opendir()</code> or follow <code>.</code> and <code>..</code> without hitting <code>ENOENT</code> or infinite recursion.
+        </p>
+      </div>
+
+      <h2>Why the Hierarchy Is Not Strictly a Tree</h2>
+      <p>
+        Although we casually call the filesystem a <em>directory tree</em>, two features break strict tree rules: <strong>symbolic links</strong> can point backward to an ancestor directory and form cycles, while <strong>hard links</strong> give a regular file multiple parents. Because Linux prohibits hard links to directories, ignoring symbolic links leaves an acyclic hierarchy suitable for top-down (<em>preorder</em>, as in <code>find</code> and <code>ls -R</code>) and bottom-up (<em>postorder</em>, as in <code>du</code>) walks, as well as upward tree ascent (<code>pwd</code>).
+      </p>
+
+      <h2>Mounting Filesystems &amp; Duplicate Inode Numbers</h2>
+      <p>
+        When an administrator runs <code>mount /dev/hdb /data/c</code>, the root of <code>/dev/hdb</code> replaces <code>/data/c</code> (the <strong>mount point</strong>) in the single directory hierarchy. Any files that originally lived inside <code>/data/c</code> remain safely on disk but stay hidden until <code>umount</code> detaches the mounted filesystem.
+      </p>
+      <p>
+        In Linux, the root directory of nearly every disk filesystem occupies <strong>inode 2</strong> (inode <code>1</code> tracks bad blocks and index <code>0</code> is unused). Inspecting top-level directories under <code>/</code> often shows several entries—<code>/boot</code>, <code>/home</code>, <code>/var</code>—all sharing inode number <code>2</code> because each is a separate mount point! A file is therefore uniquely identified only by the pair <code>(st_ino, st_dev)</code>, which is also why hard links cannot cross filesystem boundaries (directory entries store only an inode number, never a device ID) and how programs detect a mount point: a directory <code>dir</code> is a mount point whenever its <code>st_dev</code> differs from its parent's <code>st_dev</code>.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Shell Command</th>
+            <th>Purpose for Inspecting Mounts</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>df --output=source,target [path]</code></td>
+            <td>Displays the backing device and mount point for all mounts or for the filesystem containing <code>path</code></td>
+          </tr>
+          <tr>
+            <td><code>mount -t ext4</code></td>
+            <td>Filters active mounts by filesystem type along with their mount options</td>
+          </tr>
+          <tr>
+            <td><code>findmnt -t ext4 -o SOURCE,TARGET</code></td>
+            <td>Displays mounted filesystems in a tree layout (or flat columns with <code>-o</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Two Pitfalls in Naive Recursive Tree Walks</h2>
+      <p>
+        Suppose you try to turn <code>spl_ls1</code> recursive by calling <code>opendir(direntp-&gt;d_name)</code> whenever <code>isdir(direntp)</code> is true. That immediately breaks for two independent reasons:
+      </p>
+      <ul>
+        <li><strong>Wrong relative path:</strong> If CWD is <code>repositories</code> and <code>spl_ls1</code> is scanning <code>jammy</code>, a child named <code>drivers</code> must be opened as <code>jammy/drivers</code>, not bare <code>drivers</code> (which fails with <code>ENOENT</code>). Pass the accumulated directory path <code>dirname</code> into <code>listdir(dirp, dirname, flags)</code> and format <code>snprintf(pathname, sizeof(pathname), "%s/%s", dirname, name)</code> into a <code>char pathname[PATH_MAX]</code> buffer.</li>
+        <li><strong>Infinite cycle on <code>.</code> and <code>..</code>:</strong> Both <code>.</code> and <code>..</code> pass <code>isdir()</code>; recursing into <code>.</code> loops forever on the same directory. Always filter out entries where <code>strcmp(name, ".") == 0 || strcmp(name, "..") == 0</code>!</li>
+      </ul>
+
+      <h2>Recursive Unsorted vs. Sorted Walkers: <code>spl_ls_rec1</code> &amp; <code>spl_ls_rec2</code></h2>
+      <p>
+        Fixing those two bugs produces <code>spl_ls_rec1.c</code> (based on <code>readdir()</code>), which visits every subdirectory in raw directory order. Swapping <code>opendir()</code>/<code>readdir()</code> for <code>scandir(..., alphasort)</code> produces <code>spl_ls_rec2.c</code>, which outputs each directory sorted alphabetically before recursing depth-first:
+      </p>
+
+      <pre><code>int scan_one_dir(const char *dirname)
+{
+    struct dirent **namelist;
+    char pathname[PATH_MAX];
+    int n = scandir(dirname, &amp;namelist, NULL, alphasort);
+    if (n &lt; 0)
+        fatal_error(errno, "scandir");
+
+    for (int i = 0; i &lt; n; i++) {
+        const char *name = namelist[i]-&gt;d_name;
+        if (strcmp(name, ".") != 0 &amp;&amp; strcmp(name, "..") != 0) {
+            snprintf(pathname, sizeof(pathname), "%s/%s", dirname, name);
+            printf("%s\n", pathname);
+            if (isdir(namelist[i]))
+                scan_one_dir(pathname);
+        }
+        free(namelist[i]);
+    }
+    free(namelist);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice a hidden scaling risk in <code>spl_ls_rec1</code> vs. <code>spl_ls_rec2</code>: <code>spl_ls_rec1</code> keeps the parent <code>DIR *</code> open across recursive calls (one file descriptor per tree level, which can hit <code>NOFILE</code> limits on deep trees), whereas <code>spl_ls_rec2</code> closes the directory inside <code>scandir()</code> before recursing—at the cost of holding every level's <code>namelist</code> in heap memory simultaneously.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.6</span>
+        <h3>Inspecting Mount Boundaries &amp; Duplicate Inodes Live</h3>
+        <p>
+          Run <code>ls -lid /*</code> alongside <code>findmnt -o SOURCE,TARGET,FSTYPE</code> on your Linux system. Identify at least two distinct entries under <code>/</code> (such as <code>/</code>, <code>/proc</code>, <code>/sys</code>, or <code>/dev</code>) that share small root inode numbers, and verify with <code>stat -c "%n dev=%D ino=%i"</code> that their device IDs differ.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Disk filesystems like Ext4 assign inode <code>2</code> to their root, while virtual filesystems (<code>proc</code>, <code>tmpfs</code>, <code>sysfs</code>) typically assign inode <code>1</code> or <code>2</code>. Comparing <code>stat -c "%d %i" / /boot /dev</code> confirms that even when two directories display identical inode numbers, their <code>st_dev</code> values never collide—proving why hard links cannot span mounts and why <code>(st_ino, st_dev)</code> is the true unique identifier.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.7</span>
+        <h3>Building <code>findmatches</code> with <code>scandir()</code> &amp; <code>fnmatch()</code> (Chapter Ex 4)</h3>
+        <p>
+          Read <code>fnmatch(3)</code> (<code>&lt;fnmatch.h&gt;</code>) and implement <code>./findmatches fileglob directory_name</code> using <code>scandir()</code> to recursively locate every file or directory whose filename matches standard shell globbing patterns (<code>*</code>, <code>?</code>, <code>[...]</code>). Try both approaches: (a) passing a <code>filter</code> function (using a file-scope pointer for <code>fileglob</code> since <code>filter</code> takes only <code>struct dirent *</code>), and (b) scanning all entries with <code>NULL</code> filter and matching inside your loop.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Subtle trap with approach (a): if <code>filter</code> filters out subdirectories whose own names do not match <code>fileglob</code>, <code>scandir()</code> will never return them so your recursion will miss matches inside subdirectories! Either keep directories in <code>filter</code> (<code>isdir(d) || fnmatch(glob_pat, d-&gt;d_name, 0) == 0</code>, while still excluding <code>.</code> and <code>..</code>) or pass <code>NULL</code> as the filter so you can check <code>fnmatch(glob_pat, name, 0) == 0</code> for printing and still descend into every non-dot subdirectory. Also note that if you use <code>isdir(namelist[i])</code> in a subdirectory, pass <code>pathname</code> to <code>lstat()</code> (not bare <code>d_name</code>) when <code>d_type</code> is unavailable!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 7b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 7d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

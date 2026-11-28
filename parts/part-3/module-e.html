@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3e: Time Zones, Locales &amp; Internationalizing with setlocale() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Per-user time zones via TZ and /usr/share/zoneinfo, the 12 POSIX and GNU locale categories, environment variable precedence, inspecting locales with the locale command, and internationalizing spl_date4 using setlocale()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-3-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 3 &middot; 3e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 3 &middot; Module 3e</p>
+        <h1>Time Zones, Locales &amp; Internationalizing with <code>setlocale()</code></h1>
+        <p>
+          How Linux isolates per-user time zones via <code>TZ</code>, organizes cultural rules into twelve locale categories, resolves environment precedence, and unlocks multilingual formatting in <code>spl_date4</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 3 modules">
+          <a href="module-a.html" data-module-id="part-3-a">3a</a>
+          <a href="module-b.html" data-module-id="part-3-b">3b</a>
+          <a href="module-c.html" data-module-id="part-3-c">3c</a>
+          <a href="module-d.html" data-module-id="part-3-d">3d</a>
+          <a href="module-e.html" class="active" data-module-id="part-3-e">3e</a>
+          <a href="module-f.html" data-module-id="part-3-f">3f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Every C program starts inside the rigid, English-only <code>"C"</code> (POSIX) locale regardless of what language your shell uses. Until your program explicitly calls <code>setlocale()</code> to load the user's environment settings, <code>strftime()</code> and other C library functions ignore cultural conventions for weekdays, months, and time formatting.
+        </p>
+      </div>
+
+      <h2>Time Zones &amp; the <code>TZ</code> Environment Variable</h2>
+      <p>
+        Multiple users logged into the same Linux host may sit in completely different parts of the world. While the system's default time zone resides in <code>/etc/timezone</code> (or a symlink), each user can override their personal view of time through the <code>TZ</code> environment variable.
+      </p>
+      <p>
+        Linux stores time zone definitions—including historical and current daylight saving transitions—in standardized RFC 8536 binary files under <code>/usr/share/zoneinfo</code>. Setting <code>TZ</code> to a relative path inside that tree (prefixed with a colon) immediately redirects <code>localtime()</code> and <code>strftime()</code> while leaving <code>gmtime()</code> unaffected:
+      </p>
+
+      <pre><code>TZ=":America/New_York"
+TZ=":Europe/Paris"
+TZ=":Europe/Dublin"</code></pre>
+
+      <h2>The 12 Locale Categories &amp; Environment Precedence</h2>
+      <p>
+        As summarized on <code>man 7 locale</code>, a locale groups cultural conventions into independent categories prefixed with <code>LC_</code>—each acting both as an integer macro in <code>&lt;locale.h&gt;</code> and an environment variable name. POSIX.1-2024 mandates six core categories, and <code>glibc</code> 2.2+ adds six extensions:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Standard</th>
+            <th>Controls</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>LC_COLLATE</code></td>
+            <td>POSIX.1-2024</td>
+            <td>Character collation and sorting order</td>
+          </tr>
+          <tr>
+            <td><code>LC_CTYPE</code></td>
+            <td>POSIX.1-2024</td>
+            <td>Character classes, case conversion, and codeset rules</td>
+          </tr>
+          <tr>
+            <td><code>LC_MESSAGES</code></td>
+            <td>POSIX.1-2024</td>
+            <td>Diagnostic/informative message language and yes/no prompts</td>
+          </tr>
+          <tr>
+            <td><code>LC_MONETARY</code></td>
+            <td>POSIX.1-2024</td>
+            <td>Currency symbols and monetary formatting</td>
+          </tr>
+          <tr>
+            <td><code>LC_NUMERIC</code></td>
+            <td>POSIX.1-2024</td>
+            <td>Decimal point, thousands separator, and digit grouping</td>
+          </tr>
+          <tr>
+            <td><code>LC_TIME</code></td>
+            <td>POSIX.1-2024</td>
+            <td>Weekday/month names and date-time format strings</td>
+          </tr>
+          <tr>
+            <td><code>LC_ADDRESS</code>, <code>LC_NAME</code>, <code>LC_TELEPHONE</code></td>
+            <td><code>glibc</code> 2.2</td>
+            <td>Postal addresses, personal honorifics, and phone formats</td>
+          </tr>
+          <tr>
+            <td><code>LC_MEASUREMENT</code>, <code>LC_PAPER</code>, <code>LC_IDENTIFICATION</code></td>
+            <td><code>glibc</code> 2.2</td>
+            <td>Metric vs. US units, paper sizes (A4/Letter), locale metadata</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        In addition to individual categories, <code>LC_ALL</code>, <code>LANG</code>, <code>LANGUAGE</code> (used by <code>gettext</code>), <code>TZ</code>, <code>NLSPATH</code>, and <code>LOCPATH</code> govern lookup behavior. When resolving any category, GNU/Linux checks variables in strict precedence:
+      </p>
+      <ol>
+        <li><strong><code>LC_ALL</code>:</strong> If non-empty, overrides every single <code>LC_*</code> category and <code>LANG</code>.</li>
+        <li><strong><code>LC_&lt;CATEGORY&gt;</code>:</strong> Specific category variable (e.g., <code>LC_TIME</code>) if set and non-empty.</li>
+        <li><strong><code>LANG</code>:</strong> Default fallback locale when neither <code>LC_ALL</code> nor the category variable is set.</li>
+      </ol>
+
+      <h2>Inspecting &amp; Managing Locales from the Shell</h2>
+      <p>
+        Locale names follow the pattern <code>language[_territory][.codeset][@modifier]</code>—for example, <code>en_US.UTF-8</code> combines ISO 639 English, ISO 3166 United States, and the variable-width UTF-8 Unicode encoding. System administrators enable new locales from <code>/usr/share/i18n/SUPPORTED</code> via <code>/etc/locale.gen</code> and <code>locale-gen</code>, which compiles human-readable <code>locale(5)</code> definition files with <code>localedef</code> into fast binary archives.
+      </p>
+      <p>
+        The <code>locale(1)</code> utility lets you inspect active settings, compiled locales, and raw category keywords—and bash lets you override environment variables for a single command invocation:
+      </p>
+
+      <pre><code>$ locale                     # Print active categories (quoted = implied from LANG)
+$ locale -a                  # List generated locales (always includes C, C.utf8, POSIX)
+$ locale -av                 # Verbose metadata for installed locales
+$ locale -ck date_fmt        # Inspect LC_TIME's date_fmt keyword
+$ TZ=Spain LC_ALL=es_ES.utf8 date +"%c"
+lun 06 mar 2023 18:11:47</code></pre>
+
+      <h2>Internationalizing <code>spl_date4</code> with <code>setlocale()</code></h2>
+      <p>
+        Declared in <code>&lt;locale.h&gt;</code>, <code>char *setlocale(int category, const char *locale);</code> queries or modifies a program's active locale:
+      </p>
+      <ul>
+        <li>Pass <code>NULL</code> as <code>locale</code> to query the category's current locale name without changing anything.</li>
+        <li>Pass an explicit name (such as <code>"en_US.UTF-8"</code>) to force that specific locale, returning <code>NULL</code> if invalid or ungenerated.</li>
+        <li>Pass the empty string <code>""</code> to adopt the user's environment (<code>LC_ALL</code> &rarr; category variable &rarr; <code>LANG</code>).</li>
+      </ul>
+      <p>
+        Because <code>strftime()</code> only consults <code>TZ</code> and <code>LC_TIME</code>, upgrading <code>spl_date3</code> into the fully internationalized <code>spl_date4</code> requires just one call to <code>setlocale(LC_TIME, "")</code> near the top of <code>main()</code> before any other library calls (or <code>setlocale(LC_ALL, "")</code> if other categories will be used):
+      </p>
+
+      <pre><code>#include &lt;locale.h&gt;
+#include "common_hdrs.h"
+
+int main(int argc, char *argv[]) {
+    char *mylocale = setlocale(LC_TIME, "");
+    if (mylocale == NULL)
+        fatal_error(LOCALE_ERROR, "setlocale() could not set the given locale");
+
+    /* Option handling, time(), localtime(), adjust_time(), strftime() follow */
+    ...
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Running <code>LC_TIME=ja_JP.utf8 ./spl_date4</code> now prints <code>2025年03月26日 15時57分40秒</code> automatically, while <code>LC_TIME=da_DK.utf8 ./spl_date4 "+%A, %d %B %Y"</code> outputs <code>onsdag, 26 marts 2025</code>—all without writing a single line of translation logic.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.9</span>
+        <h3>Reproducing <code>locale</code> Output Using <code>&lt;langinfo.h&gt;</code></h3>
+        <p>
+          When invoked with no arguments, the <code>locale</code> command prints every category and its active locale name. Examine <code>/usr/include/langinfo.h</code> on your Linux system to locate the GNU extension macro that queries a category's active locale name via <code>nl_langinfo()</code> (or pair <code>setlocale(category, NULL)</code> with a table of categories), and write a program that outputs all 12 categories.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            First call <code>setlocale(LC_ALL, "");</code> so all 12 categories load from the environment. In <code>&lt;langinfo.h&gt;</code>, GNU defines <code>_NL_LOCALE_NAME(category)</code> (or you can call <code>setlocale(cat, NULL)</code> directly for each entry in a table mapping <code>{ "LC_CTYPE", LC_CTYPE }, ...</code>). To distinguish explicitly set environment variables from implied ones like <code>locale(1)</code> does, check <code>getenv(name) != NULL</code>—printing bare values when set and double-quoted values when implied.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.10</span>
+        <h3>Testing <code>spl_date4</code> Precedence Across Locales and Time Zones</h3>
+        <p>
+          Build <code>spl_date4</code> and test it with combinations of <code>LANG</code>, <code>LC_TIME</code>, <code>LC_ALL</code>, and <code>TZ</code> (using locales available from <code>locale -a</code> on your host). Predict what happens when <code>LC_ALL=C</code> and <code>LC_TIME=es_ES.utf8</code> are both set in the same command, and verify whether <code>setlocale(LC_TIME, "")</code> returns <code>NULL</code> for an uninstalled locale name.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because <code>LC_ALL</code> outranks every individual <code>LC_*</code> variable, <code>LC_ALL=C LC_TIME=es_ES.utf8 ./spl_date4</code> falls back to the <code>"C"</code> locale and prints English abbreviations. Passing an uninstalled locale such as <code>LC_TIME=xx_XX.utf8 ./spl_date4</code> causes <code>setlocale(LC_TIME, "")</code> to return <code>NULL</code>, triggering your <code>LOCALE_ERROR</code> diagnostic cleanly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 3d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 3f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

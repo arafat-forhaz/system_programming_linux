@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>12e: POSIX Message Queues: Priority Mailboxes &amp; Synchronous I/O &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Exchanging discrete prioritized messages via POSIX message queues: mqd_t descriptors, mq_open(), mq_send(), mq_receive(), mq_getattr(), mq_unlink(), kernel persistence, and priority ordering."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-12-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 12 &middot; 12e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 12 &middot; Module 12e</p>
+        <h1>POSIX Message Queues: Priority Mailboxes &amp; Synchronous I/O</h1>
+        <p>
+          Kernel-managed message passing with built-in priority scheduling: discrete message boundaries, destructive reads, <code>mq_open()</code>, <code>struct mq_attr</code>, <code>mq_send()</code>/<code>mq_receive()</code>, and priority ordering demos.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 12 modules">
+          <a href="module-a.html" data-module-id="part-12-a">12a</a>
+          <a href="module-b.html" data-module-id="part-12-b">12b</a>
+          <a href="module-c.html" data-module-id="part-12-c">12c</a>
+          <a href="module-d.html" data-module-id="part-12-d">12d</a>
+          <a href="module-e.html" class="active" data-module-id="part-12-e">12e</a>
+          <a href="module-f.html" data-module-id="part-12-f">12f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Unlike byte-stream pipes or files where reads can slice arbitrary chunks, a <strong>POSIX message queue</strong> acts like a prioritized mailbox in kernel memory: every <code>mq_send()</code> posts one discrete envelope tagged with an integer priority, and every <code>mq_receive()</code> pulls out the oldest envelope of the <em>highest</em> priority in full.
+        </p>
+      </div>
+
+      <h2>Message Queues vs. Byte Streams</h2>
+      <p>
+        As described in <code>mq_overview(7)</code>, POSIX message queues differ from pipes and FIFOs in two essential ways:
+      </p>
+      <ul>
+        <li><strong>Discrete message boundaries &amp; destructive reads:</strong> If a sender writes an <code>N</code>-byte message, the receiver cannot read <code>M &lt; N</code> bytes—trying with a smaller buffer fails, and retrieving a message removes it from the queue completely.</li>
+        <li><strong>Priority-ordered delivery:</strong> Each message carries an unsigned priority from <code>0</code> up to <code>sysconf(_SC_MQ_PRIO_MAX) - 1</code>. Queues always deliver the highest-priority message first, preserving FIFO order only among messages sharing equal priority.</li>
+      </ul>
+      <p>
+        Message queues also possess <strong>kernel persistence</strong>: queues and unread messages survive until explicitly removed with <code>mq_unlink()</code> (and closed by all processes) or until system shutdown.
+      </p>
+
+      <h2>The POSIX Message Queue API</h2>
+      <p>
+        Include <code>&lt;mqueue.h&gt;</code> (linking with <code>-lrt</code> on older systems). Calling <code>mq_open()</code> returns an <code>mqd_t</code> message queue descriptor referencing a kernel <em>open message queue description</em>:
+      </p>
+
+      <pre><code>#include &lt;fcntl.h&gt;
+#include &lt;sys/stat.h&gt;
+#include &lt;mqueue.h&gt;
+
+mqd_t mq_open(const char *name, int oflag, ... /* mode_t mode, struct mq_attr *attr */);
+int   mq_getattr(mqd_t mqdes, struct mq_attr *attr);
+int   mq_setattr(mqd_t mqdes, const struct mq_attr *newattr, struct mq_attr *oldattr);
+int   mq_send(mqd_t mqdes, const char *msg_ptr, size_t msg_len, unsigned int msg_prio);
+ssize_t mq_receive(mqd_t mqdes, char *msg_ptr, size_t msg_len, unsigned int *msg_prio);
+int   mq_close(mqd_t mqdes);
+int   mq_unlink(const char *name);</code></pre>
+
+      <p>
+        Like <code>shm_open()</code> and <code>sem_open()</code>, <code>name</code> must begin with <code>/</code>. Combine one access mode (<code>O_RDONLY</code>, <code>O_WRONLY</code>, or <code>O_RDWR</code>) with optional <code>O_CREAT</code>, <code>O_EXCL</code>, and <code>O_NONBLOCK</code> (causing full sends or empty receives to fail with <code>EAGAIN</code> instead of blocking). When creating a queue, pass <code>NULL</code> for default attributes or populate <code>mq_maxmsg</code> and <code>mq_msgsize</code> in <code>struct mq_attr</code>:
+      </p>
+
+      <pre><code>struct mq_attr {
+    long mq_flags;   /* 0 or O_NONBLOCK (ignored by mq_open) */
+    long mq_maxmsg;  /* Maximum number of messages in queue  */
+    long mq_msgsize; /* Maximum bytes per message            */
+    long mq_curmsgs; /* Number of messages currently queued  */
+};</code></pre>
+
+      <h2>Observing Priority Retrieval</h2>
+      <p>
+        Notice one strict rule in <code>mq_receive()</code>: the caller's <code>msg_len</code> argument <strong>must be at least <code>attr.mq_msgsize</code></strong>, even if the actual queued message is shorter—otherwise <code>mq_receive()</code> fails with <code>EMSGSIZE</code>! Calling <code>mq_getattr(mqdes, &amp;attr)</code> before allocating <code>msg_buffer = malloc(attr.mq_msgsize)</code> guarantees your buffer is large enough.
+      </p>
+      <p>
+        In <code>mqrcv_demo.c</code> and <code>mqsend_demo.c</code>, the sender reads whitespace-separated words via <code>scanf("%ms", &amp;word)</code> (freeing each dynamically allocated string afterward) and sends each word with <code>msg_prio = strlen(word)</code>. When the receiver sleeps briefly so the sender can enqueue <code>a aa aaa ... aaaaaaaa</code> before the first <code>mq_receive()</code>, the receiver prints <code>aaaaaaaa</code> (priority 8) first down to <code>a</code> (priority 1) last—confirming priority extraction regardless of arrival order.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Wait on sizing <code>mq_maxmsg</code> blindly: Linux enforces per-user and system-wide message queue limits (<code>/proc/sys/fs/mqueue/msg_max</code> and <code>RLIMIT_MSGQUEUE</code>). Also note that in <code>mqsend_demo.c</code>, because <code>scanf("%ms", &amp;buf)</code> allocates a fresh buffer on every token, always free that returned pointer on each loop iteration rather than overwriting an earlier <code>malloc(attr.mq_msgsize)</code> pointer.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.9</span>
+        <h3>Message-Queue Producer-Consumer for Integers (Chapter Ex 3)</h3>
+        <p>
+          Rewrite the shared-memory integer producer-consumer programs from Module 12d so the producer sends raw <code>int</code> values into a POSIX message queue (all at priority <code>0</code>) and the consumer retrieves and prints them—eliminating shared memory mappings and all three semaphores.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Have the consumer create the queue with <code>mq_open(mqname, O_CREAT | O_RDONLY, 0660, &amp;attr)</code> (setting <code>attr.mq_maxmsg = 10</code> and <code>attr.mq_msgsize = sizeof(int)</code>, or keeping defaults and using <code>mq_getattr()</code> for its receive buffer of size <code>attr.mq_msgsize</code>!). In the producer, open with <code>mq_open(mqname, O_WRONLY)</code>, read integers with <code>scanf("%d", &amp;val)</code>, and call <code>mq_send(mqdes, (const char *)&amp;val, sizeof(val), 0)</code>. In the consumer, allocate <code>buf</code> of size <code>attr.mq_msgsize</code>, call <code>mq_receive(mqdes, buf, attr.mq_msgsize, NULL)</code>, cast <code>*(int *)buf</code> to recover the integer, and unlink on cleanup.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.10</span>
+        <h3>Building a Live Message Queue Depth Monitor (Chapter Ex 5)</h3>
+        <p>
+          Write a utility <code>mq_watch [-i secs] /mq-name</code> that polls an existing POSIX message queue every 1 second (or <code>secs</code> seconds via <code>getopt()</code>) and prints how many unread messages are currently queued. Have it exit cleanly as soon as the queue is unlinked or no longer exists.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Parse optional <code>-i &lt;interval&gt;</code> with <code>getopt(argc, argv, "i:")</code>, defaulting to <code>1</code> second. Open the queue in read-only mode <em>without</em> <code>O_CREAT</code> (<code>mq_open(mqname, O_RDONLY)</code>) so it fails immediately with <code>ENOENT</code> if absent. Inside a loop, call <code>mq_getattr(mqdes, &amp;attr)</code> and print <code>attr.mq_curmsgs</code>, then sleep. Wait—calling <code>mq_getattr()</code> on an already-open <code>mqd_t</code> continues succeeding even after <code>mq_unlink()</code> removes the name! To detect when the name has been unlinked on Linux, either test <code>mq_open(mqname, O_RDONLY)</code> (closing the probe descriptor each tick) or check <code>access("/dev/mqueue/...", F_OK)</code> / probe <code>mq_open()</code> until it returns <code>ENOENT</code>, then <code>mq_close()</code> and exit.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 12d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 12f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

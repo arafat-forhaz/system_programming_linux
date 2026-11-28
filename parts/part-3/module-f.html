@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3f: Locale-Aware Algorithms, nl_langinfo() &amp; Locale Objects &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Comparing strcoll() against strcmp() for locale-aware collation, extracting cultural metadata with localeconv() and nl_langinfo(), and managing thread-safe locale_t objects via newlocale(), uselocale(), and freelocale()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-3-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 3 &middot; 3f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 3 &middot; Module 3f</p>
+        <h1>Locale-Aware Algorithms, <code>nl_langinfo()</code> &amp; Locale Objects</h1>
+        <p>
+          How locale-aware C functions like <code>strcoll()</code> adapt sorting and character rules, how <code>nl_langinfo()</code> provides pinpoint access to locale keywords, and how <code>newlocale()</code> and <code>uselocale()</code> isolate locales per thread.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 3 modules">
+          <a href="module-a.html" data-module-id="part-3-a">3a</a>
+          <a href="module-b.html" data-module-id="part-3-b">3b</a>
+          <a href="module-c.html" data-module-id="part-3-c">3c</a>
+          <a href="module-d.html" data-module-id="part-3-d">3d</a>
+          <a href="module-e.html" data-module-id="part-3-e">3e</a>
+          <a href="module-f.html" class="active" data-module-id="part-3-f">3f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Calling <code>setlocale()</code> mutates global process state—which breaks down when two worker threads serve users in different languages, or when one output line mixes Spanish numbers with Japanese dates. POSIX solves both problems by pairing <strong>locale-aware library routines</strong> with explicit <code>locale_t</code> objects created via <code>newlocale()</code> and bound per thread with <code>uselocale()</code>.
+        </p>
+      </div>
+
+      <h2>Locale-Aware Functions &amp; Collation with <code>strcoll()</code></h2>
+      <p>
+        Once a locale is active, dozens of standard C functions automatically adapt their behavior without extra parameters. Character classifiers (<code>isalpha()</code>, <code>isdigit()</code>, <code>toupper()</code>, <code>iswalpha()</code>), multibyte helpers (<code>mbtowc()</code>, <code>mbstowcs()</code>), formatted I/O (<code>fprintf()</code>, <code>fscanf()</code>, <code>strtod()</code>, <code>strfmon()</code>), and error formatters (<code>strerror()</code>, <code>perror()</code>) all consult categories such as <code>LC_CTYPE</code>, <code>LC_NUMERIC</code>, and <code>LC_MONETARY</code>.
+      </p>
+      <p>
+        String comparison highlights why choosing the right function matters. Standard <code>strcmp(s1, s2)</code> compares raw byte values (so ASCII uppercase <code>'Z'</code> sorts before lowercase <code>'a'</code>), ignoring cultural collation completely. By contrast, <code>int strcoll(const char *s1, const char *s2);</code> consults <code>LC_COLLATE</code>:
+      </p>
+
+      <pre><code>#include &lt;locale.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+
+int main(int argc, char *argv[]) {
+    if (argc &lt; 3) {
+        fprintf(stderr, "usage: %s string1 string2 ...\n", argv[0]);
+        return 1;
+    }
+    if (setlocale(LC_COLLATE, "") == NULL) {
+        fprintf(stderr, "setlocale() failed\n");
+        return 1;
+    }
+
+    const char *smallest = argv[1];
+    for (int j = 2; j &lt; argc; j++) {
+        if (strcoll(smallest, argv[j]) &gt; 0)
+            smallest = argv[j];
+    }
+    printf("%s\n", smallest);
+    return 0;
+}</code></pre>
+
+      <p>
+        Running <code>LC_COLLATE=C ./strcoll_demo Zebra lion camel ape</code> prints <code>Zebra</code> (ASCII order), whereas <code>LC_COLLATE=en_US.utf8</code> prints <code>ape</code> (case-insensitive dictionary order). For sorting huge datasets repeatedly, <code>strxfrm()</code> transforms strings into collation keys once so fast byte-wise <code>strcmp()</code> can compare them later.
+      </p>
+
+      <h2>Direct Queries: <code>localeconv()</code> vs. <code>nl_langinfo()</code></h2>
+      <p>
+        When no built-in C function formats data the way your application needs, two interfaces let you inspect raw locale data directly:
+      </p>
+      <ul>
+        <li><strong><code>struct lconv *localeconv(void)</code>:</strong> Portable across C standards, but gathers every numeric and monetary field at once into a large <code>struct lconv</code>, cannot be extended, and omits date/time or message metadata.</li>
+        <li><strong><code>char *nl_langinfo(nl_item item)</code> (<code>&lt;langinfo.h&gt;</code>):</strong> Provides fast "pinpoint access" to individual keywords across <code>LC_TIME</code>, <code>LC_NUMERIC</code>, <code>LC_MONETARY</code>, and <code>LC_MESSAGES</code>—such as consecutive weekday constants <code>DAY_1</code> through <code>DAY_7</code>:</li>
+      </ul>
+
+      <pre><code>#include &lt;langinfo.h&gt;
+#include &lt;locale.h&gt;
+#include &lt;stdio.h&gt;
+
+int main(void) {
+    const char *loc = setlocale(LC_TIME, "");
+    if (loc == NULL) {
+        fprintf(stderr, "setlocale() failed\n");
+        return 1;
+    }
+    printf("The current locale is %s\n", loc);
+    for (int d = DAY_1; d &lt; DAY_1 + 7; d++) {
+        printf("%s\n", nl_langinfo(d));
+    }
+    return 0;
+}</code></pre>
+
+      <h2>Thread-Safe Locale Objects (<code>locale_t</code>) &amp; <code>_l</code> Variants</h2>
+      <p>
+        POSIX.1-2008 introduced opaque <code>locale_t</code> objects (requiring <code>#define _XOPEN_SOURCE 700</code>) so individual threads—or single-threaded programs juggling multiple cultures—can build and switch locales without touching global state:
+      </p>
+      <ul>
+        <li><strong><code>newlocale(category_mask, locale, base)</code>:</strong> Allocates a new <code>locale_t</code> when <code>base == (locale_t)0</code>, or modifies an existing <code>base</code> object using bitmask flags such as <code>LC_NUMERIC_MASK | LC_TIME_MASK</code>. (<code>duplocale()</code> clones an existing object.)</li>
+        <li><strong><code>uselocale(newloc)</code>:</strong> Binds <code>newloc</code> to the calling thread only and returns the previous thread locale. Passing <code>LC_GLOBAL_LOCALE</code> restores the process-wide default.</li>
+        <li><strong><code>freelocale(locobj)</code>:</strong> Releases heap memory allocated for <code>locobj</code>—only call this <em>after</em> switching away with <code>uselocale(LC_GLOBAL_LOCALE)</code> so you never free an active locale.</li>
+      </ul>
+
+      <pre><code>#define _XOPEN_SOURCE 700
+#include &lt;locale.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;time.h&gt;
+
+#define TESTNUM 123456789.12
+#define BASE0 ((locale_t)0)
+
+int main(int argc, char *argv[]) {
+    if (argc &lt; 3) {
+        fprintf(stderr, "Usage: %s locale1 locale2\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    locale_t loc = newlocale(LC_NUMERIC_MASK, argv[1], BASE0);
+    if (loc == BASE0) { perror("newlocale"); return EXIT_FAILURE; }
+
+    locale_t merged = newlocale(LC_TIME_MASK, argv[2], loc);
+    if (merged == BASE0) { perror("newlocale"); freelocale(loc); return EXIT_FAILURE; }
+    loc = merged;
+
+    uselocale(loc);
+    printf("With numeric settings of %s, number is: %'8.2f\n", argv[1], TESTNUM);
+
+    time_t t = time(NULL);
+    struct tm *tm = localtime(&amp;t);
+    char buf[128];
+    if (tm == NULL || strftime(buf, sizeof(buf), "%c", tm) == 0) {
+        fprintf(stderr, "Time conversion failed\n");
+        uselocale(LC_GLOBAL_LOCALE);
+        freelocale(loc);
+        return EXIT_FAILURE;
+    }
+    printf("With time settings of %s, date/time is: %s\n", argv[2], buf);
+
+    uselocale(LC_GLOBAL_LOCALE);
+    freelocale(loc);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Note the POSIX <code>'</code> flag in <code>%'8.2f</code>, which enables locale-specific thousands grouping (turning <code>123456789.12</code> into <code>123.456.789,12</code> under <code>es_ES.utf8</code>). For zero-overhead explicit locale passing without calling <code>uselocale()</code>, <code>glibc</code> also provides <code>_l</code>-suffixed variants such as <code>isalpha_l(c, loc)</code>, <code>strcoll_l(a, b, loc)</code>, and <code>nl_langinfo_l(item, loc)</code>.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.11</span>
+        <h3>Locale-Aware Command-Line Word Sorter</h3>
+        <p>
+          Write a C program that reads all command-line word arguments (excluding <code>argv[0]</code>), stores them in an array, sorts them according to the user's <code>LC_COLLATE</code> locale setting, and prints them one per line. Verify that words with mixed case or accented characters sort differently under <code>LC_COLLATE=C</code> versus <code>LC_COLLATE=en_US.utf8</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Call <code>if (setlocale(LC_COLLATE, "") == NULL)</code> early in <code>main()</code>. Since <code>argv + 1</code> already holds an array of <code>argc - 1</code> <code>char *</code> pointers (or you can copy them into a dynamically allocated <code>char **</code> array), sort them with <code>qsort(words, count, sizeof(char *), cmp_strcoll)</code> where the comparator casts both <code>const void *</code> pointers to <code>const char * const *</code> and returns <code>strcoll(*a, *b)</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.12</span>
+        <h3>Composing Mixed-Category Output Safely with <code>newlocale()</code></h3>
+        <p>
+          Compile and run the <code>newlocale()</code> demonstration with two distinct installed locales (for example <code>es_ES.utf8</code> and <code>ja_JP.utf8</code>). Then extend it to query the first day of the week in <code>locale2</code> using <code>nl_langinfo_l(DAY_1, loc)</code> without calling <code>uselocale()</code> a second time, and verify with Valgrind or AddressSanitizer that zero locale memory leaks remain.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Include <code>&lt;langinfo.h&gt;</code> with <code>_XOPEN_SOURCE 700</code> (or <code>_POSIX_C_SOURCE 200809L</code>) to expose <code>nl_langinfo_l(DAY_1, loc)</code>. Pass <code>loc</code> directly as the second parameter. Make sure every error path switches back via <code>uselocale(LC_GLOBAL_LOCALE)</code> before calling <code>freelocale(loc)</code>—calling <code>freelocale()</code> while <code>loc</code> is still active on the thread produces undefined behavior.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 3e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-4/module-a.html" data-next-link>Next: 4a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

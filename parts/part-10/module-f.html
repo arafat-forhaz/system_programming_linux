@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>10f: Building spl_ps from /proc/[pid]/stat &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Implementing a simplified ps command (spl_ps): scanning /proc numeric directories, parsing single-line /proc/[pid]/stat records with scanf assignment suppression, mapping tty_nr via /proc/tty/drivers, converting ticks with _SC_CLK_TCK and /proc/stat btime, and formatting output."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-10-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 10 &middot; 10f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 10 &middot; Module 10f</p>
+        <h1>Building <code>spl_ps</code> from <code>/proc/[pid]/stat</code></h1>
+        <p>
+          Constructing a working <code>ps</code> utility directly from <code>/proc</code>: filtering PID directories, parsing dense single-line <code>stat</code> tuples with <code>sscanf()</code>, decoding terminal devices and clock ticks, and converting boot-relative timestamps.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 10 modules">
+          <a href="module-a.html" data-module-id="part-10-a">10a</a>
+          <a href="module-b.html" data-module-id="part-10-b">10b</a>
+          <a href="module-c.html" data-module-id="part-10-c">10c</a>
+          <a href="module-d.html" data-module-id="part-10-d">10d</a>
+          <a href="module-e.html" data-module-id="part-10-e">10e</a>
+          <a href="module-f.html" class="active" data-module-id="part-10-f">10f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          GNU <code>ps</code> has no secret kernel backdoor—it iterates over every numeric directory in <code>/proc</code>, opens <code>/proc/[pid]/stat</code>, extracts raw kernel counters, and translates them into usernames, <code>pts/N</code> terminals, <code>HH:MM:SS</code> CPU durations, and wall-clock start times.
+        </p>
+      </div>
+
+      <h2>Parsing <code>/proc/[pid]/stat</code></h2>
+      <p>
+        Unlike <code>status</code>, <code>/proc/[pid]/stat</code> packs over 50 process attributes onto one space-delimited line documented in exact positional order by <code>proc(5)</code>. Using <code>sscanf()</code>'s assignment-suppression modifier (<code>*</code>) skips unwanted fields while extracting our target struct members:
+      </p>
+
+      <pre><code>sscanf(buf,
+       " %d %ms %c %d %d %d %d " /* 1-7: pid comm state ppid pgrp sid tty_nr */
+       " %*d %*u %*u %*u %*u %*u " /* 8-13: skipped flags &amp; fault counts    */
+       " %lu %lu %*d %*d %ld %ld " /* 14-19: utime stime (skip) pri nice    */
+       " %*d %*d %llu %lu ",       /* 20-23: (skip) start_time vsize        */
+       &amp;ps-&gt;pid, &amp;ps-&gt;comm, &amp;ps-&gt;state, &amp;ps-&gt;ppid, &amp;ps-&gt;pgrp,
+       &amp;ps-&gt;session, &amp;ps-&gt;tty_nr, &amp;ps-&gt;utime, &amp;ps-&gt;stime,
+       &amp;ps-&gt;priority, &amp;ps-&gt;nice, &amp;ps-&gt;start_time, &amp;ps-&gt;vsize);</code></pre>
+
+      <p>
+        Notice <code>%ms</code> dynamically allocates <code>ps-&gt;comm</code> (remember to <code>free(ps.comm)</code> after printing!), while <code>/proc/[pid]/stat</code> omits the process owner's UID—so <code>printallprocs()</code> calls <code>stat("/proc/&lt;pid&gt;/", &amp;statbuffer)</code> to fetch <code>st_uid</code> and map it via <code>uid2name()</code>.
+      </p>
+
+      <h2>Decoding Terminal IDs, Ticks &amp; Boot Time</h2>
+      <p>
+        Four fields in <code>struct procstat</code> require translation before human display:
+      </p>
+      <ul>
+        <li><strong>Command name (<code>comm</code>):</strong> Strip enclosing parentheses <code>(bash)</code> with <code>strip_cmmd_parens()</code>.</li>
+        <li><strong>Controlling terminal (<code>tty_nr</code>):</strong> Extract <code>major(ps.tty_nr)</code> and <code>minor(ps.tty_nr)</code> (<code>&lt;sys/sysmacros.h&gt;</code>) and map them using drivers listed in <code>/proc/tty/drivers</code> (e.g., major <code>4</code>, minor <code>&lt; 64</code> &rarr; <code>tty&lt;N&gt;</code>; majors <code>136..143</code> &rarr; <code>pts/&lt;N&gt;</code>; none &rarr; <code>?</code>).</li>
+        <li><strong>CPU time (<code>utime + stime</code>):</strong> Convert clock ticks to seconds by dividing by <code>sysconf(_SC_CLK_TCK)</code> (falling back to <code>HZ</code> or <code>100</code>), then format as <code>HH:MM:SS</code>.</li>
+        <li><strong>Start time (<code>start_time</code>):</strong> Parse <code>btime</code> (system boot Epoch seconds) from <code>/proc/stat</code>, compute <code>btime + start_time / hz</code>, and format with <code>strftime()</code> as <code>HH:MM</code> (same day), <code>%b%d</code> (same year), or <code>%Y</code> (earlier year).</li>
+      </ul>
+
+      <h2>Scanning <code>/proc</code> in <code>printallprocs()</code></h2>
+      <p>
+        After printing headings, <code>printallprocs()</code> iterates over <code>readdir(dirp)</code> on <code>/proc</code>, accepting entries whose names consist strictly of digits (<code>strspn(direntp-&gt;d_name, "0123456789") == strlen(direntp-&gt;d_name)</code>). If a short-lived process exits between <code>readdir()</code> and <code>fopen()</code>, <code>continue</code> gracefully rather than aborting—just ignore vanished PIDs and close every opened stream.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Watch out for two common traps when parsing <code>/proc/[pid]/stat</code> in real systems: first, a command name containing spaces (like <code>(Web Content)</code>) breaks naive <code>%ms</code> tokenization unless you locate the <em>last</em> <code>')'</code> with <code>strrchr(buf, ')')</code> first; second, virtual memory size <code>vsize</code> is reported in bytes and divided by <code>1024</code> for KB output.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.11</span>
+        <h3>Fixing <code>make_start_time_str()</code> &amp; Adding <code>[kthread]</code> Brackets</h3>
+        <p>
+          Inspect <code>make_start_time_str()</code> on page 532: <code>static unsigned long long seconds_since_epoch;</code> is never initialized with <code>time(NULL)</code>, causing all start times to compare against 1970! Fix that bug (plus missing <code>fclose()</code> calls in <code>get_boot_time()</code>), and update <code>print_one_ps()</code> to wrap command names in <code>[...]</code> when <code>/proc/[pid]/cmdline</code> is empty (such as kernel threads).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Call <code>time_t now = time(NULL);</code> once before formatting, copy <code>saved_start_time = *localtime((time_t *)&amp;start);</code> before calling <code>localtime(&amp;now)</code> (since <code>localtime()</code> returns a pointer to a shared static buffer!), and ensure <code>get_boot_time()</code> closes <code>fp</code> before returning. For kernel threads, open <code>/proc/&lt;pid&gt;/cmdline</code> and read 1 byte: if EOF (0 bytes read), format <code>cmd</code> inside <code>[%s]</code>. Also check <code>comm</code> parsing via <code>strrchr(buf, ')')</code> so filenames with spaces never misalign fields 3–23.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.12</span>
+        <h3>Supporting Custom Columns with <code>spl_ps -o</code> (Chapter Ex 10)</h3>
+        <p>
+          Extend <code>spl_ps.c</code> to accept <code>-o "%pid,%ppid,%start,..."</code> (or standard <code>ps -o</code> specifiers) via <code>getopt()</code> so the user can choose which columns appear and in what order.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Parse <code>-o</code> with <code>getopt(argc, argv, "o:")</code>. Split <code>optarg</code> on commas using <code>strtok_r()</code> into an array of column descriptors (mapping tokens like <code>%pid</code>, <code>%ppid</code>, <code>%uid</code>, <code>%state</code>, <code>%start</code>, <code>%tty</code>, <code>%time</code>, <code>%vsize</code>, <code>%cmd</code> to enum IDs, headings, and column widths). Loop over that descriptor array once to print the header row, and once per process inside <code>print_one_ps()</code> to emit only the selected columns!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 10e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-11/module-a.html" data-next-link>Next: 11a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

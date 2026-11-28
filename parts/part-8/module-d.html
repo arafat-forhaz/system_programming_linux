@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>8d: Signal Sets, Masks &amp; Blocking with sigprocmask() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Protecting critical sections by blocking signals, sigset_t operations (sigemptyset, sigfillset, sigaddset, sigdelset, sigismember), sigprocmask() modes, pending coalescing, usleep() non-restart, and sigpending()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-8-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 8 &middot; 8d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 8 &middot; Module 8d</p>
+        <h1>Signal Sets, Masks &amp; Blocking with <code>sigprocmask()</code></h1>
+        <p>
+          Placing short-term holds on signal delivery across critical regions, building <code>sigset_t</code> bitmasks cleanly, examining <code>sigprocmask()</code> semantics, and inspecting held signals with <code>sigpending()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 8 modules">
+          <a href="module-a.html" data-module-id="part-8-a">8a</a>
+          <a href="module-b.html" data-module-id="part-8-b">8b</a>
+          <a href="module-c.html" data-module-id="part-8-c">8c</a>
+          <a href="module-d.html" class="active" data-module-id="part-8-d">8d</a>
+          <a href="module-e.html" data-module-id="part-8-e">8e</a>
+          <a href="module-f.html" data-module-id="part-8-f">8f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Sometimes you do not want to discard a signal forever—you only want the kernel to hold it briefly while your program finishes updating shared state or completes initialization. Each process (and thread) maintains a <strong>signal mask</strong> telling the kernel which signal types are temporarily deferred as pending until explicitly unblocked.
+        </p>
+      </div>
+
+      <h2>Why Block Signals &amp; Blocking vs. Ignoring</h2>
+      <p>
+        Short-term signal blocking solves three recurring concurrency problems: protecting a <strong>critical region</strong> where <code>main()</code> updates variables also touched by a signal handler, delaying delivery until setup code finishes, and masking additional signals while a handler is already executing. For long-term suppression, set the disposition to <code>SIG_IGN</code> instead.
+      </p>
+      <p>
+        Blocking is <em>not</em> the same as ignoring: an ignored signal is delivered and immediately dropped, whereas a blocked signal stays held in the kernel as <strong>pending</strong> until unblocked (at which point it may still be caught, ignored, or trigger its default action). Only <code>SIGKILL</code> and <code>SIGSTOP</code> cannot be blocked—attempts to add them to a mask are silently ignored without returning an error.
+      </p>
+
+      <h2>Building Signal Sets (<code>sigset_t</code>)</h2>
+      <p>
+        Although you can conceptualize the signal mask as one bit per signal number, never manipulate <code>sigset_t</code> bits directly—always use the POSIX <code>sigsetops(3)</code> functions in <code>&lt;signal.h&gt;</code>. Choose <code>sigemptyset()</code> + <code>sigaddset()</code> when selecting a few signals, or <code>sigfillset()</code> + <code>sigdelset()</code> when blocking almost everything.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Function</th>
+            <th>Standard</th>
+            <th>Behavior &amp; Return Value</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>int sigemptyset(sigset_t *set)</code></td>
+            <td>POSIX</td>
+            <td>Clears all signal bits in <code>set</code>. Always returns <code>0</code>.</td>
+          </tr>
+          <tr>
+            <td><code>int sigfillset(sigset_t *set)</code></td>
+            <td>POSIX</td>
+            <td>Includes every defined signal type in <code>set</code>. Always returns <code>0</code>.</td>
+          </tr>
+          <tr>
+            <td><code>int sigaddset(sigset_t *set, int signum)</code></td>
+            <td>POSIX</td>
+            <td>Adds <code>signum</code> to <code>set</code>; returns <code>0</code>, or <code>-1</code> if <code>signum</code> is invalid.</td>
+          </tr>
+          <tr>
+            <td><code>int sigdelset(sigset_t *set, int signum)</code></td>
+            <td>POSIX</td>
+            <td>Removes <code>signum</code> from <code>set</code>; returns <code>0</code>, or <code>-1</code> if <code>signum</code> is invalid.</td>
+          </tr>
+          <tr>
+            <td><code>int sigismember(const sigset_t *set, int signum)</code></td>
+            <td>POSIX</td>
+            <td>Returns <code>1</code> if present, <code>0</code> if absent, or <code>-1</code> on invalid <code>signum</code>.</td>
+          </tr>
+          <tr>
+            <td><code>sigisemptyset</code> / <code>sigorset</code> / <code>sigandset</code></td>
+            <td>GNU</td>
+            <td>Non-portable helpers (require <code>_GNU_SOURCE</code>) to test emptiness or compute unions/intersections.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Modifying the Mask with <code>sigprocmask()</code></h2>
+      <p>
+        Searching Sections 2 and 3 shows obsolete BSD <code>sigblock()</code> and discouraged <code>sigpause()</code>; the standard call is <code>sigprocmask()</code> (wrapping the Linux <code>rt_sigprocmask(2)</code> syscall). Passing a non-<code>NULL</code> pointer to <code>oldset</code> saves the previous mask so you can restore it afterward—and passing <code>NULL</code> as <code>set</code> queries the current mask without changing it.
+      </p>
+
+      <pre><code>#include &lt;signal.h&gt;
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
+
+/* Valid values for `how`:
+ *   SIG_BLOCK   -&gt; new_mask = old_mask | *set   (add blocked signals)
+ *   SIG_UNBLOCK -&gt; new_mask = old_mask &amp; ~*set  (remove blocked signals)
+ *   SIG_SETMASK -&gt; new_mask = *set              (replace entire mask)
+ */</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Be careful restoring <code>old_mask</code> with <code>SIG_SETMASK</code>! If <code>SIGINT</code> happened to be blocked <em>before</em> your helper function ran, restoring <code>old_mask</code> leaves <code>SIGINT</code> blocked rather than unblocking it. When your goal is specifically to clear a signal you blocked, call <code>sigprocmask(SIG_UNBLOCK, &amp;blocked_signals, NULL)</code> instead.
+        </p>
+      </div>
+
+      <h2>Coalescing, Immediate Unblock Delivery &amp; <code>usleep()</code></h2>
+      <p>
+        Listing 8-7 (<code>sigprocmask_demo1.c</code>) blocks <code>SIGINT</code> for 5 seconds (<code>1000 * usleep(5000)</code>), unblocks it, and then loops five times over <code>usleep(800000)</code>. Pressing <code>CTRL-C</code> six times during the first 5 seconds reveals three core kernel rules when you run it:
+      </p>
+
+      <pre><code>sigemptyset(&amp;blocked_set);
+sigaddset(&amp;blocked_set, SIGINT);
+if (-1 == sigprocmask(SIG_BLOCK, &amp;blocked_set, NULL))
+    fatal_error(errno, "sigprocmask()");
+
+for (int i = 1; i &lt;= 1000; i++)
+    usleep(5000);
+
+if (-1 == sigprocmask(SIG_UNBLOCK, &amp;blocked_set, NULL))
+    fatal_error(errno, "sigprocmask()");
+printf("SIGINT is no longer blocked. Enter a few CTRL-Cs.\n");
+for (int i = 1; i &lt;= 5; i++)
+    usleep(800000);</code></pre>
+
+      <ol>
+        <li><strong>Coalescing:</strong> Even if <code>CTRL-C</code> was typed 6 times while blocked, the handler fires <strong>only once</strong> upon unblocking because standard pending signals are not queued.</li>
+        <li><strong>Immediate delivery before return:</strong> POSIX requires pending unblocked signals to be delivered <em>before</em> <code>sigprocmask()</code> returns, so <code>Caught SIGINT</code> prints ahead of <code>"SIGINT is no longer blocked."</code></li>
+        <li><strong>Unrestarted <code>usleep()</code>:</strong> Each <code>CTRL-C</code> in the second loop aborts the current <code>usleep(800000)</code> early without restarting it, guaranteeing at most 5 handler runs across the 5 iterations.</li>
+      </ol>
+
+      <p>
+        By contrast, <code>sigprocmask_demo2.c</code> calls <code>sigfillset(&amp;signals)</code> followed by <code>sigprocmask(SIG_BLOCK, &amp;signals, &amp;prevsignals)</code> to shield a block from every blockable signal—leaving only <code>SIGKILL</code> and <code>SIGSTOP</code> capable of stopping or killing it from a second terminal.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.8</span>
+        <h3>Printing a Signal Set with <code>printsigset()</code> (Chapter Ex 1)</h3>
+        <p>
+          Write a function <code>int printsigset(sigset_t set);</code> that prints, on a single line of standard output, the numeric values of all standard signals present in <code>set</code>—or prints <code>empty set</code> if none are set—returning <code>0</code> on success and <code>-1</code> on error. Use <code>glibc</code> helpers and the required feature test macro where appropriate.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define <code>#define _GNU_SOURCE</code> if you want to check <code>sigisemptyset(&amp;set)</code> first (or track a <code>found = 0</code> flag as you loop). Iterate <code>for (int sig = 1; sig &lt; NSIG; sig++)</code>—note that real-time signals or unused slots like 32/33 may return <code>-1</code> from <code>sigismember()</code> on some systems or simply not be standard signals; check <code>sigismember(&amp;set, sig)</code> across <code>1 .. SIGRTMIN - 1</code> (or <code>1 .. 31</code> / <code>NSIG - 1</code> while ignoring <code>-1</code> with <code>errno == EINVAL</code>, or failing only if <code>&amp;set</code> checks fail). Print each matching <code>sig</code> separated by spaces, or <code>empty set\n</code> if none matched.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.9</span>
+        <h3>Inspecting Blocked Pending Signals via <code>sigpending()</code> (Chapter Ex 2)</h3>
+        <p>
+          Read <code>sigpending(2)</code> and write a function that queries the set of signals currently pending for the calling process and prints their signal numbers on one line (or <code>no pending signals</code> if none exist), returning <code>0</code> on success and <code>-1</code> on failure. Test it inside a program that blocks <code>SIGINT</code> and <code>SIGUSR1</code> while sleeping.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Declare <code>sigset_t pend;</code> and call <code>if (sigpending(&amp;pend) == -1) return -1;</code>. Loop over standard signal numbers with <code>sigismember(&amp;pend, sig)</code> just as in Exercise 8.8, tracking whether at least one signal was pending so you can print <code>no pending signals\n</code> when empty. Notice that <code>sigpending()</code> returns signals that were <em>sent while blocked</em>—signals that are not blocked are delivered immediately and never appear as pending when your code runs.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.10</span>
+        <h3>Querying the Current Mask with <code>NULL</code></h3>
+        <p>
+          Write a helper <code>int is_sig_blocked(int signum)</code> that uses <code>sigprocmask()</code> with a <code>NULL</code> second argument to test whether <code>signum</code> is currently masked without altering the process's signal mask. Verify it before and after a <code>SIG_BLOCK</code> / <code>SIG_UNBLOCK</code> pair.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Call <code>sigprocmask(SIG_BLOCK, NULL, &amp;cur_mask)</code> (when <code>set</code> is <code>NULL</code>, <code>how</code> is ignored and the current mask is written into <code>cur_mask</code>). Then return <code>sigismember(&amp;cur_mask, signum)</code>, checking for <code>-1</code> on both calls so invalid signal numbers propagate cleanly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 8c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 8e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

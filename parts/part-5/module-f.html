@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>5f: Reverse-Time Matching in spl_last &amp; User-Space Input Buffering &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Matching interleaved login and logout records backward in time using a doubly linked list, handling BOOT_TIME and SHUTDOWN_TIME events, implementing get_prev_utrec() with lseek(), and scaling backward reads with user-space record buffering."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-5-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 5 &middot; 5f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 5 &middot; Module 5f</p>
+        <h1>Reverse-Time Matching in <code>spl_last</code> &amp; User-Space Input Buffering</h1>
+        <p>
+          Solving interleaved login/logout pairing while scanning <code>wtmp</code> backward with a doubly linked list, accounting for boots and shutdowns, navigating backward with <code>lseek()</code>, and batching reads into a user-space ring buffer.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 5 modules">
+          <a href="module-a.html" data-module-id="part-5-a">5a</a>
+          <a href="module-b.html" data-module-id="part-5-b">5b</a>
+          <a href="module-c.html" data-module-id="part-5-c">5c</a>
+          <a href="module-d.html" data-module-id="part-5-d">5d</a>
+          <a href="module-e.html" data-module-id="part-5-e">5e</a>
+          <a href="module-f.html" class="active" data-module-id="part-5-f">5f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Because <code>last</code> prints the newest logins first, it walks <code>wtmp</code> <em>backward in time</em>—meaning it encounters each logout (<code>DEAD_PROCESS</code>) <strong>before</strong> its corresponding login (<code>USER_PROCESS</code>). Sessions on different terminals overlap and interleave like mismatched brackets, so a simple stack fails; stashing pending logouts in a doubly linked list and flushing that list at every reboot or shutdown solves the pairing cleanly.
+        </p>
+      </div>
+
+      <h2>Abstracting <code>wtmp</code> as Interleaved Brackets</h2>
+      <p>
+        No two users can occupy the same terminal line simultaneously. If we represent a login on terminal <code>x</code> as a left bracket <code>[<sub>x</sub></code> and its matching logout as <code>]<sub>x</sub></code>, a busy server's <code>wtmp</code> stream looks like:
+      </p>
+
+      <pre><code>[a  [0  ]0  ]a  [a  ]a  [1  [2  [4  [5  [6  ]5  ]6  ]4  ]1  ]2</code></pre>
+
+      <p>
+        Notice how <code>[5</code> and <code>[6</code> overlap: scanning right-to-left sees <code>]2</code>, <code>]1</code>, <code>]4</code>, <code>]6</code>, <code>]5</code> before any matching left bracket arrives. A LIFO stack cannot remove <code>]5</code> from beneath <code>]6</code> without popping and re-pushing unrelated entries.
+      </p>
+      <p>
+        Instead, maintain an initially empty doubly linked list <code>saved_ut_recs</code>. Scanning right-to-left:
+      </p>
+      <ul>
+        <li><strong><code>DEAD_PROCESS</code> (non-empty <code>ut_line</code>):</strong> Push a copy onto the front of <code>saved_ut_recs</code>.</li>
+        <li><strong><code>USER_PROCESS</code>:</strong> Walk <code>saved_ut_recs</code> from the head for the first node with matching <code>ut_line</code>. If found, print the session using the saved node's timestamp as end time and delete that node. If missing, the session never closed—print <code>still logged in</code> when <code>last_shutdown_time == 0</code>, or <code>gone - no logout</code> when a later shutdown/boot already happened (<code>last_shutdown_time &gt; 0</code>).</li>
+      </ul>
+
+      <h2>Handling Boots, Reboots &amp; Shutdowns</h2>
+      <p>
+        Shutdowns appear in <code>wtmp</code> with <code>ut_type == RUN_LVL</code>, <code>ut_user == "shutdown"</code>, and <code>ut_line == "~"</code> (which we reclassify internally as <code>SHUTDOWN_TIME</code> on <code>"system down"</code>). Reboots have <code>ut_type == BOOT_TIME</code>, <code>ut_user == "reboot"</code>, and <code>ut_line == "~"</code>.
+      </p>
+      <p>
+        Because any login occurring <em>before</em> a boot or shutdown cannot match a logout recorded <em>after</em> it, both <code>BOOT_TIME</code> and <code>SHUTDOWN_TIME</code> must erase <code>saved_ut_recs</code> completely. Tracking <code>last_shutdown_time</code> gives each preceding <code>BOOT_TIME</code> its uptime end, while tracking <code>last_boot_time</code> gives each preceding <code>SHUTDOWN_TIME</code> (shown when <code>-x</code> is passed) its downtime duration.
+      </p>
+
+      <h2>Walking Backward One Record at a Time: <code>get_prev_utrec()</code></h2>
+      <p>
+        The POSIX <code>utmpx</code> API only reads forward, so <code>spl_last</code> uses <code>open()</code>, <code>lseek()</code>, and <code>read()</code> directly. After reading <code>n</code> bytes of a record at offset <code>saved_offset</code>, the kernel leaves the file offset at <code>saved_offset + utsize</code>—meaning the preceding record sits <code>2 * utsize</code> bytes behind the current position:
+      </p>
+
+      <pre><code>/* get_prev_utrec() — Step backward one struct utmpx per call */
+static int get_prev_utrec(int fd, struct utmpx *ut, int *finished)
+{
+    static off_t saved_offset;
+    static int is_first = 1;
+    off_t utsize = (off_t)sizeof(struct utmpx);
+    ssize_t nread;
+
+    if (is_first) {
+        errno = 0;
+        saved_offset = lseek(fd, -utsize, SEEK_END);
+        if (saved_offset == -1) {
+            if (errno == EINVAL) { /* File smaller than one record */
+                *finished = 1;
+                return 0;
+            }
+            error_mssge(errno, "lseek to last record");
+            return 0;
+        }
+        is_first = 0;
+    }
+
+    *finished = 0;
+    if (saved_offset &lt; 0) {
+        *finished = 1;
+        return 0;
+    }
+
+    errno = 0;
+    nread = read(fd, ut, (size_t)utsize);
+    if (nread != utsize) {
+        error_mssge(nread == -1 ? errno : READ_ERROR, "read utmpx");
+        return 0;
+    }
+
+    saved_offset -= utsize;
+    if (saved_offset &gt;= 0) {
+        if (lseek(fd, -(2 * utsize), SEEK_CUR) == -1)
+            fatal_error(errno, "lseek backward");
+    }
+    return 1;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice the cast <code>off_t utsize = (off_t)sizeof(struct utmpx);</code>. Because <code>sizeof</code> yields an unsigned <code>size_t</code>, negating an uncast <code>size_t</code> produces a massive unsigned integer before conversion to <code>off_t</code>—silently seeking to the wrong offset or failing with <code>EINVAL</code>. Always cast sizes to signed <code>off_t</code> before negating for <code>lseek()</code>.
+        </p>
+      </div>
+
+      <h2>Doubly Linked List &amp; Formatting Helpers</h2>
+      <p>
+        Deleting an arbitrary matched node from <code>saved_ut_recs</code> uses a doubly linked <code>utlist</code> node and a doubly indirect head pointer (<code>utlist **list</code>) so erasing the list resets the caller's head pointer to <code>NULL</code> without leaving a dangling pointer:
+      </p>
+
+      <pre><code>typedef struct utmp_list {
+    struct utmpx ut;
+    struct utmp_list *next;
+    struct utmp_list *prev;
+} utlist;
+
+static void save_ut_to_list(const struct utmpx *ut, utlist **list)
+{
+    utlist *node = malloc(sizeof(utlist));
+    if (node == NULL)
+        fatal_error(errno, "malloc");
+    memcpy(&amp;(node-&gt;ut), ut, sizeof(struct utmpx));
+    node-&gt;next = *list;
+    node-&gt;prev = NULL;
+    if (*list != NULL)
+        (*list)-&gt;prev = node;
+    *list = node;
+}
+
+static void delete_utnode(utlist *p, utlist **list)
+{
+    if (p-&gt;next != NULL)
+        p-&gt;next-&gt;prev = p-&gt;prev;
+    if (p-&gt;prev != NULL)
+        p-&gt;prev-&gt;next = p-&gt;next;
+    else
+        *list = p-&gt;next;
+    free(p);
+}
+
+static void erase_utlist(utlist **list)
+{
+    utlist *ptr = *list;
+    while (ptr != NULL) {
+        utlist *next = ptr-&gt;next;
+        free(ptr);
+        ptr = next;
+    }
+    *list = NULL;
+}</code></pre>
+
+      <p>
+        Session durations format differences with <code>end_time - start_time</code> into <code>(HH:MM)</code> or <code>(D+HH:MM)</code> when <code>days &gt; 0</code>, while <code>print_one_line()</code> checks sentinel values (<code>0</code> for <code>still running</code> / <code>still logged in</code>, <code>-1</code> for <code>gone - no logout</code>) and safely converts <code>ut_tv.tv_sec</code> into a local <code>time_t</code> for <code>localtime()</code> and <code>strftime()</code>. Finally, after the backward loop finishes, <code>spl_last</code> formats the timestamp read from record <code>0</code> at startup as <code>wtmp begins ...</code>.
+      </p>
+
+      <h2>User-Space Buffering of Backward Input</h2>
+      <p>
+        Calling <code>read()</code> and <code>lseek()</code> once per 384-byte <code>struct utmpx</code> record incurs two syscalls per record. Just like <code>spl_cp2</code> in Chapter 4, a production <code>last</code> amortizes syscall traps by allocating an array of <code>M = &lfloor;4096 / sizeof(struct utmpx)&rfloor;</code> (or <code>NRECS</code>) structs in user space, reading a full chunk backward, and handing out records from index <code>M - 1</code> down to <code>0</code>:
+      </p>
+
+      <pre><code>#define NRECS  16
+#define UTSIZE (sizeof(struct utmpx))
+
+int init_wtmp(const char *filename, struct utmpx **utbuf);
+int load_buf(int fd_utmp, struct utmpx *utbuf);
+struct utmpx *get_next_utrec(struct utmpx *utbuf, int *next_ut);
+void wtmp_finalize(int fd_wtmp, struct utmpx **utbuf);</code></pre>
+
+      <p>
+        Each <code>load_buf()</code> seeks back by <code>NRECS * UTSIZE</code> bytes from the previous chunk boundary (clamping to offset <code>0</code> on the final partial chunk at the start of the file) and returns the number of records actually loaded (<code>0</code> at BOF). When <code>next_ut</code> decrements to <code>-1</code>, the caller triggers another <code>load_buf()</code> until it returns <code>0</code> and cleans up with <code>wtmp_finalize()</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.12</span>
+        <h3>Date-Range Filtering in <code>spl_last</code> (<code>-s</code> &amp; <code>-e</code>)</h3>
+        <p>
+          Complete <code>spl_last.c</code> by adding <code>getopt()</code> support for <code>-x</code> (show shutdowns/system events) plus two date-range flags: <code>-s start_time</code> and <code>-e end_time</code> (accepting epoch seconds or <code>strptime()</code> timestamps such as <code>"YYYY-MM-DD HH:MM"</code>) so only events occurring after <code>start_time</code> and before <code>end_time</code> are displayed.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Parse <code>":xs:e:"</code> with <code>getopt()</code>. Convert <code>optarg</code> to <code>time_t</code> via <code>strptime()</code> + <code>mktime()</code> (remembering <code>tm_isdst = -1</code> from Part 3!). Inside the backward loop, skip printing events whose timestamp falls after <code>end_time</code>; once <code>utmp_entry.ut_tv.tv_sec &lt; start_time</code> and no open records need older context, you can also stop early or suppress printing before <code>start_time</code> while still updating <code>saved_ut_recs</code> cleanly.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.13</span>
+        <h3>Implementing &amp; Benchmarking User-Space Buffering (<code>-b nrecs</code>)</h3>
+        <p>
+          Implement the four buffered-I/O functions (<code>init_wtmp</code>, <code>load_buf</code>, <code>get_next_utrec</code>, <code>wtmp_finalize</code>) in a new <code>spl_last_buf.c</code> that accepts <code>-b nrecs</code> to configure the buffer capacity at runtime. Benchmark <code>-b 1</code> versus <code>-b 16</code> and <code>-b 256</code> on a large <code>wtmp</code> test file with <code>/usr/bin/time -p</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Track the remaining unread byte count in a static <code>off_t remaining</code> variable initialized to <code>lseek(fd, 0, SEEK_END)</code>. On each <code>load_buf()</code> call, compute <code>to_read = (remaining &gt;= nrecs * UTSIZE) ? nrecs * UTSIZE : remaining</code>. If <code>to_read == 0</code>, return <code>0</code>. Otherwise seek to <code>remaining - to_read</code> with <code>SEEK_SET</code>, call <code>read(fd, utbuf, to_read)</code>, subtract <code>to_read</code> from <code>remaining</code>, and return <code>(int)(to_read / UTSIZE)</code>. Set <code>next_ut = loaded - 1</code> and step downward!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 5e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-6/module-a.html" data-next-link>Next: 6a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

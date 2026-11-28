@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>13b: Parent-Child Pipelines &amp; Producer-Consumer Streams &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Connecting sibling processes through an unnamed pipe: three-process producer-consumer architecture, closing both pipe descriptors in the parent, destructive stream consumption, and inspecting kernel pipe inodes via /proc."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-13-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 13 &middot; 13b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 13 &middot; Module 13b</p>
+        <h1>Parent-Child Pipelines &amp; Producer-Consumer Streams</h1>
+        <p>
+          Replacing file-based <code>pread()</code>/<code>O_APPEND</code> coordination with a clean sibling pipe, managing reference counts across three processes, and verifying kernel pipe links in <code>/proc</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 13 modules">
+          <a href="module-a.html" data-module-id="part-13-a">13a</a>
+          <a href="module-b.html" class="active" data-module-id="part-13-b">13b</a>
+          <a href="module-c.html" data-module-id="part-13-c">13c</a>
+          <a href="module-d.html" data-module-id="part-13-d">13d</a>
+          <a href="module-e.html" data-module-id="part-13-e">13e</a>
+          <a href="module-f.html" data-module-id="part-13-f">13f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          In Chapter 11, a producer and consumer had to synchronize around a shared disk file using <code>O_APPEND</code> and <code>pread()</code> so neither overwrote nor skipped bytes. An unnamed pipe shifts all buffering and mutual exclusion into the kernel: the producer simply writes and the consumer blocks cleanly until data arrives or the producer finishes.
+        </p>
+      </div>
+
+      <h2>1. Three-Process Producer-Consumer Topology</h2>
+      <p>
+        When a parent process sets up communication between two forked children—a producer and a consumer—six file descriptors point to the single kernel pipe right after the second <code>fork()</code> (two descriptors per process). Every unused end across <em>all three</em> processes must be closed promptly:
+      </p>
+      <ol>
+        <li>The <code>main()</code> function calls <code>pipe(pipefd)</code> and forks the producer and consumer children.</li>
+        <li>The parent does not participate in the byte stream, so it immediately calls <code>close(pipefd[READ_FD])</code> and <code>close(pipefd[WRITE_FD])</code>.</li>
+        <li>The producer closes <code>pipefd[READ_FD]</code>, feeds data into <code>pipefd[WRITE_FD]</code>, and closes <code>pipefd[WRITE_FD]</code> upon EOF.</li>
+        <li>The consumer closes <code>pipefd[WRITE_FD]</code>, reads until <code>read()</code> returns <code>0</code>, and closes <code>pipefd[READ_FD]</code>.</li>
+        <li>The parent calls <code>wait()</code> twice so neither child lingers as a zombie.</li>
+      </ol>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Why must the parent close <code>pipefd[WRITE_FD]</code> even though the parent never writes a single byte? Because if the parent leaves its write descriptor open while waiting in <code>wait()</code>, then even after the producer closes its write descriptor and exits, one open writer remains (the parent!), trapping both the consumer (in <code>read()</code>) and the parent (waiting for the consumer) in a classic three-process deadlock.
+        </p>
+      </div>
+
+      <h2>2. Walking Through <code>pipe_demo2.c</code></h2>
+      <p>
+        In <code>pipe_demo2.c</code>, the producer reads arbitrary-length lines from <code>stdin</code> with <code>getline()</code> and writes each line intact into the pipe, while the consumer intentionally reads 1 byte at a time, converts each byte with <code>toupper()</code>, and writes it to <code>stdout</code>. Reading single bytes highlights that pipes preserve no line or write boundaries—once in the kernel buffer, data is purely a flat stream of bytes.
+      </p>
+
+      <pre><code>#include &lt;ctype.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;unistd.h&gt;
+
+enum { READ_FD = 0, WRITE_FD = 1 };
+
+static void run_producer(int fd[2])
+{
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t nread;
+
+    close(fd[READ_FD]);
+    while ((nread = getline(&amp;line, &amp;cap, stdin)) != -1) {
+        if (write(fd[WRITE_FD], line, (size_t)nread) == -1) {
+            perror("write");
+            break;
+        }
+    }
+    free(line);
+    close(fd[WRITE_FD]); /* Signals EOF to consumer */
+    _exit(EXIT_SUCCESS);
+}
+
+static void run_consumer(int fd[2])
+{
+    unsigned char buf;
+
+    close(fd[WRITE_FD]);
+    while (read(fd[READ_FD], &amp;buf, 1) &gt; 0) {
+        unsigned char up = (unsigned char)toupper(buf);
+        if (write(STDOUT_FILENO, &amp;up, 1) == -1) {
+            perror("write");
+            break;
+        }
+    }
+    if (close(fd[READ_FD]) == -1)
+        perror("close");
+    _exit(EXIT_SUCCESS);
+}
+
+int main(void)
+{
+    int pipefd[2];
+    if (pipe(pipefd) == -1) {
+        perror("pipe");
+        return EXIT_FAILURE;
+    }
+
+    pid_t p1 = fork();
+    if (p1 == -1) { perror("fork"); return EXIT_FAILURE; }
+    if (p1 == 0) run_producer(pipefd);
+
+    pid_t p2 = fork();
+    if (p2 == -1) { perror("fork"); return EXIT_FAILURE; }
+    if (p2 == 0) run_consumer(pipefd);
+
+    close(pipefd[READ_FD]);
+    close(pipefd[WRITE_FD]);
+
+    for (int i = 0; i &lt; 2; i++)
+        if (wait(NULL) == -1) break;
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Notice that reading 1 byte per <code>read()</code> call triggers one system call per character, which is far slower than reading a <code>PIPE_BUF</code> or 8 KiB chunk in production utilities. Also, casting <code>buf</code> to <code>unsigned char</code> before calling <code>toupper()</code> prevents undefined behavior if signed <code>char</code> values above <code>127</code> occur in UTF-8 or 8-bit locales.
+      </p>
+
+      <h2>3. Inspecting Live Shell Pipes via <code>/proc</code></h2>
+      <p>
+        We can prove that <code>bash</code> uses this exact kernel pipe machinery by running a two-stage pipeline that pauses on terminal input, such as <code>cat | grep reboot</code>, in one terminal and inspecting <code>/proc/&lt;pid&gt;/fd/</code> and <code>/proc/&lt;pid&gt;/fdinfo/</code> in another:
+      </p>
+
+      <pre><code>$ pidof cat grep
+13326 13325
+
+$ readlink /proc/13325/fd/0 /proc/13325/fd/1
+/dev/pts/2
+pipe:[94990]
+
+$ readlink /proc/13326/fd/0 /proc/13326/fd/1
+pipe:[94990]
+/dev/pts/2</code></pre>
+
+      <p>
+        Inside <code>/proc/13325/fdinfo/1</code> and <code>/proc/13326/fdinfo/0</code>, both descriptors share the exact same kernel pipe inode (<code>ino: 94990</code>) inside <code>pipefs</code> (indicated by <code>mnt_id</code>), while <code>cat</code>'s descriptor <code>1</code> has write-only flags (<code>01</code>) and <code>grep</code>'s descriptor <code>0</code> has read-only flags (<code>00</code>). Unlike <code>pipe_demo2.c</code>, however, <code>cat</code> and <code>grep</code> never see <code>pipefd[0]</code> or <code>pipefd[1]</code>—<code>bash</code> rewired descriptors <code>0</code> and <code>1</code> before calling <code>execve()</code>, which we will build in the next module.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.3</span>
+        <h3>Buffered Consumer &amp; Explicit Status Checking in <code>pipe_demo2</code></h3>
+        <p>
+          Upgrade the producer-consumer program above so the consumer reads in <code>PIPE_BUF</code>-sized chunks instead of 1-byte syscalls, enables locale-sensitive case conversion with <code>setlocale(LC_CTYPE, "")</code>, handles short writes with a helper loop, and checks both child exit statuses via <code>waitpid()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Allocate <code>unsigned char buf[PIPE_BUF]</code> in <code>run_consumer()</code>, call <code>setlocale(LC_CTYPE, "")</code> (remembering that <code>&lt;locale.h&gt;</code> affects single-byte <code>toupper()</code> in single-byte locales), and loop <code>while ((n = read(fd[READ_FD], buf, sizeof(buf))) &gt; 0)</code> (retrying on <code>EINTR</code>). Transform <code>buf[0..n-1]</code> in place, write all <code>n</code> bytes via a <code>write_all()</code> loop, and in <code>main()</code> call <code>waitpid(p1, &amp;st1, 0)</code> and <code>waitpid(p2, &amp;st2, 0)</code> to report any abnormal termination.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.4</span>
+        <h3>Observing Shared Inodes &amp; Partial Reads in <code>/proc</code></h3>
+        <p>
+          Run <code>cat | tr a-z A-Z</code> in one terminal, inspect <code>/proc/&lt;pid&gt;/fd/</code> and <code>fdinfo/</code> for both PIDs in a second terminal, and verify how flags differ between the read end and write end. What happens if you type lines in Terminal 1 and watch output before pressing <code>Ctrl-D</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Use <code>pgrep -a 'cat|tr'</code> or <code>pidof cat tr</code> to capture both PIDs. Checking <code>readlink /proc/$PID/fd/{0,1}</code> confirms <code>cat</code> fd <code>1</code> and <code>tr</code> fd <code>0</code> reference the identical <code>pipe:[INODE]</code>. Notice that <code>cat</code> prints lines immediately to the pipe, whereas <code>tr</code> (or <code>grep</code>) may buffer its <code>stdout</code> depending on whether stdout is a terminal (<code>/dev/pts/*</code>, line-buffered) or redirected to another pipe/file (block-buffered).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 13a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 13c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

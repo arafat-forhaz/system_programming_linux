@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>13f: Building Client-Server&ndash;Like FIFO Programs (<code>fifomonitor</code> &amp; <code>fifosender</code>) &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing a multi-program public FIFO monitor and client sender: shared fifodef.h contracts, signal cleanup with unlink(), SIGPIPE handling, async-signal-safety pitfalls, and bridging toward true client-server architectures."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-13-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 13 &middot; 13f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 13 &middot; Module 13f</p>
+        <h1>Building Client-Server&ndash;Like FIFO Programs (<code>fifomonitor</code> &amp; <code>fifosender</code>)</h1>
+        <p>
+          Wiring separate executables through a shared header and public FIFO: lifecycle cleanup with <code>unlink()</code>, client <code>SIGPIPE</code> recovery, subtle edge cases, and the architectural bridge to true two-way servers.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 13 modules">
+          <a href="module-a.html" data-module-id="part-13-a">13a</a>
+          <a href="module-b.html" data-module-id="part-13-b">13b</a>
+          <a href="module-c.html" data-module-id="part-13-c">13c</a>
+          <a href="module-d.html" data-module-id="part-13-d">13d</a>
+          <a href="module-e.html" data-module-id="part-13-e">13e</a>
+          <a href="module-f.html" class="active" data-module-id="part-13-f">13f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A single-FIFO application behaves like a one-way dropbox: clients drop stamped notes into a shared slot, and a foreground monitor reads and prints them one by one. Because clients cannot receive replies back over a unidirectional FIFO, this pattern is <em>client-server&ndash;like</em>—a warm-up step before true two-way client-server IPC.
+        </p>
+      </div>
+
+      <h2>1. Shared Contract (<code>fifodef.h</code>) &amp; Monitor Design</h2>
+      <p>
+        When separate programs communicate through a public FIFO, both executables share a common header defining the FIFO path (and any fixed message structures). Notice that in production software, placing a predictable filename like <code>/tmp/SIMPLE_FIFO</code> inside a shared directory risks collisions or pre-creation attacks; real daemons use randomized directories or <code>/run/&lt;service&gt;/</code>.
+      </p>
+
+      <pre><code>/* fifodef.h */
+#ifndef FIFODEF_H
+#define FIFODEF_H
+
+#include &lt;limits.h&gt;
+#include &lt;sys/stat.h&gt;
+
+#define PUBLIC_FIFO "/tmp/SIMPLE_FIFO"
+
+#endif</code></pre>
+
+      <p>
+        The server-like monitor (<code>fifomonitor.c</code>) runs indefinitely until killed by <code>SIGINT</code>, <code>SIGHUP</code>, <code>SIGQUIT</code>, or <code>SIGTERM</code>. It installs a termination handler to close both <code>public_fd</code> and <code>dummy_fd</code> and call <code>unlink(PUBLIC_FIFO)</code>, creates the FIFO (ignoring <code>EEXIST</code>), opens both descriptors using the dummy-writer pattern from Module 13e, and stamps each incoming message (sized up to <code>PIPE_BUF</code>, stored in <code>buffer[PIPE_BUF + 1]</code> so a trailing <code>'\0'</code> always fits) with <code>clock_gettime(CLOCK_REALTIME, &amp;tp)</code>.
+      </p>
+
+      <pre><code>/* fifomonitor.c (cleanup &amp; safe main loop) */
+#include "fifodef.h"
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+static volatile sig_atomic_t stop_sig = 0;
+
+static void on_term(int sig) { stop_sig = sig; }
+
+int main(void)
+{
+    int public_fd, dummy_fd, msg_count = 0;
+    char buffer[PIPE_BUF + 1];
+
+    struct sigaction sa = { .sa_handler = on_term };
+    sigemptyset(&amp;sa.sa_mask); /* No SA_RESTART so read() wakes cleanly */
+    sigaction(SIGINT, &amp;sa, NULL);
+    sigaction(SIGHUP, &amp;sa, NULL);
+    sigaction(SIGQUIT, &amp;sa, NULL);
+    sigaction(SIGTERM, &amp;sa, NULL);
+
+    if (mkfifo(PUBLIC_FIFO, 0666) == -1 &amp;&amp; errno != EEXIST) {
+        perror("mkfifo");
+        return EXIT_FAILURE;
+    }
+    if ((public_fd = open(PUBLIC_FIFO, O_RDONLY)) == -1) {
+        perror("open read");
+        unlink(PUBLIC_FIFO);
+        return EXIT_FAILURE;
+    }
+    if ((dummy_fd = open(PUBLIC_FIFO, O_WRONLY)) == -1) {
+        perror("open dummy write");
+        close(public_fd);
+        unlink(PUBLIC_FIFO);
+        return EXIT_FAILURE;
+    }
+
+    while (!stop_sig) {
+        ssize_t nbytes = read(public_fd, buffer, PIPE_BUF);
+        if (nbytes &gt; 0) {
+            struct timespec tp;
+            struct tm tm_now;
+            char timestr[64];
+
+            buffer[nbytes] = '\0';
+            clock_gettime(CLOCK_REALTIME, &amp;tp);
+            localtime_r(&amp;tp.tv_sec, &amp;tm_now);
+            strftime(timestr, sizeof(timestr), "%X", &amp;tm_now);
+            printf("[%-3d] %s: %s", ++msg_count, timestr, buffer);
+            fflush(stdout); /* Print even if sender omitted '\n' */
+        } else if (nbytes == 0 || (nbytes == -1 &amp;&amp; errno != EINTR)) {
+            break;
+        }
+    }
+
+    close(public_fd);
+    close(dummy_fd);
+    unlink(PUBLIC_FIFO);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <h2>2. The Client Program (<code>fifosender.c</code>) &amp; Subtle Traps</h2>
+      <p>
+        The client (<code>fifosender.c</code>) opens <code>PUBLIC_FIFO</code> for <code>O_WRONLY</code>, reads up to <code>PIPE_BUF</code> bytes per line from <code>STDIN_FILENO</code>, and writes each line atomically into the FIFO until the user types <code>quit</code>. If the monitor shuts down mid-session and removes the FIFO, the client's next <code>write()</code> triggers <code>SIGPIPE</code> (caught by a handler or ignored so <code>write()</code> returns <code>-1</code> with <code>EPIPE</code>).
+      </p>
+
+      <pre><code>/* fifosender.c */
+#include "fifodef.h"
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;unistd.h&gt;
+
+static volatile sig_atomic_t pipe_broken = 0;
+static void on_sigpipe(int sig) { (void)sig; pipe_broken = 1; }
+
+int main(void)
+{
+    char text[PIPE_BUF];
+    struct sigaction sa = { .sa_handler = on_sigpipe };
+    sigemptyset(&amp;sa.sa_mask);
+    sigaction(SIGPIPE, &amp;sa, NULL);
+
+    int public_fd = open(PUBLIC_FIFO, O_WRONLY);
+    if (public_fd == -1) {
+        perror("open");
+        return EXIT_FAILURE;
+    }
+
+    printf("Type 'quit' to quit.\n");
+    for (;;) {
+        ssize_t nbytes = read(STDIN_FILENO, text, sizeof(text));
+        if (nbytes &lt;= 0) break;
+        if (nbytes == 5 &amp;&amp; strncmp("quit\n", text, 5) == 0) break;
+        if (write(public_fd, text, (size_t)nbytes) == -1) {
+            if (pipe_broken || errno == EPIPE)
+                fprintf(stderr, "Monitor is not running; terminating.\n");
+            else
+                perror("write");
+            break;
+        }
+    }
+    close(public_fd);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Look closely at two traps fixed above compared to naive prototypes. First, calling <code>exit()</code>, <code>fprintf()</code>, or <code>printf()</code> inside a signal handler invokes non-async-signal-safe functions; setting a <code>sig_atomic_t</code> flag (without <code>SA_RESTART</code>) cleanly unblocks <code>read()</code> with <code>EINTR</code> so <code>main()</code> performs cleanup safely. Second, comparing <code>!strncmp("quit", text, nbytes - 1)</code> breaks if the user presses Enter on an empty line (<code>nbytes == 1</code> makes length <code>0</code>, matching every string!) or types <code>q</code>—checking exact length <code>nbytes == 5 &amp;&amp; strncmp("quit\n", text, 5) == 0</code> avoids spurious exits.
+        </p>
+      </div>
+
+      <h2>3. Limits of One-Way FIFOs (Bridge to Chapter 14)</h2>
+      <p>
+        Running <code>./fifomonitor</code> in one terminal and <code>./fifosender</code> in another shows real-time logging—and cleanly prints <code>Monitor is not running; terminating.</code> after <code>Ctrl-C</code> stops the server and unlinks <code>/tmp/SIMPLE_FIFO</code>. Yet three architectural gaps separate this warm-up from production servers:
+      </p>
+      <ul>
+        <li><strong>No return channel:</strong> Clients can push data, but the monitor has no path to compute and return per-client responses.</li>
+        <li><strong>Foreground terminal coupling:</strong> Because it writes to <code>stdout</code> in the foreground, terminal control signals kill it.</li>
+        <li><strong>Unframed multi-client streams:</strong> If two clients send data simultaneously, raw bytes from both arrive back-to-back in the monitor's buffer without sender PIDs or message headers.</li>
+      </ul>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.11</span>
+        <h3>Building a Structured <code>PID: message</code> FIFO Log Server (Chapter Ex 4)</h3>
+        <p>
+          Modify <code>fifodef.h</code>, <code>fifomonitor.c</code>, and <code>fifosender.c</code> so <code>fifodef.h</code> defines a fixed-size C <code>struct</code> holding a <code>pid_t sender_pid</code> and a <code>char msg[128]</code> buffer. Have <code>fifosender</code> take its message as <code>argv[1]</code> (rejecting or safely truncating messages over 127 bytes), send the struct atomically, and have <code>fifomonitor</code> log lines formatted as <code>PID: message</code> into a file named <code>logfile</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define <code>struct log_entry { pid_t pid; char msg[128]; };</code> in <code>fifodef.h</code> (check with <code>_Static_assert(sizeof(struct log_entry) &lt;= PIPE_BUF, "atomic write")</code>—around 132 bytes, well under 4,096!). In <code>fifomonitor.c</code>, open <code>logfile</code> with <code>fopen("logfile", "a")</code> on startup (or <code>open("logfile", O_WRONLY | O_CREAT | O_APPEND, 0644)</code>) and loop reading exact <code>sizeof(struct log_entry)</code> chunks (handling partial reads if needed, though writes &le; <code>PIPE_BUF</code> arrive atomically), ensuring <code>entry.msg[127] = '\0'</code> before writing <code>fprintf(logfp, "%ld: %s\n", (long)entry.pid, entry.msg)</code> + <code>fflush(logfp)</code>. In <code>fifosender.c</code>, validate <code>argc == 2</code>, check <code>strlen(argv[1]) &gt;= sizeof(entry.msg)</code> (either fail with a usage diagnostic or truncate explicitly while setting <code>entry.pid = getpid()</code>), zero-initialize the struct with <code>memset(&amp;entry, 0, sizeof(entry))</code> so no uninitialized stack garbage leaks across IPC, and write <code>sizeof(entry)</code> bytes to <code>public_fd</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.12</span>
+        <h3>Graceful EOF &amp; Empty-Line Fuzzing on <code>fifosender</code></h3>
+        <p>
+          Test your original vs. hardened <code>fifosender.c</code> against empty newlines (<code>Enter</code>), single-letter inputs (<code>q</code>), and <code>Ctrl-D</code> (EOF on stdin), plus sending a message larger than <code>PIPE_BUF</code> bytes while two <code>fifosender</code> clients write simultaneously. Explain every difference observed.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            A naive <code>!strncmp("quit", text, nbytes - 1)</code> immediately exits on an empty line (<code>nbytes - 1 == 0</code>) and on <code>"q\n"</code>, <code>"qu\n"</code>, or <code>"qui\n"</code>! Requiring exact length matching (<code>nbytes == 5 &amp;&amp; strncmp("quit\n", text, 5) == 0</code>) fixes every false match, and handling <code>nbytes == 0</code> exits cleanly on <code>Ctrl-D</code>. When two clients send messages exceeding <code>PIPE_BUF</code> (e.g., 6,000 bytes via <code>python3 -c 'print("A"*6000)'</code>), kernel writes break into multiple chunks, so the monitor receives interleaved fragments—proving why fixed-size structs under <code>PIPE_BUF</code> (Exercise 13.11) or explicit length-prefixed framing are essential in multi-client FIFO servers.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 13e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../../index.html" data-next-link>Course Index &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

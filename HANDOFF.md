@@ -9,17 +9,104 @@
   - `2d`: Portability, Feature Test Macros, Limits & Locales
   - `2e`: Command-Line Arguments, `environ` & Program Names
   - `2f`: Parsing Options with `getopt()` & Numeric Conversions
-- **Next Chapter:** **Part 3** (awaiting Chapter 3 PDF attachment).
+- **Part 3 — Time, Dates, and Locales:** 6 modules (`a` through `f`) — **Complete**.
+  - `3a`: The System Programming Workflow & Common Project Library
+  - `3b`: Unix Time Representations, Clocks & Conversion Functions
+  - `3c`: Building `spl_date` Incrementally: Formats, Grammar & `mktime()`
+  - `3d`: Tokenizing Adjustments, `malloc()`/`free()` & `getopt()` Integration
+  - `3e`: Time Zones, Locales & Internationalizing with `setlocale()`
+  - `3f`: Locale-Aware Algorithms, `nl_langinfo()` & Locale Objects
+- **Part 4 — Basic Concepts of File I/O:** 5 modules (`a` through `e`) — **Complete**.
+  - `4a`: Universal I/O, Umasks & Process Credentials
+  - `4b`: File Descriptors, Open File Descriptions & Kernel Tables
+  - `4c`: Opening & Closing Files Safely (`open`, `fsync`, `close`)
+  - `4d`: Reading, Writing & Building `spl_cp1`
+  - `4e`: Measuring I/O Performance, Syscall Overhead & Buffer Sizing
+- **Part 5 — File I/O and Login Accounting:** 6 modules (`a` through `f`) — **Complete**.
+  - `5a`: Controlling the File Offset (`lseek`) & Sparse File Holes
+  - `5b`: Login Accounting Databases, `paths.h` & Header Search
+  - `5c`: The Password Database, `getpwuid()` & `getpwent()`
+  - `5d`: Building `spl_lastlog`: Explicit Seeking vs. API Reading
+  - `5e`: `utmp`, `wtmp`, the POSIX `utmpx` API & `spl_utmpdump`
+  - `5f`: Reverse-Time Matching in `spl_last` & User-Space Input Buffering
+- **Part 6 — Overview of Filesystems and Files:** 6 modules (`a` through `f`) — **Complete**.
+  - `6a`: Disk Geometry, Drivers, Partitions & Linux Filesystems
+  - `6b`: Ext2/3/4 Block Groups, Inodes, Indirect Blocks & Performance
+  - `6c`: Kernel Filesystem Operations, VFS & `stat()` / `inode(7)`
+  - `6d`: File Mode Bits, Special Permissions & Reading `statx()`
+  - `6e`: Building `spl_stat` & Formatting Metadata with `statx()`
+  - `6f`: Filesystem Statistics: `statfs()`, `statvfs()` & Building `spl_statfs`
+- **Part 7 — The Directory Hierarchy:** 6 modules (`a` through `f`) — **Complete**.
+  - `7a`: Directory Structure, `opendir()` / `readdir()` & Building `spl_ls1`
+  - `7b`: Stream Positioning (`telldir` / `seekdir`), `scandir()` & Sorting `spl_ls3`
+  - `7c`: Directory Trees, Mounting, Duplicate Inodes & Recursive Walks
+  - `7d`: Postorder Tree Walks with `nftw()` & Building `spl_du`
+  - `7e`: Stateful Tree Traversals with BSD `fts`
+  - `7f`: Ascending the Hierarchy: Inode Backlinks & Building `spl_pwd`
+- **Part 8 — Introduction to Signals:** 6 modules (`a` through `f`) — **Complete**.
+  - `8a`: Signal Architecture, Kernel Delivery & Signal Types
+  - `8b`: Basic Signal Handling & Unreliable `signal()` Semantics
+  - `8c`: Sending Signals with `kill()`, `pkill` & `raise()`
+  - `8d`: Signal Sets, Masks & Blocking with `sigprocmask()`
+  - `8e`: Atomic Flags, `sigsuspend()` & Synchronous `sigwait()`
+  - `8f`: Reliable Handling with `sigaction()`, `siginfo_t` & Safe Handler Design
+- **Part 9 — Timers and Sleep Functions:** 6 modules (`a` through `f`) — **Complete**.
+  - `9a`: Clocks, Hardware Timers & Sleep vs. Timer Architecture
+  - `9b`: High-Resolution Sleeping: `nanosleep()`, `clock_nanosleep()` & Drift Control
+  - `9c`: One-Shot `alarm()` Timers & Building `progress_bar1`
+  - `9d`: POSIX Interval Timers & `progress_bar2`
+  - `9e`: Dynamic File I/O Monitor (`watchfiles`) & ANSI Control
+  - `9f`: Real-Time Signals & Coordinating Multiple Timers
+- **Part 10 — Process Fundamentals:** 6 modules (`a` through `f`) — **Complete**.
+  - `10a`: Process Identity, Trees, Groups & Sessions
+  - `10b`: Executable Files & Parsing the ELF Binary Format
+  - `10c`: Virtual Address Space & Memory Layout
+  - `10d`: The Kernel's Process Descriptor (`task_struct`)
+  - `10e`: The `/proc` Pseudofilesystem & Tree Utilities
+  - `10f`: Building `spl_ps` from `/proc/[pid]/stat`
+- **Part 11 — Process Creation and Termination:** 6 modules (`a` through `f`) — **Complete**.
+  - `11a`: Process Creation with `fork()`, Memory Images & Copy-on-Write
+  - `11b`: Shared Open Files, Stream Buffering & Synchronization
+  - `11c`: Process Termination, `atexit()` & Executing Programs
+  - `11d`: Waiting for Children, Zombies, Status Macros & `waitpid()`
+  - `11e`: Asynchronous Reaping with `SIGCHLD` & Zombie Prevention
+  - `11f`: Putting It All Together: Building `spl_sh` & `system()`
+- **Part 12 — Introduction to Interprocess Communication:** 6 modules (`a` through `f`) — **Complete**.
+  - `12a`: IPC Taxonomy: Shared Memory vs. Data Transfer & POSIX vs. System V
+  - `12b`: POSIX Shared Memory (`shm_open`, `mmap`) & Pointer Pitfalls
+  - `12c`: Race Conditions, Binary Semaphores & POSIX Semaphores
+  - `12d`: Shared-Memory Producer-Consumer Ring Buffer & Counting Semaphores
+  - `12e`: POSIX Message Queues: Priority Mailboxes & Synchronous I/O
+  - `12f`: Asynchronous Message Notification (`mq_notify()`) & `ulogger`
+- **Part 13 — Pipes and FIFOs:** 6 modules (`a` through `f`) — **Complete**.
+  - `13a`: Pipe Architecture, Kernel Buffering & Read/Write Semantics
+  - `13b`: Parent-Child Pipelines & Producer-Consumer Streams
+  - `13c`: Descriptor Redirection (`dup`, `dup2`) & Building `shellpipe_demo`
+  - `13d`: Streaming Shell Commands with `popen()` and `pclose()`
+  - `13e`: Named Pipes (FIFOs): Creation, Persistence & Opening Semantics
+  - `13f`: Building Client-Server–Like FIFO Programs (`fifomonitor` & `fifosender`)
+- **Next Chapter:** **Part 14** (awaiting Chapter 14 PDF attachment).
 
 ## 2. Completed Files
 - **Shared Core:** `index.html`, `assets/styles.css`, `assets/nav.js` (including `#theme-toggle` fix for dark/light mode on all part pages), `vite.config.ts` (copies `assets/` and `parts/` into `dist/`).
 - **Part 1 (`parts/part-1/`, IDs `part-1-a`–`part-1-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="1"]` updated and output).
-- **Part 2 (`parts/part-2/`, IDs `part-2-a`–`part-2-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="2"]` updated, `#completion-count` set to `0 / 85 modules completed`, and `.part-card` snippet already output).
+- **Part 2 (`parts/part-2/`, IDs `part-2-a`–`part-2-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="2"]` updated, `module-f.html` `data-next-link` linked to `../part-3/module-a.html`).
+- **Part 3 (`parts/part-3/`, IDs `part-3-a`–`part-3-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="3"]` updated, `module-f.html` `data-next-link` linked to `../part-4/module-a.html`).
+- **Part 4 (`parts/part-4/`, IDs `part-4-a`–`part-4-e`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html` (all generated in full; `index.html` `.part-card[data-part="4"]` updated, `module-e.html` `data-next-link` linked to `../part-5/module-a.html`).
+- **Part 5 (`parts/part-5/`, IDs `part-5-a`–`part-5-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="5"]` updated, `module-f.html` `data-next-link` linked to `../part-6/module-a.html`).
+- **Part 6 (`parts/part-6/`, IDs `part-6-a`–`part-6-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="6"]` updated, `module-f.html` `data-next-link` linked to `../part-7/module-a.html`).
+- **Part 7 (`parts/part-7/`, IDs `part-7-a`–`part-7-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="7"]` updated, `module-f.html` `data-next-link` linked to `../part-8/module-a.html`).
+- **Part 8 (`parts/part-8/`, IDs `part-8-a`–`part-8-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="8"]` updated, `module-f.html` `data-next-link` linked to `../part-9/module-a.html`).
+- **Part 9 (`parts/part-9/`, IDs `part-9-a`–`part-9-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="9"]` updated, `module-f.html` `data-next-link` linked to `../part-10/module-a.html`).
+- **Part 10 (`parts/part-10/`, IDs `part-10-a`–`part-10-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="10"]` updated, `module-f.html` `data-next-link` linked to `../part-11/module-a.html`).
+- **Part 11 (`parts/part-11/`, IDs `part-11-a`–`part-11-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="11"]` updated, `module-f.html` `data-next-link` linked to `../part-12/module-a.html`).
+- **Part 12 (`parts/part-12/`, IDs `part-12-a`–`part-12-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="12"]` updated, `module-f.html` `data-next-link` linked to `../part-13/module-a.html`).
+- **Part 13 (`parts/part-13/`, IDs `part-13-a`–`part-13-f`):** `module-a.html`, `module-b.html`, `module-c.html`, `module-d.html`, `module-e.html`, `module-f.html` (all generated in full; `index.html` `.part-card[data-part="13"]` updated, `#completion-count` updated to `0 / 103 modules completed`).
 
 ## 3. Remaining Work
-- **Part 2:** None (0 modules remaining). Optional polish when Part 3 is added: update `parts/part-2/module-f.html` `data-next-link` from `../../index.html` to `../part-3/module-a.html`.
-- **Parts 3–19:** Currently placeholder cards in `index.html` (`parts/part-03/3a.html` etc.). Attach Chapter 3 PDF next to generate `parts/part-3/module-a.html`..`module-[k].html` (`part-3-*`), replace the Part 3 `.part-card` in `index.html`, and update `#completion-count` total.
-- **How Part 2 Was Split:** Divided Chapter 2 (44 PDF pages) across 6 boundaries: (a) libraries/`glibc`/ELF inspection, (b) syscalls/wrappers/`syscall()`, (c) `errno`/`perror`/`strerror` & 4 library error models, (d) portability/feature test macros/limits/locales, (e) shell word splitting/`argc`/`argv`/`environ`/`basename`, (f) `getopt()` & `strtol()` validation. Exercises `2.1`–`2.13` cover all 6 chapter exercises plus reinforced labs.
+- **Part 13:** None (0 modules remaining). Optional polish when Part 14 is added: update `parts/part-13/module-f.html` `data-next-link` from `../../index.html` to `../part-14/module-a.html`.
+- **Parts 14–19:** Currently placeholder cards in `index.html` (`parts/part-14/14a.html` etc.). Attach Chapter 14 PDF next to generate `parts/part-14/module-a.html`..`module-[k].html` (`part-14-*`), replace the Part 14 `.part-card` in `index.html`, and update `#completion-count` total.
+- **How Part 13 Was Split:** Divided Chapter 13 (34 PDF pages, pp. 645–678) across 6 modules: (a) pipe architecture, `pipe(7)`/`fifo(7)` semantics, `pipefs` kernel plumbing, `pipe()` descriptor pair (`pipe_demo1`), closing unused ends, POSIX Read/Write semantics (Tables 13-1 & 13-2), capacity (64 KiB) & `PIPE_BUF` atomicity; (b) three-process producer-consumer pipelines (`pipe_demo2`), closing both ends in parent, destructive byte-stream reads, and inspecting live shell pipe inodes in `/proc/<pid>/fd` & `fdinfo`; (c) descriptor duplication (`dup()` race vs. atomic `dup2()`/`dup3()`), lowest-numbered fd edge case when stdin/stdout start closed, building `shellpipe_demo`, and consolidated pipe best practices; (d) `popen()` & `pclose()` (`"r"`, `"w"`, Linux `"e"` `FD_CLOEXEC`), `stdio` block buffering vs. `fileno()`, `ECHILD` reaping hazards, and two-command relay (`popen_demo`); (e) named pipes (FIFOs) in the shell (`mkfifo` vs. `mknod`), `/tmp` vs. `/var/tmp` vs. `/run/<service>/` placement, `mkfifo()`, POSIX `open()` synchronization rules (Table 13-3: blocking vs. `O_NONBLOCK` `ENXIO`), non-portable `O_RDWR`, and the `dummy_fd` writer pattern; (f) building client-server–like FIFO programs (`fifodef.h`, `fifomonitor`, `fifosender`), async-signal-safe cleanup & `SIGPIPE` recovery, empty-line `strncmp` fix, and architectural limits leading to Chapter 14. Exercises `13.1`–`13.12` cover all 4 chapter exercises (including all subparts of Ex 2) plus reinforced labs.
 
 ## 4. Style & Rule Lock
 - **Paths & Assets:** Every module must live at `parts/part-[N]/module-[letter].html`, link `../../assets/styles.css` and `../../assets/nav.js`, and set `data-module-id="part-[N]-[letter]"` on `<body>`.

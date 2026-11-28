@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>6e: Building spl_stat &amp; Formatting Metadata with statx() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing spl_stat top-down using statx(), readlink(), and getopt(), column-width arithmetic for print_statx(), mode2str(), uid2name()/getgrgid(), makedev(), nanosecond strftime() timestamps, and adding per-field selection flags in spl_stat v2."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-6-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 6 &middot; 6e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 6 &middot; Module 6e</p>
+        <h1>Building <code>spl_stat</code> &amp; Formatting Metadata with <code>statx()</code></h1>
+        <p>
+          Structuring our own version of GNU <code>stat</code> top-down, driving column widths from layout geometry, unpacking mode strings, user/group names, device numbers, and nanosecond timestamps, and extending the tool with selective field flags.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 6 modules">
+          <a href="module-a.html" data-module-id="part-6-a">6a</a>
+          <a href="module-b.html" data-module-id="part-6-b">6b</a>
+          <a href="module-c.html" data-module-id="part-6-c">6c</a>
+          <a href="module-d.html" data-module-id="part-6-d">6d</a>
+          <a href="module-e.html" class="active" data-module-id="part-6-e">6e</a>
+          <a href="module-f.html" data-module-id="part-6-f">6f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Writing <code>spl_stat</code> separates cleanly into two layers: a thin <code>main()</code> driver that resolves flags, symlinks, and <code>statx()</code> masks, and a formatting engine (<code>print_statx()</code>) backed by five single-purpose helpers—transforming raw kernel bitmasks and nanosecond structs into GNU <code>stat</code>'s readable columns.
+        </p>
+      </div>
+
+      <h2>Top-Down Architecture of <code>spl_stat</code></h2>
+      <p>
+        In version 1 of <code>spl_stat</code>, <code>main()</code> enables every field flag in <code>to_print[NUM_FIELDS]</code>, defaults <code>report_link_data</code> to <code>AT_SYMLINK_NOFOLLOW</code> (cleared to <code>0</code> when <code>-L</code> is passed via <code>getopt()</code>), localizes timestamps with <code>setlocale(LC_TIME, "")</code>, and iterates over <code>argv[optind .. argc - 1]</code>.
+      </p>
+
+      <pre><code>#define _GNU_SOURCE
+#include &lt;sys/stat.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;unistd.h&gt;
+#include "common_hdrs.h"
+
+#define NUM_FIELDS 13
+
+int main(int argc, char *argv[])
+{
+    struct statx statx_buffer;
+    unsigned int mask = STATX_BASIC_STATS | STATX_BTIME;
+    int report_link_data = AT_SYMLINK_NOFOLLOW;
+    int to_print[NUM_FIELDS];
+    char target[256];
+    int ch;
+
+    for (int i = 0; i &lt; NUM_FIELDS; i++) to_print[i] = 1;
+    if (setlocale(LC_TIME, "") == NULL)
+        fatal_error(LOCALE_ERROR, "setlocale() failed");
+
+    while ((ch = getopt(argc, argv, "L")) != -1) {
+        if (ch == 'L') report_link_data = 0;
+        else usage_error("usage: spl_stat [-L] files ...\n");
+    }
+    if (optind &gt;= argc) usage_error("usage: spl_stat [-L] files ...\n");
+
+    for (int i = optind; i &lt; argc; i++) {
+        if (statx(AT_FDCWD, argv[i], report_link_data, mask, &amp;statx_buffer) &lt; 0) {
+            fprintf(stderr, "Could not stat file %s\n", argv[i]);
+            continue;
+        }
+        if (S_ISLNK(statx_buffer.stx_mode) &amp;&amp;
+            report_link_data == AT_SYMLINK_NOFOLLOW) {
+            ssize_t nbytes = readlink(argv[i], target, sizeof(target) - 1);
+            if (nbytes == -1) error_mssge(errno, "readlink");
+            else {
+                target[nbytes] = '\0';
+                printf("  File: %s -&gt; %s\n", argv[i], target);
+            }
+        } else {
+            printf("  File: %s\n", argv[i]);
+        }
+        print_statx(&amp;statx_buffer, to_print);
+    }
+    return 0;
+}</code></pre>
+
+      <p>
+        Notice two vital C hygiene details above: <code>ch</code> returned by <code>getopt()</code> must be <code>int</code> (never <code>char</code>, which breaks the <code>-1</code> comparison on architectures where <code>char</code> is unsigned), and inside the loop <code>readlink()</code> reads <code>argv[i]</code> rather than <code>argv[1]</code> while reserving one byte for the null terminator.
+      </p>
+
+      <h2>Column Arithmetic &amp; <code>print_statx()</code></h2>
+      <p>
+        By inspecting <code>stat /dev/pts/0</code> beneath a column ruler, we align labels consistently: <code>Size:</code> starts at column 3, <code>Blocks:</code>/<code>Inode:</code> at column 25, <code>IO Block:</code>/<code>Links:</code> at column 44, and file type at column 61. Subtracting label length from the gap gives each <code>printf()</code> field width—for example, <code>61 - 10 ("IO Block: ") - 44 = 7</code>, yielding <code>"IO Block: %-7lu"</code>.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>struct statx</code> Member</th>
+            <th>Cast &amp; <code>printf()</code> Format</th>
+            <th><code>stx_mask</code> Guard &amp; Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>stx_size</code> / <code>stx_blocks</code></td>
+            <td><code>" Size: %-16llu"</code> / <code>"Blocks: %-10llu"</code></td>
+            <td>Guard with <code>STATX_SIZE</code> / <code>STATX_BLOCKS</code>; cast <code>__u64</code> to <code>unsigned long long</code></td>
+          </tr>
+          <tr>
+            <td><code>stx_blksize</code></td>
+            <td><code>" IO Block: %-7lu"</code></td>
+            <td>Always populated (no <code>STATX_*</code> bit exists for it); cast to <code>unsigned long</code></td>
+          </tr>
+          <tr>
+            <td><code>stx_ino</code> / <code>stx_nlink</code></td>
+            <td><code>"Inode: %-11llu"</code> / <code>" Links: %-5lu"</code></td>
+            <td>Guard with <code>STATX_INO</code> / <code>STATX_NLINK</code></td>
+          </tr>
+          <tr>
+            <td><code>stx_rdev_major</code>, <code>_minor</code></td>
+            <td><code>" Device type: %lu,%lu"</code></td>
+            <td>Printed only when <code>stx_mask &amp; STATX_TYPE</code> and file is <code>S_IFBLK</code> or <code>S_IFCHR</code></td>
+          </tr>
+          <tr>
+            <td><code>stx_mode</code></td>
+            <td><code>"Access: (%04o / %s)"</code></td>
+            <td>Mask octal bits with <code>&amp; 07777</code> under <code>STATX_MODE</code>; string via <code>mode2str()</code></td>
+          </tr>
+          <tr>
+            <td><code>stx_uid</code> / <code>stx_gid</code></td>
+            <td><code>" Uid: (%5ld / %s)"</code> / <code>" Gid: (%5ld / %s)"</code></td>
+            <td>Right-justified numeric IDs under <code>STATX_UID</code> / <code>STATX_GID</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>The Five Auxiliary Helpers</h2>
+      <p>
+        Fields that cannot be printed verbatim delegate to small helper functions:
+      </p>
+      <ul>
+        <li><strong><code>char *mode2str(int mode)</code>:</strong> Initializes a <code>static char str[11]</code> to <code>"----------"</code>, assigns <code>str[0]</code> via <code>S_ISDIR</code>..<code>S_ISSOCK</code>, sets bits <code>1..9</code> via <code>S_IRUSR</code>..<code>S_IXOTH</code>, and overlays <code>'s'</code>/<code>'s'</code>/<code>'t'</code> for <code>S_ISUID</code>, <code>S_ISGID</code>, and <code>S_ISVTX</code>.</li>
+        <li><strong><code>uid2name(uid_t)</code> &amp; <code>gid2name(gid_t)</code>:</strong> Query <code>getpwuid(uid)</code> (<code>&lt;pwd.h&gt;</code>) and <code>getgrgid(gid)</code> (<code>&lt;grp.h&gt;</code>), returning <code>pw_ptr-&gt;pw_name</code> or <code>grp_ptr-&gt;gr_name</code> (and <code>""</code> when unmatched).</li>
+        <li><strong><code>ids2hexdecstr(maj, min, buf)</code>:</strong> Combines major and minor IDs via <code>makedev(major, minor)</code> (from <code>&lt;sys/sysmacros.h&gt;</code>, non-POSIX) and formats <code>"%02x%02xh/%lud"</code> into <code>buf</code>.</li>
+        <li><strong><code>print_time(label, struct statx_timestamp *)</code>:</strong> Copies <code>tv_sec</code> into a <code>time_t</code>, converts with <code>localtime()</code>, formats date and time via <code>strftime(..., "%F %T", bdtime)</code>, appends <code>.%09u</code> for <code>tv_nsec</code>, and finishes with <code>strftime(..., " %z", bdtime)</code>.</li>
+      </ul>
+
+      <pre><code>void print_time(const char *label, struct statx_timestamp *time_field)
+{
+    char formatted_time[100], timezone[32];
+    time_t time_val = time_field-&gt;tv_sec;
+    struct tm *bdtime = localtime(&amp;time_val);
+    if (bdtime == NULL)
+        fatal_error(EOVERFLOW, "localtime");
+    if (strftime(formatted_time, sizeof(formatted_time), "%F %T", bdtime) == 0)
+        fatal_error(BAD_FORMAT_ERROR, "strftime failed\n");
+    printf("%s%s.%09u", label, formatted_time, time_field-&gt;tv_nsec);
+    if (strftime(timezone, sizeof(timezone), " %z", bdtime) == 0)
+        fatal_error(BAD_FORMAT_ERROR, "strftime timezone failed\n");
+    printf("%s\n", timezone);
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          In the chapter's sample output, <code>spl_stat</code> matches <code>stat</code> on regular files, <code>/dev/tty</code>, and symlinks—except <code>"%02x%02xh"</code> prints leading zeros (<code>0813h</code> vs. <code>813h</code>, <code>0005h</code> vs. <code>5h</code>) because fixed two-digit fields pad small major IDs.
+        </p>
+      </div>
+
+      <h2>Designing Enhanced <code>spl_stat</code> (Version 2)</h2>
+      <p>
+        To let users print only chosen fields (similar to <code>stat -c</code>), define an enum indexing the <code>to_print</code> array: <code>enum field2print { typef, modef, nlinkf, uidf, gidf, atimef, mtimef, ctimef, inof, sizef, blocksf, blksizef, btimef, NUM_FIELDS };</code>. Initialize every entry to <code>0</code> (or default all to <code>1</code> only when no field flags are supplied), flip selected entries in the <code>getopt()</code> switch (e.g., <code>-a</code>, <code>-b</code>, <code>-c</code>, <code>-t</code>, <code>-p</code>), and gate each print block in <code>print_statx()</code> with <code>if (to_print[atimef] &amp;&amp; (stx-&gt;stx_mask &amp; STATX_ATIME))</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.10</span>
+        <h3>Building Enhanced <code>spl_stat</code> v2 (Chapter Ex 7)</h3>
+        <p>
+          Complete version 2 of <code>spl_stat</code> as outlined above: parse option flags (such as <code>-a</code>, <code>-b</code>, <code>-c</code>, <code>-m</code>, <code>-t</code>, <code>-p</code>, <code>-n</code>, <code>-u</code>, <code>-g</code>, <code>-i</code>, <code>-s</code>, <code>-k</code>, <code>-z</code>, plus <code>-L</code>), keep all fields enabled if the user passes no field-selection flags, and verify both <code>to_print[field]</code> and <code>stx-&gt;stx_mask</code> inside <code>print_statx()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Track a flag <code>int selected_any = 0;</code> alongside <code>to_print[NUM_FIELDS] = {0};</code>. Whenever <code>getopt()</code> matches any field flag (anything other than <code>-L</code>), set <code>selected_any = 1</code> and <code>to_print[field] = 1</code>. After the <code>getopt()</code> loop, if <code>!selected_any</code>, set all entries of <code>to_print[]</code> to <code>1</code> so plain <code>spl_stat file</code> preserves version 1's full output! Remember to also update <code>mask</code> (or keep <code>STATX_BASIC_STATS | STATX_BTIME</code>) and check <code>to_print[blksizef]</code> for <code>stx_blksize</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.11</span>
+        <h3>Handling Capital <code>S</code> and <code>T</code> in <code>mode2str()</code></h3>
+        <p>
+          The simple <code>mode2str()</code> implementation unconditionally overwrites <code>str[3]</code>, <code>str[6]</code>, and <code>str[9]</code> with lowercase <code>'s'</code> or <code>'t'</code> whenever a special bit is set. Update <code>mode2str()</code> to match standard <code>ls -l</code> / <code>stat</code> behavior: emit lowercase <code>'s'</code>/<code>'t'</code> when the corresponding execute bit is also on, and uppercase <code>'S'</code>/<code>'T'</code> when the special bit is set without execute permission.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Check the execute bit first (or test it explicitly with the ternary operator):<br />
+            <code>if (mode &amp; S_ISUID) str[3] = (mode &amp; S_IXUSR) ? 's' : 'S';</code><br />
+            <code>if (mode &amp; S_ISGID) str[6] = (mode &amp; S_IXGRP) ? 's' : 'S';</code><br />
+            <code>if (mode &amp; S_ISVTX) str[9] = (mode &amp; S_IXOTH) ? 't' : 'T';</code><br />
+            Test against <code>chmod 4644 testfile</code> (<code>-rwSrw-r--</code> vs. <code>chmod 4744</code> &rarr; <code>-rwsr--r--</code>) and <code>chmod 1770 testdir</code> (<code>drwxrwx--T</code>).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 6d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 6f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

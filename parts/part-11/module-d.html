@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>11d: Waiting for Children, Zombies, Status Macros &amp; waitpid() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Reaping terminated child processes and avoiding zombies: wait() and ECHILD loops, decoding status integers with WIFEXITED/WEXITSTATUS/WIFSIGNALED/WCOREDUMP, nonblocking and job-control flags in waitpid(), atomic pread(), and waitid()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-11-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 11 &middot; 11d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 11 &middot; Module 11d</p>
+        <h1>Waiting for Children, Zombies, Status Macros &amp; <code>waitpid()</code></h1>
+        <p>
+          Collecting child exit status and freeing kernel process-table slots: zombie lifecycles, <code>wait()</code> and <code>ECHILD</code> loops, decoding POSIX status macros, targeted non-blocking <code>waitpid()</code> monitoring, atomic <code>pread()</code>, and <code>waitid()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 11 modules">
+          <a href="module-a.html" data-module-id="part-11-a">11a</a>
+          <a href="module-b.html" data-module-id="part-11-b">11b</a>
+          <a href="module-c.html" data-module-id="part-11-c">11c</a>
+          <a href="module-d.html" class="active" data-module-id="part-11-d">11d</a>
+          <a href="module-e.html" data-module-id="part-11-e">11e</a>
+          <a href="module-f.html" data-module-id="part-11-f">11f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          When a child terminates, the kernel frees its user memory and open files immediately, but cannot delete its process-table slot until the parent reads its exit status. An unawaited dead child lingers as a <strong>zombie</strong>—and in long-running servers, unreaped zombies can eventually fill the process table and block new forks.
+        </p>
+      </div>
+
+      <h2>Reaping Children &amp; Preventing Zombies</h2>
+      <p>
+        Calling <code>wait()</code> or one of its siblings accomplishes three goals: it synchronizes the parent with a child's termination, lets the parent collect (<em>reap</em>) the child's termination status, and allows the kernel to release the child's PID slot and resource usage record. If the parent exits first without waiting, <code>init</code> adopts the orphaned zombies and reaps them automatically.
+      </p>
+
+      <pre><code>#include &lt;sys/types.h&gt;
+#include &lt;sys/wait.h&gt;
+
+pid_t wait(int *status);
+pid_t waitpid(pid_t pid, int *wstatus, int options);
+int   waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options);</code></pre>
+
+      <p>
+        A terminated child not yet collected by its parent is called <em>waitable</em>. Calling <code>wait(&amp;status)</code> returns immediately if any waitable child exists, blocks until one terminates if all are still running, or returns <code>-1</code> with <code>errno == ECHILD</code> when the caller has no unwaited-for children left—making <code>while ((pid = wait(NULL)) != -1)</code> followed by checking <code>errno != ECHILD</code> the classic loop for reaping multiple children.
+      </p>
+
+      <h2>Decoding the Termination Status Integer</h2>
+      <p>
+        On Linux, the integer written to <code>*status</code> packs two bytes of information: for a normal exit, bits 8–15 store the low-order byte of the child's <code>exit()</code> value (so <code>exit(356)</code> yields <code>356 &amp; 0xff = 100</code>) and bits 0–7 are zero; for signal termination, bits 0–6 hold the signal number and bit 7 marks whether a core dump occurred.
+      </p>
+      <p>
+        Because bit layouts vary across Unix systems, always inspect the integer <code>status</code> value (never its pointer) with the portable POSIX macros from <code>&lt;sys/wait.h&gt;</code>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Macro</th>
+            <th>Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>WIFEXITED(s)</code></td>
+            <td>Nonzero if the child terminated normally via <code>exit()</code>, <code>_exit()</code>, or returning from <code>main()</code>.</td>
+          </tr>
+          <tr>
+            <td><code>WEXITSTATUS(s)</code></td>
+            <td>Low-order 8 bits of the exit code (valid only when <code>WIFEXITED(s)</code> is nonzero).</td>
+          </tr>
+          <tr>
+            <td><code>WIFSIGNALED(s)</code></td>
+            <td>Nonzero if the child was killed by an unhandled signal.</td>
+          </tr>
+          <tr>
+            <td><code>WTERMSIG(s)</code></td>
+            <td>Signal number that killed the child (valid only when <code>WIFSIGNALED(s)</code> is nonzero).</td>
+          </tr>
+          <tr>
+            <td><code>WCOREDUMP(s)</code></td>
+            <td>Nonzero if the terminating signal triggered a core dump (note: core file creation may still be disabled by <code>ulimit -c</code>).</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Fine-Grained Control with <code>waitpid()</code></h2>
+      <p>
+        Unlike <code>wait()</code>, which always blocks on <em>any</em> child and ignores stopped or resumed states, <code>waitpid(pid, &amp;wstatus, options)</code> targets specific children and state transitions:
+      </p>
+      <ul>
+        <li><strong>Target selection (<code>pid</code>):</strong> <code>pid &gt; 0</code> waits for that exact PID; <code>pid == 0</code> waits for any child in the parent's process group; <code>pid == -1</code> waits for any child (so <code>wait(&amp;s)</code> equals <code>waitpid(-1, &amp;s, 0)</code>); <code>pid &lt; -1</code> waits for process group <code>|pid|</code>.</li>
+        <li><strong>Options flags:</strong> <code>WNOHANG</code> returns <code>0</code> immediately if no targeted child changed state; <code>WUNTRACED</code> reports children stopped by signals (checked via <code>WIFSTOPPED(s)</code> / <code>WSTOPSIG(s)</code>); <code>WCONTINUED</code> reports children resumed by <code>SIGCONT</code> (checked via <code>WIFCONTINUED(s)</code>).</li>
+      </ul>
+
+      <pre><code>void print_status(pid_t pid, int status)
+{
+    if (WIFEXITED(status))
+        printf("Process %d exited with status %d\n", pid, WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        printf("Process %d killed by signal %d%s\n", pid, WTERMSIG(status),
+               WCOREDUMP(status) ? " (core dumped)" : "");
+    else if (WIFSTOPPED(status))
+        printf("Process %d stopped by signal %d\n", pid, WSTOPSIG(status));
+    else if (WIFCONTINUED(status))
+        printf("Process %d continued\n", pid);
+}</code></pre>
+
+      <h2>Atomic Offset I/O with <code>pread()</code> &amp; <code>waitid()</code></h2>
+      <p>
+        In <code>waitpid_demo.c</code>, a parent spawns a producer child and a consumer child sharing one file opened with <code>O_APPEND</code>, then polls their state changes using <code>waitpid(pid[i], &amp;status, WUNTRACED | WCONTINUED | WNOHANG)</code>. Earlier in Module 11b, sharing the file offset required alternating signals because <code>lseek()</code> followed by <code>read()</code> is not atomic.
+      </p>
+      <p>
+        POSIX resolves that race cleanly with <code>pread(fd, buf, count, offset)</code> (and its write counterpart <code>pwrite()</code>). Calling <code>pread()</code> atomically seeks to <code>offset</code>, reads <code>count</code> bytes, and restores the kernel file offset in one uninterruptible system call—allowing the producer to append freely while the consumer tracks its own <code>pos_to_read</code> without signals.
+      </p>
+      <p>
+        For even finer control, <code>waitid()</code> accepts an <code>idtype_t</code> (including PID file descriptors), populates a rich <code>siginfo_t</code> structure, and supports <code>WNOWAIT</code> to inspect a child's state without marking it reaped.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Be careful when calling <code>waitpid(pid[0], ...)</code> in a sequential loop while a second child <code>pid[1]</code> is also running: state changes on <code>pid[1]</code> remain queued until the loop advances past <code>pid[0]</code>. To monitor multiple independent children simultaneously without stalling on one, pass <code>-1</code> as the first argument to <code>waitpid()</code> and branch on the returned PID.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.7</span>
+        <h3>Inspecting Exit Statuses, Signals, and Core Dumps</h3>
+        <p>
+          Build a small driver <code>status_probe.c</code> (based on <code>wait_demo2.c</code>) that forks a child: if given an integer argument, the child exits with that number; if given no arguments, the child prints its PID and calls <code>pause()</code>. Run it with <code>32</code>, <code>356</code>, and with no arguments while sending <code>kill -HUP &lt;pid&gt;</code> and <code>kill -QUIT &lt;pid&gt;</code> from another terminal.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Use <code>wait(&amp;status)</code> in the parent and apply <code>WIFEXITED</code>, <code>WEXITSTATUS</code>, <code>WIFSIGNALED</code>, <code>WTERMSIG</code>, and <code>WCOREDUMP</code>. Passing <code>356</code> demonstrates 8-bit exit-code truncation (<code>356 % 256 == 100</code>). Sending <code>SIGHUP</code> (signal 1) reports signal termination without a core dump, whereas <code>SIGQUIT</code> (signal 3) sets the core dump bit (<code>WCOREDUMP(status)</code> is nonzero, assuming <code>ulimit -c</code> allows or flags core generation).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.8</span>
+        <h3>Monitoring Both Children Simultaneously with <code>waitpid(-1, ...)</code></h3>
+        <p>
+          Extend the producer-consumer pattern from <code>waitpid_demo.c</code> so the parent monitors <em>both</em> children concurrently using <code>waitpid(-1, &amp;status, WUNTRACED | WCONTINUED | WNOHANG)</code> instead of waiting for the producer to finish before inspecting the consumer. Verify that sending <code>SIGSTOP</code> and <code>SIGCONT</code> to the consumer immediately prints status updates even while the producer is still writing.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Track an integer <code>alive = 2</code>. Inside a <code>while (alive &gt; 0)</code> loop, call <code>ret = waitpid(-1, &amp;status, WUNTRACED | WCONTINUED | WNOHANG)</code>. Whenever <code>ret &gt; 0</code>, check whether <code>ret == pid[0]</code> (producer) or <code>ret == pid[1]</code> (consumer) to label the output, call <code>print_status(ret, status)</code>, and decrement <code>alive</code> only when <code>WIFEXITED(status) || WIFSIGNALED(status)</code>. When <code>ret == 0</code>, sleep briefly (or do other parent work) before polling again; if <code>ret == -1 &amp;&amp; errno == ECHILD</code>, break cleanly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 11c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 11e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

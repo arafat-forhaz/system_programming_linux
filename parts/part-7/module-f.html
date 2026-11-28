@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>7f: Ascending the Hierarchy: Inode Backlinks &amp; Building spl_pwd &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Reconstructing directory trees from (inode, filename) pairs, using (st_dev, st_ino) backlinks across mount points, ascending with chdir(&quot;..&quot;) and lstat() in spl_pwd, building paths right-to-left in PATH_MAX, and comparing with GNU pwd."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-7-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 7 &middot; 7f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 7 &middot; Module 7f</p>
+        <h1>Ascending the Hierarchy: Inode Backlinks &amp; Building <code>spl_pwd</code></h1>
+        <p>
+          Solving the opposite traversal problem—climbing from an unknown working directory up to <code>/</code>—by matching <code>(st_dev, st_ino)</code> backlinks across mount boundaries, prepending path segments right-to-left, and building <code>spl_pwd</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 7 modules">
+          <a href="module-a.html" data-module-id="part-7-a">7a</a>
+          <a href="module-b.html" data-module-id="part-7-b">7b</a>
+          <a href="module-c.html" data-module-id="part-7-c">7c</a>
+          <a href="module-d.html" data-module-id="part-7-d">7d</a>
+          <a href="module-e.html" data-module-id="part-7-e">7e</a>
+          <a href="module-f.html" class="active" data-module-id="part-7-f">7f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A directory inode does not store its own name—only its parent directory's entry list holds the mapping from inode number to filename. Constructing an absolute path from scratch without <code>getcwd()</code> therefore means climbing step-by-step via <code>chdir("..")</code>, matching the child's <code>(st_dev, st_ino)</code> pair among the parent's entries using <code>lstat()</code>, and prepending each discovered segment from right to left until reaching <code>/</code>.
+        </p>
+      </div>
+
+      <h2>Why <code>.</code> and <code>..</code> Act as Backlinks</h2>
+      <p>
+        Suppose you inspect <code>ls -1iaR scratch</code> with directory titles stripped out: you still have enough information to reconstruct the entire directory graph purely from each block's <code>.</code> (self inode), <code>..</code> (parent inode), and child entries! That works because <code>..</code> serves as a universal <strong>backlink</strong>: to discover the name of your current directory, you look up its <code>.</code> identity inside its parent's entries.
+      </p>
+      <p>
+        On a multi-mount system, inode numbers alone break at every mount point because the mounted root has inode <code>2</code> while its parent lives on another device. Defining a pair struct <code>typedef struct { dev_t dev; ino_t ino; } dev_ino;</code> with <code>are_samefile()</code> and <code>get_dev_ino()</code> solves mount crossings cleanly:
+      </p>
+
+      <pre><code>typedef struct device_inode_pair {
+    dev_t dev;
+    ino_t ino;
+} dev_ino;
+
+BOOL are_samefile(dev_ino f1, dev_ino f2)
+{
+    return (f1.ino == f2.ino &amp;&amp; f1.dev == f2.dev);
+}
+
+void get_dev_ino(const char *fname, dev_ino *dev_inode)
+{
+    struct stat sb;
+    if (lstat(fname, &amp;sb) == -1)
+        fatal_error(errno, "lstat");
+    dev_inode-&gt;dev = sb.st_dev;
+    dev_inode-&gt;ino = sb.st_ino;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          When scanning a parent directory's entries inside <code>get_filename()</code>, you <strong>must</strong> call <code>lstat()</code> rather than <code>stat()</code>! If the parent contains a symbolic link pointing to the child directory, <code>stat()</code> would dereference the symlink, match the child's <code>(dev, ino)</code>, and print the symlink's name instead of the real directory name.
+        </p>
+      </div>
+
+      <h2>Answering the Six Design Questions of <code>spl_pwd</code></h2>
+      <p>
+        Although <code>getcwd(3)</code> exists in POSIX, building <code>spl_pwd</code> from primitives teaches every subtlety of upward tree traversal:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Design Question</th>
+            <th><code>spl_pwd</code> Solution</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Step up to parent?</td>
+            <td>Call <code>chdir("..")</code> (or <code>fchdir(fd)</code>) declared in <code>&lt;unistd.h&gt;</code>, checking for <code>-1</code> return.</td>
+          </tr>
+          <tr>
+            <td>Scan parent entries?</td>
+            <td>Use <code>opendir(".")</code> + <code>readdir()</code> in <code>get_filename(child_entry)</code>, returning a heap-allocated (<code>malloc(len + 1)</code>) copy of the matching <code>d_name</code> that <code>main()</code> frees.</td>
+          </tr>
+          <tr>
+            <td>Detect the root <code>/</code>?</td>
+            <td>Record <code>get_dev_ino("/", &amp;root)</code> upfront and loop <code>while (!are_samefile(current, root))</code> (alternatively, stop when <code>.</code> and <code>..</code> share the same <code>dev_ino</code>).</td>
+          </tr>
+          <tr>
+            <td>Build path right-to-left?</td>
+            <td>Anchor <code>pathname[PATH_MAX - 1] = '\0'</code> with <code>front = PATH_MAX - 1</code>; for each segment, subtract <code>namelength</code> from <code>front</code>, <code>memcpy()</code> the name, then decrement <code>front</code> and write <code>'/'</code>.</td>
+          </tr>
+          <tr>
+            <td>Prevent buffer overflow?</td>
+            <td>If <code>front - namelength &lt;= 0</code>, fill <code>pathname[0 .. front - 1]</code> with <code>'.'</code>, report <code>ENAMETOOLONG</code>, and break so the user gets <code>..../tail/of/path</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Assembling <code>get_filename()</code> and <code>spl_pwd.c</code></h2>
+      <p>
+        Notice one subtle C trap when allocating the matched directory name inside <code>get_filename()</code>: calling <code>strncpy(fname, direntp-&gt;d_name, len)</code> without appending <code>fname[len] = '\0'</code> leaves <code>fname</code> unterminated! Using <code>strdup()</code> or explicitly writing <code>fname[len] = '\0'</code> guarantees clean strings for <code>strlen()</code> and <code>memcpy()</code> in <code>main()</code>:
+      </p>
+
+      <pre><code>char *get_filename(dev_ino child_entry)
+{
+    DIR *dir_ptr = opendir(".");
+    struct dirent *direntp;
+    dev_ino this_entry;
+
+    if (dir_ptr == NULL)
+        fatal_error(errno, "opendir");
+
+    while ((direntp = readdir(dir_ptr)) != NULL) {
+        get_dev_ino(direntp-&gt;d_name, &amp;this_entry);
+        if (are_samefile(this_entry, child_entry)) {
+            size_t len = strlen(direntp-&gt;d_name);
+            char *fname = malloc(len + 1);
+            if (fname == NULL)
+                fatal_error(errno, "malloc");
+            memcpy(fname, direntp-&gt;d_name, len + 1);
+            closedir(dir_ptr);
+            return fname;
+        }
+    }
+    closedir(dir_ptr);
+    return NULL;
+}</code></pre>
+
+      <p>
+        Running <code>./spl_pwd</code> inside a deeply nested mount point (such as <code>/data/research_resources/physics/articles/more_articles/quantumstuff</code> crossing two Ext4 partitions) produces the exact same path as <code>pwd</code>. Where does GNU <code>pwd</code> differ? Standard <code>getcwd()</code> fails if the path exceeds <code>PATH_MAX</code>, whereas GNU <code>pwd</code> dynamically expands beyond <code>PATH_MAX</code>, gives richer diagnostics when a parent directory lacks read/search permission, and falls back to <code>getenv("PWD")</code> when needed.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.12</span>
+        <h3>Implementing <code>spl_pwd</code> &amp; Preserving the Caller's CWD</h3>
+        <p>
+          Build the complete <code>spl_pwd.c</code> program using <code>get_dev_ino()</code>, <code>get_filename()</code>, and right-to-left assembly inside <code>PATH_MAX</code>, and test it both in <code>/</code> (must print <code>/</code>) and across a mount boundary (e.g., <code>/dev/shm</code> or <code>/tmp</code>). Then write a library helper <code>char *spl_getcwd(void)</code> that opens <code>"."</code> with <code>open(".", O_RDONLY)</code> before climbing and restores the process's working directory via <code>fchdir(saved_fd)</code> before returning!
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Unlike a standalone <code>spl_pwd</code> executable (whose CWD disappears when the process exits), calling <code>chdir("..")</code> inside a library function leaves the caller's process stuck in <code>/</code>! Open <code>int saved_fd = open(".", O_RDONLY);</code> at the start of <code>spl_getcwd()</code>, climb to root building the buffer, call <code>fchdir(saved_fd); close(saved_fd);</code>, and return <code>strdup(&amp;pathname[front])</code>. Note that an unsearchable intermediate parent (<code>chmod 0111</code> vs <code>0444</code>) will trigger <code>opendir()</code> failure with <code>EACCES</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.13</span>
+        <h3>Reconstructing a Tree from <code>ls -1iaR</code> &amp; Testing <code>/</code> Backlinks</h3>
+        <p>
+          Run <code>ls -1iaR</code> on a small multi-directory playground containing at least one hard-linked regular file across two subdirectories. Strip out the directory headers and reconstruct the tree on paper solely by matching each group's <code>.</code> and <code>..</code> inode numbers. Finally, run <code>ls -id / /. /..</code> to confirm <code>/</code>'s self-referential backlink.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Every block's <code>.</code> inode ID identifies that directory node, while its <code>..</code> inode ID links it upward to its parent node; child rows inside the parent give each child inode its human-readable filename. When a regular file has hard links in two subdirectories, the same inode ID simply receives two parent edges with potentially different filenames. At <code>/</code>, <code>ls -id / /. /..</code> prints the exact same root inode number (<code>2</code> on Ext4) for all three paths.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 7e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-8/module-a.html" data-next-link>Next: 8a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

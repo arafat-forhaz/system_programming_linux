@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>8e: Atomic Flags, sigsuspend() &amp; Synchronous sigwait() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Sharing state safely between handlers and main() with volatile sig_atomic_t, why sigprocmask(SIG_UNBLOCK) followed by pause() creates a missed-signal race window, atomic sigsuspend(), and handler-free synchronous waiting with sigwait() and sigwaitinfo()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-8-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 8 &middot; 8e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 8 &middot; Module 8e</p>
+        <h1>Atomic Flags, <code>sigsuspend()</code> &amp; Synchronous <code>sigwait()</code></h1>
+        <p>
+          Why shared signal flags require <code>volatile sig_atomic_t</code>, closing the subtle unblock-then-<code>pause()</code> race window with atomic <code>sigsuspend()</code>, and handling signals synchronously via <code>sigwait()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 8 modules">
+          <a href="module-a.html" data-module-id="part-8-a">8a</a>
+          <a href="module-b.html" data-module-id="part-8-b">8b</a>
+          <a href="module-c.html" data-module-id="part-8-c">8c</a>
+          <a href="module-d.html" data-module-id="part-8-d">8d</a>
+          <a href="module-e.html" class="active" data-module-id="part-8-e">8e</a>
+          <a href="module-f.html" data-module-id="part-8-f">8f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Because a signal handler accepts only a single <code>int</code> argument, the only way it can notify <code>main()</code> is through global or file-scoped variables. Yet reading and writing shared variables across an asynchronous interrupt requires two guarantees: the variable itself must be updated atomically in one instruction without stale CPU registers, and waiting for the next signal must unblock and sleep as a single indivisible step.
+        </p>
+      </div>
+
+      <h2>Why <code>volatile sig_atomic_t</code> Matters</h2>
+      <p>
+        Standard multi-byte objects (such as structs, or even 64-bit integers on 32-bit machines) can be torn mid-update if a signal fires between memory instructions. POSIX defines <code>sig_atomic_t</code> in <code>&lt;signal.h&gt;</code> as an integer type guaranteed to be read or written in a single uninterruptible machine instruction.
+      </p>
+      <p>
+        Even with single-instruction reads and writes, an optimizing compiler often caches a loop variable inside a CPU register—never noticing that an asynchronous signal handler changed its copy in RAM. Adding <code>volatile</code> forbids register caching, making <code>static volatile sig_atomic_t</code> the standard idiom for handler-to-<code>main()</code> flags.
+      </p>
+
+      <h2>The <code>sigprocmask()</code> + <code>pause()</code> Race Window</h2>
+      <p>
+        In Listing 8-9 (<code>sigprocmask_demo3.c</code>), <code>catch_sigint()</code> simply sets <code>sig_received = 1</code>, while <code>main()</code> blocks <code>SIGINT</code>, tests and resets <code>sig_received</code>, prints the running count, unblocks <code>SIGINT</code>, and calls <code>pause()</code> to sleep until the next signal arrives:
+      </p>
+
+      <pre><code>static volatile sig_atomic_t sig_received = 0;
+
+void catch_sigint(int signum)
+{
+    sig_received = 1;
+}
+
+/* Inside main()'s while (TRUE) loop: */
+if (-1 == sigprocmask(SIG_BLOCK, &amp;blockedset, NULL))
+    fatal_error(errno, "sigprocmask()");
+if (sig_received) {
+    count++;
+    sig_received = 0;
+}
+printf("\n%d SIGINTs received so far\n", count);
+
+/* RACE WINDOW: signal arriving between unblock and pause() wakes nothing! */
+if (-1 == sigprocmask(SIG_UNBLOCK, &amp;blockedset, NULL))
+    fatal_error(errno, "sigprocmask()");
+pause();</code></pre>
+
+      <p>
+        Look closely at those last two lines: suppose a <code>SIGINT</code> arrives right <em>after</em> <code>sigprocmask(SIG_UNBLOCK, ...)</code> returns and right <em>before</em> <code>pause()</code> enters the kernel. The handler runs and sets <code>sig_received = 1</code>, and then <code>pause()</code> goes to sleep unaware that a signal already arrived—requiring a <em>second</em> <code>SIGINT</code> to wake it up, undercounting two signals as one!
+      </p>
+
+      <h2>Closing the Window Atomically with <code>sigsuspend()</code></h2>
+      <p>
+        To eliminate that race window, POSIX provides <code>sigsuspend()</code>, which atomically replaces the calling process's signal mask with <code>mask</code> and suspends execution in one uninterruptible kernel step. When a caught signal arrives, its handler runs, <code>sigsuspend()</code> restores the original mask, and it returns <code>-1</code> with <code>errno == EINTR</code>.
+      </p>
+
+      <pre><code>#include &lt;signal.h&gt;
+
+int sigsuspend(const sigset_t *mask);</code></pre>
+
+      <p>
+        Replacing the unblock + <code>pause()</code> pair in <code>sigprocmask_demo3.c</code> with <code>sigsuspend(&amp;unblockedset)</code> (where <code>unblockedset</code> is an empty <code>sigset_t</code>) yields <code>sigsuspend_demo.c</code>—counting every delivered <code>SIGINT</code> accurately with zero race window:
+      </p>
+
+      <pre><code>sigset_t unblockedset;
+sigemptyset(&amp;unblockedset);
+
+/* Atomically unblock SIGINT and wait; mask is restored on return */
+if ((-1 == sigsuspend(&amp;unblockedset)) &amp;&amp; errno != EINTR)
+    fatal_error(errno, "sigsuspend()");</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Remember that <code>sigsuspend()</code> <strong>always</strong> fails when it returns from a caught signal—returning <code>-1</code> and setting <code>errno</code> to <code>EINTR</code> (because it interrupted the wait). Only treat a return value of <code>-1</code> as fatal if <code>errno != EINTR</code>! Also ensure <code>SIGINT</code> stays blocked outside <code>sigsuspend()</code> so signals arriving while printing never slip past unnoticed.
+        </p>
+      </div>
+
+      <h2>Handler-Free Synchronous Waiting: <code>sigwait()</code> &amp; <code>sigwaitinfo()</code></h2>
+      <p>
+        Even with <code>sigsuspend()</code>, you still have to write an asynchronous signal handler and follow async-signal-safety rules. When you want to handle signals <em>synchronously</em> inside your main control flow—without writing any signal handlers at all—use <code>sigwait()</code> or <code>sigwaitinfo()</code>.
+      </p>
+
+      <pre><code>#include &lt;signal.h&gt;
+
+int sigwait(const sigset_t *set, int *sig);
+int sigwaitinfo(const sigset_t *set, siginfo_t *info);</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Waiting Mechanism</th>
+            <th>Requires Handler?</th>
+            <th>Mask Behavior &amp; Return Semantics</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>pause()</code></td>
+            <td>Yes (unless default terminates)</td>
+            <td>Sleeps with current mask; returns <code>-1</code> (<code>EINTR</code>) after handler runs. Vulnerable to unblock-then-sleep races.</td>
+          </tr>
+          <tr>
+            <td><code>sigsuspend(&amp;mask)</code></td>
+            <td>Yes</td>
+            <td>Atomically installs <code>mask</code> and sleeps; invokes handler, restores original mask, returns <code>-1</code> (<code>EINTR</code>).</td>
+          </tr>
+          <tr>
+            <td><code>sigwait(&amp;set, &amp;sig)</code></td>
+            <td><strong>No</strong> (signals must be blocked first)</td>
+            <td>Consumes one pending signal in <code>set</code> and writes its number into <code>*sig</code>; returns <code>0</code> on success (or positive error code).</td>
+          </tr>
+          <tr>
+            <td><code>sigwaitinfo(&amp;set, &amp;info)</code></td>
+            <td><strong>No</strong> (signals must be blocked first)</td>
+            <td>Like <code>sigwait()</code>, but returns the signal number directly and populates <code>siginfo_t</code> with sender PID/UID or payload.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        The standard <code>sigwait()</code> pattern blocks all target signals upfront via <code>sigprocmask(SIG_BLOCK, &amp;mask, &amp;oldmask)</code>, loops on <code>sigwait(&amp;mask, &amp;sig)</code>, and dispatches cleanly with a normal <code>switch (sig)</code> statement where calling <code>printf()</code>, <code>malloc()</code>, or I/O functions is completely safe.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.11</span>
+        <h3>Real-World Use Cases for Suspending with <code>pause()</code> (Chapter Ex 4)</h3>
+        <p>
+          Unlike <code>sigsuspend()</code> or <code>sigwait()</code>, plain <code>pause()</code> suspends a process unconditionally until any unblocked signal arrives and runs a handler (or terminates the process). Why would a program deliberately call <code>pause()</code> rather than spinning in a <code>while (1);</code> busy loop? List at least three practical applications.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            A busy loop burns 100% of a CPU core checking a flag, whereas <code>pause()</code> puts the task to sleep in kernel wait queues consuming zero CPU until woken by an interrupt. Practical uses include: (1) timer/alarm synchronization (setting <code>alarm(N)</code> and calling <code>pause()</code> to wait for <code>SIGALRM</code>), (2) daemon or server idle loops where all work is triggered by signals such as <code>SIGHUP</code> (reload config) or <code>SIGTERM</code> (clean shutdown), and (3) simple parent-child IPC handshakes waiting for <code>SIGUSR1</code>/<code>SIGUSR2</code> when signals are not blocked before waiting.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.12</span>
+        <h3>Inspecting Pending Signals After <code>sigwait()</code> (Chapter Ex 5)</h3>
+        <p>
+          Read <code>sigwait(3)</code> and write a program that: (1) prints its PID and blocks all blockable signals, (2) sleeps for 30 seconds (giving you time to send signals such as <code>SIGUSR1</code>, <code>SIGUSR2</code>, and <code>SIGINT</code> from a second terminal), (3) calls <code>sigwait()</code> to wait for a signal (or inspect pending signals), and (4) prints every remaining pending signal before letting <code>SIGINT</code> terminate the process.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Block all signals with <code>sigfillset(&amp;all); sigprocmask(SIG_BLOCK, &amp;all, NULL);</code>, print <code>getpid()</code>, and call <code>sleep(30);</code>. Note an important subtlety: if you call <code>sigwait(&amp;all, &amp;sig)</code> while signals are already pending, <code>sigwait()</code> removes and returns one signal immediately (or suspends until one arrives if none were sent during the 30s sleep). Afterward, call <code>sigpending(&amp;pend)</code> to print any <em>other</em> queued pending signals, then restore <code>SIGINT</code>'s mask with <code>sigprocmask(SIG_UNBLOCK, &amp;intset, NULL)</code>—or loop on <code>sigwait()</code> until <code>sig == SIGINT</code> and exit cleanly!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.13</span>
+        <h3>Comparing <code>sigprocmask_demo3.c</code> vs. <code>sigsuspend_demo.c</code></h3>
+        <p>
+          Build both versions of the signal-counting loop—one using <code>sigprocmask(SIG_UNBLOCK)</code> + <code>pause()</code> and the other using <code>sigsuspend(&amp;unblockedset)</code>—and add a short <code>usleep(200000)</code> right before <code>pause()</code> in the buggy version to widen the race window. Send rapid <code>SIGINT</code> signals from another terminal and verify how the buggy version stalls on <code>pause()</code> while <code>sigsuspend()</code> never misses a wakeup.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Injecting <code>usleep(200000)</code> after unblocking simulates a kernel preemption between the two syscalls. If a <code>SIGINT</code> arrives during that 200 ms window, <code>catch_sigint()</code> sets <code>sig_received = 1</code>, <code>usleep()</code> finishes early, and then <code>pause()</code> blocks indefinitely waiting for a signal that already happened! By contrast, <code>sigsuspend(&amp;unblockedset)</code> unblocks and sleeps atomically inside the kernel, so no signal can ever fall in between.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 8d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 8f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

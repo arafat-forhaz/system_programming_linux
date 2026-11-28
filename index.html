@@ -58,7 +58,7 @@
         <div class="completion-panel" aria-label="Course completion progress">
           <div class="completion-row">
             <div class="completion-stats">
-              <span class="completion-count" id="completion-count">0 / 85 modules completed</span>
+              <span class="completion-count" id="completion-count">0 / 103 modules completed</span>
               <span class="completion-percent" id="completion-percent">0%</span>
             </div>
             <button type="button" class="reset-progress-btn" id="reset-progress-btn">
@@ -188,40 +188,54 @@
         <article class="part-card" data-part="3">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 3</span>
-            <span class="part-progress">0 / 4</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">File I/O Buffering &amp; The Kernel Page Cache</h2>
+          <h2 class="part-title">Time, Dates, and Locales</h2>
           <p class="part-description">
-            User-space <code>stdio</code> buffering versus kernel page caching, durability guarantees with <code>fsync</code>/<code>fdatasync</code>, and direct I/O.
+            The 5-step empirical workflow, common project headers and <code>libspl.a</code>, Unix calendar time and <code>struct tm</code>, building <code>spl_date</code> with <code>mktime()</code>, <code>strtok()</code>, and <code>getopt()</code>, time zones, <code>setlocale()</code>, <code>strcoll()</code>, <code>nl_langinfo()</code>, and thread-safe <code>locale_t</code> objects.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-03/3a.html" class="module-link" data-module-id="part-3-a">
+              <a href="parts/part-3/module-a.html" class="module-link" data-module-id="part-3-a">
                 <span class="module-code">3a</span>
-                <span class="module-title-text"><code>stdio</code> User-Space Buffering &amp; Flushing Semantics</span>
+                <span class="module-title-text">The System Programming Workflow &amp; Common Project Library</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-3-a" aria-label="Toggle completion for 3a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-03/3b.html" class="module-link" data-module-id="part-3-b">
+              <a href="parts/part-3/module-b.html" class="module-link" data-module-id="part-3-b">
                 <span class="module-code">3b</span>
-                <span class="module-title-text">The Linux Page Cache &amp; Dirty Writeback</span>
+                <span class="module-title-text">Unix Time Representations, Clocks &amp; Conversion Functions</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-3-b" aria-label="Toggle completion for 3b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-03/3c.html" class="module-link" data-module-id="part-3-c">
+              <a href="parts/part-3/module-c.html" class="module-link" data-module-id="part-3-c">
                 <span class="module-code">3c</span>
-                <span class="module-title-text">Crash Consistency: <code>fsync</code>, <code>fdatasync</code>, and <code>O_SYNC</code></span>
+                <span class="module-title-text">Building <code>spl_date</code> Incrementally: Formats, Grammar &amp; <code>mktime()</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-3-c" aria-label="Toggle completion for 3c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-03/3d.html" class="module-link" data-module-id="part-3-d">
+              <a href="parts/part-3/module-d.html" class="module-link" data-module-id="part-3-d">
                 <span class="module-code">3d</span>
-                <span class="module-title-text">Advisory Hints (<code>posix_fadvise</code>) &amp; <code>O_DIRECT</code></span>
+                <span class="module-title-text">Tokenizing Adjustments, <code>malloc()</code>/<code>free()</code> &amp; <code>getopt()</code> Integration</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-3-d" aria-label="Toggle completion for 3d">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-3/module-e.html" class="module-link" data-module-id="part-3-e">
+                <span class="module-code">3e</span>
+                <span class="module-title-text">Time Zones, Locales &amp; Internationalizing with <code>setlocale()</code></span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-3-e" aria-label="Toggle completion for 3e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-3/module-f.html" class="module-link" data-module-id="part-3-f">
+                <span class="module-code">3f</span>
+                <span class="module-title-text">Locale-Aware Algorithms, <code>nl_langinfo()</code> &amp; Locale Objects</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-3-f" aria-label="Toggle completion for 3f">✓</button>
             </li>
           </ul>
         </article>
@@ -232,43 +246,43 @@
             <span class="part-eyebrow">Part 4</span>
             <span class="part-progress">0 / 5</span>
           </div>
-          <h2 class="part-title">Filesystems, Inodes &amp; Directory Operations</h2>
+          <h2 class="part-title">Basic Concepts of File I/O</h2>
           <p class="part-description">
-            Inode metadata, hard versus symbolic links, directory traversal, permissions, and watching filesystem events with <code>inotify</code>.
+            Universal device-independent I/O, <code>umask</code> and process credentials (<code>RUID</code>/<code>EUID</code>/<code>setuid</code>), open file descriptions and kernel tables, <code>open()</code>, <code>fsync()</code>, <code>close()</code>, <code>read()</code>, <code>write()</code>, building <code>spl_cp1</code>, syscall trap overhead, and buffer-size benchmarking.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-04/4a.html" class="module-link" data-module-id="part-4-a">
+              <a href="parts/part-4/module-a.html" class="module-link" data-module-id="part-4-a">
                 <span class="module-code">4a</span>
-                <span class="module-title-text">VFS Architecture, Inodes, and <code>stat</code>/<code>fstatat</code></span>
+                <span class="module-title-text">Universal I/O, Umasks &amp; Process Credentials</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-4-a" aria-label="Toggle completion for 4a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-04/4b.html" class="module-link" data-module-id="part-4-b">
+              <a href="parts/part-4/module-b.html" class="module-link" data-module-id="part-4-b">
                 <span class="module-code">4b</span>
-                <span class="module-title-text">Hard Links, Symbolic Links, and Reference Counts</span>
+                <span class="module-title-text">File Descriptors, Open File Descriptions &amp; Kernel Tables</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-4-b" aria-label="Toggle completion for 4b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-04/4c.html" class="module-link" data-module-id="part-4-c">
+              <a href="parts/part-4/module-c.html" class="module-link" data-module-id="part-4-c">
                 <span class="module-code">4c</span>
-                <span class="module-title-text">Directories, <code>getdents</code>, and Recursive Traversal</span>
+                <span class="module-title-text">Opening &amp; Closing Files Safely (<code>open</code>, <code>fsync</code>, <code>close</code>)</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-4-c" aria-label="Toggle completion for 4c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-04/4d.html" class="module-link" data-module-id="part-4-d">
+              <a href="parts/part-4/module-d.html" class="module-link" data-module-id="part-4-d">
                 <span class="module-code">4d</span>
-                <span class="module-title-text">File Ownership, Permission Bits, and <code>umask</code></span>
+                <span class="module-title-text">Reading, Writing &amp; Building <code>spl_cp1</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-4-d" aria-label="Toggle completion for 4d">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-04/4e.html" class="module-link" data-module-id="part-4-e">
+              <a href="parts/part-4/module-e.html" class="module-link" data-module-id="part-4-e">
                 <span class="module-code">4e</span>
-                <span class="module-title-text">Monitoring File Events with <code>inotify</code></span>
+                <span class="module-title-text">Measuring I/O Performance, Syscall Overhead &amp; Buffer Sizing</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-4-e" aria-label="Toggle completion for 4e">✓</button>
             </li>
@@ -279,40 +293,54 @@
         <article class="part-card" data-part="5">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 5</span>
-            <span class="part-progress">0 / 4</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">Process Anatomy, Credentials &amp; Virtual Memory</h2>
+          <h2 class="part-title">File I/O and Login Accounting</h2>
           <p class="part-description">
-            Virtual address space layout, stack frames, heap allocation with <code>brk</code>/<code>malloc</code>, environment variables, and UID/GID credentials.
+            Random-access file offsets with <code>lseek()</code>, sparse file holes, <code>&lt;paths.h&gt;</code> and preprocessor header search, <code>/etc/passwd</code> via <code>getpwuid()</code>/<code>getpwent()</code>, building <code>spl_lastlog</code>, the POSIX <code>utmpx</code> API (<code>spl_utmpdump</code>), reverse-time matching in <code>spl_last</code>, and user-space input buffering.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-05/5a.html" class="module-link" data-module-id="part-5-a">
+              <a href="parts/part-5/module-a.html" class="module-link" data-module-id="part-5-a">
                 <span class="module-code">5a</span>
-                <span class="module-title-text">Process Memory Layout: Text, Data, BSS, Heap, and Stack</span>
+                <span class="module-title-text">Controlling the File Offset (<code>lseek</code>) &amp; Sparse File Holes</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-5-a" aria-label="Toggle completion for 5a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-05/5b.html" class="module-link" data-module-id="part-5-b">
+              <a href="parts/part-5/module-b.html" class="module-link" data-module-id="part-5-b">
                 <span class="module-code">5b</span>
-                <span class="module-title-text">Command-Line Arguments, Environment, and <code>/proc/self</code></span>
+                <span class="module-title-text">Login Accounting Databases, <code>paths.h</code> &amp; Header Search</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-5-b" aria-label="Toggle completion for 5b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-05/5c.html" class="module-link" data-module-id="part-5-c">
+              <a href="parts/part-5/module-c.html" class="module-link" data-module-id="part-5-c">
                 <span class="module-code">5c</span>
-                <span class="module-title-text">Dynamic Memory Allocation &amp; How <code>malloc</code> Works</span>
+                <span class="module-title-text">The Password Database, <code>getpwuid()</code> &amp; <code>getpwent()</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-5-c" aria-label="Toggle completion for 5c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-05/5d.html" class="module-link" data-module-id="part-5-d">
+              <a href="parts/part-5/module-d.html" class="module-link" data-module-id="part-5-d">
                 <span class="module-code">5d</span>
-                <span class="module-title-text">Process Credentials, Real vs. Effective UID, and Capabilities</span>
+                <span class="module-title-text">Building <code>spl_lastlog</code>: Explicit Seeking vs. API Reading</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-5-d" aria-label="Toggle completion for 5d">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-5/module-e.html" class="module-link" data-module-id="part-5-e">
+                <span class="module-code">5e</span>
+                <span class="module-title-text"><code>utmp</code>, <code>wtmp</code>, the POSIX <code>utmpx</code> API &amp; <code>spl_utmpdump</code></span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-5-e" aria-label="Toggle completion for 5e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-5/module-f.html" class="module-link" data-module-id="part-5-f">
+                <span class="module-code">5f</span>
+                <span class="module-title-text">Reverse-Time Matching in <code>spl_last</code> &amp; User-Space Input Buffering</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-5-f" aria-label="Toggle completion for 5f">✓</button>
             </li>
           </ul>
         </article>
@@ -321,47 +349,54 @@
         <article class="part-card" data-part="6">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 6</span>
-            <span class="part-progress">0 / 5</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">Process Lifecycle &mdash; <code>fork</code>, <code>execve</code>, <code>wait</code>, &amp; Exit</h2>
+          <h2 class="part-title">Overview of Filesystems and Files</h2>
           <p class="part-description">
-            Copy-on-write process creation, replacing process images with <code>execve</code>, reaping children with <code>waitpid</code>, and avoiding zombie processes.
+            Physical disk geometry, drivers, and partitions; Ext2/3/4 block groups, bitmaps, and 15-pointer indirect trees; VFS delayed binding; querying file metadata with <code>stat()</code>, <code>lstat()</code>, and <code>statx()</code>; building <code>spl_stat</code>; and combining POSIX <code>statvfs()</code> with Linux <code>statfs()</code> in <code>spl_statfs</code>.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-06/6a.html" class="module-link" data-module-id="part-6-a">
+              <a href="parts/part-6/module-a.html" class="module-link" data-module-id="part-6-a">
                 <span class="module-code">6a</span>
-                <span class="module-title-text">Creating Processes with <code>fork()</code> &amp; Copy-on-Write</span>
+                <span class="module-title-text">Disk Geometry, Drivers, Partitions &amp; Linux Filesystems</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-6-a" aria-label="Toggle completion for 6a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-06/6b.html" class="module-link" data-module-id="part-6-b">
+              <a href="parts/part-6/module-b.html" class="module-link" data-module-id="part-6-b">
                 <span class="module-code">6b</span>
-                <span class="module-title-text">Process Termination, <code>_exit</code> vs. <code>exit</code>, and Orphaned Children</span>
+                <span class="module-title-text">Ext2/3/4 Block Groups, Inodes, Indirect Blocks &amp; Performance</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-6-b" aria-label="Toggle completion for 6b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-06/6c.html" class="module-link" data-module-id="part-6-c">
+              <a href="parts/part-6/module-c.html" class="module-link" data-module-id="part-6-c">
                 <span class="module-code">6c</span>
-                <span class="module-title-text">Monitoring Child Processes: <code>waitpid()</code> and Zombies</span>
+                <span class="module-title-text">Kernel Filesystem Operations, VFS &amp; <code>stat()</code> / <code>inode(7)</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-6-c" aria-label="Toggle completion for 6c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-06/6d.html" class="module-link" data-module-id="part-6-d">
+              <a href="parts/part-6/module-d.html" class="module-link" data-module-id="part-6-d">
                 <span class="module-code">6d</span>
-                <span class="module-title-text">Executing Programs: <code>execve()</code>, Shebangs, and <code>FD_CLOEXEC</code></span>
+                <span class="module-title-text">File Mode Bits, Special Permissions &amp; Reading <code>statx()</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-6-d" aria-label="Toggle completion for 6d">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-06/6e.html" class="module-link" data-module-id="part-6-e">
+              <a href="parts/part-6/module-e.html" class="module-link" data-module-id="part-6-e">
                 <span class="module-code">6e</span>
-                <span class="module-title-text">Building a Minimal Shell Pipeline &amp; <code>posix_spawn</code></span>
+                <span class="module-title-text">Building <code>spl_stat</code> &amp; Formatting Metadata with <code>statx()</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-6-e" aria-label="Toggle completion for 6e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-6/module-f.html" class="module-link" data-module-id="part-6-f">
+                <span class="module-code">6f</span>
+                <span class="module-title-text">Filesystem Statistics: <code>statfs()</code>, <code>statvfs()</code> &amp; Building <code>spl_statfs</code></span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-6-f" aria-label="Toggle completion for 6f">✓</button>
             </li>
           </ul>
         </article>
@@ -370,47 +405,54 @@
         <article class="part-card" data-part="7">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 7</span>
-            <span class="part-progress">0 / 5</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">Signals &mdash; Asynchronous Kernel Notifications</h2>
+          <h2 class="part-title">The Directory Hierarchy</h2>
           <p class="part-description">
-            Reliable signal delivery with <code>sigaction</code>, signal masks, async-signal safety, interrupted system calls (<code>EINTR</code>), and <code>signalfd</code>.
+            Directory entries, <code>opendir()</code>/<code>readdir()</code> streams, <code>scandir()</code> sorting, recursive walks vs. duplicate inodes, <code>nftw()</code>, BSD <code>fts</code>, and ascending via <code>..</code> in <code>spl_pwd</code>.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-07/7a.html" class="module-link" data-module-id="part-7-a">
+              <a href="parts/part-7/module-a.html" class="module-link" data-module-id="part-7-a">
                 <span class="module-code">7a</span>
-                <span class="module-title-text">Signal Concepts, Standard Signals, and Dispositions</span>
+                <span class="module-title-text">Directory Structure, <code>opendir()</code> / <code>readdir()</code> &amp; Building <code>spl_ls1</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-7-a" aria-label="Toggle completion for 7a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-07/7b.html" class="module-link" data-module-id="part-7-b">
+              <a href="parts/part-7/module-b.html" class="module-link" data-module-id="part-7-b">
                 <span class="module-code">7b</span>
-                <span class="module-title-text">Installing Handlers with <code>sigaction()</code> &amp; Signal Masks</span>
+                <span class="module-title-text">Stream Positioning (<code>telldir</code> / <code>seekdir</code>), <code>scandir()</code> &amp; Sorting <code>spl_ls3</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-7-b" aria-label="Toggle completion for 7b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-07/7c.html" class="module-link" data-module-id="part-7-c">
+              <a href="parts/part-7/module-c.html" class="module-link" data-module-id="part-7-c">
                 <span class="module-code">7c</span>
-                <span class="module-title-text">Async-Signal-Safe Functions &amp; Reentrancy Hazards</span>
+                <span class="module-title-text">Directory Trees, Mounting, Duplicate Inodes &amp; Recursive Walks</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-7-c" aria-label="Toggle completion for 7c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-07/7d.html" class="module-link" data-module-id="part-7-d">
+              <a href="parts/part-7/module-d.html" class="module-link" data-module-id="part-7-d">
                 <span class="module-code">7d</span>
-                <span class="module-title-text">Interrupted System Calls, <code>SA_RESTART</code>, and <code>sigsuspend</code></span>
+                <span class="module-title-text">Postorder Tree Walks with <code>nftw()</code> &amp; Building <code>spl_du</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-7-d" aria-label="Toggle completion for 7d">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-07/7e.html" class="module-link" data-module-id="part-7-e">
+              <a href="parts/part-7/module-e.html" class="module-link" data-module-id="part-7-e">
                 <span class="module-code">7e</span>
-                <span class="module-title-text">Real-Time Signals &amp; Synchronous Handling via <code>signalfd</code></span>
+                <span class="module-title-text">Stateful Tree Traversals with BSD <code>fts</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-7-e" aria-label="Toggle completion for 7e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-7/module-f.html" class="module-link" data-module-id="part-7-f">
+                <span class="module-code">7f</span>
+                <span class="module-title-text">Ascending the Hierarchy: Inode Backlinks &amp; Building <code>spl_pwd</code></span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-7-f" aria-label="Toggle completion for 7f">✓</button>
             </li>
           </ul>
         </article>
@@ -419,40 +461,54 @@
         <article class="part-card" data-part="8">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 8</span>
-            <span class="part-progress">0 / 4</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">Timers, Clocks &amp; Sleeping</h2>
+          <h2 class="part-title">Introduction to Signals</h2>
           <p class="part-description">
-            Monotonic versus wall-clock time, high-resolution sleeps, POSIX interval timers, and descriptor-based <code>timerfd</code> scheduling.
+            Software interrupts and kernel signal delivery, unreliable <code>signal()</code> semantics, sending signals with <code>kill()</code>/<code>raise()</code>, signal masks and <code>sigprocmask()</code>, atomic <code>sigsuspend()</code> and <code>sigwait()</code>, and POSIX <code>sigaction()</code> with async-signal-safe handlers.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-08/8a.html" class="module-link" data-module-id="part-8-a">
+              <a href="parts/part-8/module-a.html" class="module-link" data-module-id="part-8-a">
                 <span class="module-code">8a</span>
-                <span class="module-title-text">Linux Clocks: <code>CLOCK_REALTIME</code> vs. <code>CLOCK_MONOTONIC</code></span>
+                <span class="module-title-text">Signal Architecture, Kernel Delivery &amp; Signal Types</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-8-a" aria-label="Toggle completion for 8a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-08/8b.html" class="module-link" data-module-id="part-8-b">
+              <a href="parts/part-8/module-b.html" class="module-link" data-module-id="part-8-b">
                 <span class="module-code">8b</span>
-                <span class="module-title-text">High-Resolution Sleeping with <code>clock_nanosleep()</code></span>
+                <span class="module-title-text">Basic Signal Handling &amp; Unreliable <code>signal()</code> Semantics</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-8-b" aria-label="Toggle completion for 8b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-08/8c.html" class="module-link" data-module-id="part-8-c">
+              <a href="parts/part-8/module-c.html" class="module-link" data-module-id="part-8-c">
                 <span class="module-code">8c</span>
-                <span class="module-title-text">POSIX Per-Process Timers (<code>timer_create</code>)</span>
+                <span class="module-title-text">Sending Signals with <code>kill()</code>, <code>pkill</code> &amp; <code>raise()</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-8-c" aria-label="Toggle completion for 8c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-08/8d.html" class="module-link" data-module-id="part-8-d">
+              <a href="parts/part-8/module-d.html" class="module-link" data-module-id="part-8-d">
                 <span class="module-code">8d</span>
-                <span class="module-title-text">Event-Loop Timers with <code>timerfd_create()</code></span>
+                <span class="module-title-text">Signal Sets, Masks &amp; Blocking with <code>sigprocmask()</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-8-d" aria-label="Toggle completion for 8d">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-8/module-e.html" class="module-link" data-module-id="part-8-e">
+                <span class="module-code">8e</span>
+                <span class="module-title-text">Atomic Flags, <code>sigsuspend()</code> &amp; Synchronous <code>sigwait()</code></span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-8-e" aria-label="Toggle completion for 8e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-8/module-f.html" class="module-link" data-module-id="part-8-f">
+                <span class="module-code">8f</span>
+                <span class="module-title-text">Reliable Handling with <code>sigaction()</code>, <code>siginfo_t</code> &amp; Safe Handler Design</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-8-f" aria-label="Toggle completion for 8f">✓</button>
             </li>
           </ul>
         </article>
@@ -461,40 +517,54 @@
         <article class="part-card" data-part="9">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 9</span>
-            <span class="part-progress">0 / 4</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">Pipes, FIFOs &amp; Standard I/O Redirection</h2>
+          <h2 class="part-title">Timers and Sleep Functions</h2>
           <p class="part-description">
-            Unidirectional kernel ring buffers, <code>PIPE_BUF</code> atomicity, named FIFOs, and wiring multi-stage shell pipelines cleanly.
+            Hardware clocks and jiffies, signal-safe sleeping with <code>nanosleep()</code> and absolute <code>clock_nanosleep()</code>, <code>alarm()</code> progress bars, POSIX interval timers, the <code>watchfiles</code> monitor, and real-time signals.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-09/9a.html" class="module-link" data-module-id="part-9-a">
+              <a href="parts/part-9/module-a.html" class="module-link" data-module-id="part-9-a">
                 <span class="module-code">9a</span>
-                <span class="module-title-text">Anonymous Pipes, Read/Write Ends, and <code>SIGPIPE</code></span>
+                <span class="module-title-text">Clocks, Hardware Timers &amp; Sleep vs. Timer Architecture</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-9-a" aria-label="Toggle completion for 9a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-09/9b.html" class="module-link" data-module-id="part-9-b">
+              <a href="parts/part-9/module-b.html" class="module-link" data-module-id="part-9-b">
                 <span class="module-code">9b</span>
-                <span class="module-title-text">Connecting Filters &amp; Redirecting <code>stdin</code>/<code>stdout</code></span>
+                <span class="module-title-text">High-Resolution Sleeping: <code>nanosleep()</code>, <code>clock_nanosleep()</code> &amp; Drift Control</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-9-b" aria-label="Toggle completion for 9b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-09/9c.html" class="module-link" data-module-id="part-9-c">
+              <a href="parts/part-9/module-c.html" class="module-link" data-module-id="part-9-c">
                 <span class="module-code">9c</span>
-                <span class="module-title-text">Named Pipes (FIFOs) &amp; Blocking Open Semantics</span>
+                <span class="module-title-text">One-Shot <code>alarm()</code> Timers &amp; Building <code>progress_bar1</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-9-c" aria-label="Toggle completion for 9c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-09/9d.html" class="module-link" data-module-id="part-9-d">
+              <a href="parts/part-9/module-d.html" class="module-link" data-module-id="part-9-d">
                 <span class="module-code">9d</span>
-                <span class="module-title-text">Zero-Copy Transfers with <code>splice()</code> and <code>sendfile()</code></span>
+                <span class="module-title-text">POSIX Interval Timers &amp; <code>progress_bar2</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-9-d" aria-label="Toggle completion for 9d">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-9/module-e.html" class="module-link" data-module-id="part-9-e">
+                <span class="module-code">9e</span>
+                <span class="module-title-text">Dynamic File I/O Monitor (<code>watchfiles</code>) &amp; ANSI Control</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-9-e" aria-label="Toggle completion for 9e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-9/module-f.html" class="module-link" data-module-id="part-9-f">
+                <span class="module-code">9f</span>
+                <span class="module-title-text">Real-Time Signals &amp; Coordinating Multiple Timers</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-9-f" aria-label="Toggle completion for 9f">✓</button>
             </li>
           </ul>
         </article>
@@ -503,40 +573,54 @@
         <article class="part-card" data-part="10">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 10</span>
-            <span class="part-progress">0 / 4</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">POSIX Interprocess Communication &amp; Locking</h2>
+          <h2 class="part-title">Process Fundamentals</h2>
           <p class="part-description">
-            Structured message passing with POSIX message queues, named/unnamed semaphores, <code>eventfd</code>, and advisory file locks.
+            Process trees, groups, and sessions; ELF executable sections and segments; virtual memory layout and ASLR; kernel <code>task_struct</code> descriptors; the <code>/proc</code> pseudofilesystem; and building <code>spl_ps</code>.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-10/10a.html" class="module-link" data-module-id="part-10-a">
+              <a href="parts/part-10/module-a.html" class="module-link" data-module-id="part-10-a">
                 <span class="module-code">10a</span>
-                <span class="module-title-text">POSIX Message Queues (<code>mq_open</code>, Priorities, Notifications)</span>
+                <span class="module-title-text">Process Identity, Trees, Groups &amp; Sessions</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-10-a" aria-label="Toggle completion for 10a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-10/10b.html" class="module-link" data-module-id="part-10-b">
+              <a href="parts/part-10/module-b.html" class="module-link" data-module-id="part-10-b">
                 <span class="module-code">10b</span>
-                <span class="module-title-text">POSIX Semaphores Across Processes</span>
+                <span class="module-title-text">Executable Files &amp; Parsing the ELF Binary Format</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-10-b" aria-label="Toggle completion for 10b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-10/10c.html" class="module-link" data-module-id="part-10-c">
+              <a href="parts/part-10/module-c.html" class="module-link" data-module-id="part-10-c">
                 <span class="module-code">10c</span>
-                <span class="module-title-text">Lightweight Wait/Notify with <code>eventfd()</code></span>
+                <span class="module-title-text">Virtual Address Space &amp; Memory Layout</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-10-c" aria-label="Toggle completion for 10c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-10/10d.html" class="module-link" data-module-id="part-10-d">
+              <a href="parts/part-10/module-d.html" class="module-link" data-module-id="part-10-d">
                 <span class="module-code">10d</span>
-                <span class="module-title-text">File Locking: <code>flock</code>, POSIX Record Locks, and OFD Locks</span>
+                <span class="module-title-text">The Kernel's Process Descriptor (<code>task_struct</code>)</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-10-d" aria-label="Toggle completion for 10d">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-10/module-e.html" class="module-link" data-module-id="part-10-e">
+                <span class="module-code">10e</span>
+                <span class="module-title-text">The <code>/proc</code> Pseudofilesystem &amp; Tree Utilities</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-10-e" aria-label="Toggle completion for 10e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-10/module-f.html" class="module-link" data-module-id="part-10-f">
+                <span class="module-code">10f</span>
+                <span class="module-title-text">Building <code>spl_ps</code> from <code>/proc/[pid]/stat</code></span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-10-f" aria-label="Toggle completion for 10f">✓</button>
             </li>
           </ul>
         </article>
@@ -545,40 +629,54 @@
         <article class="part-card" data-part="11">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 11</span>
-            <span class="part-progress">0 / 4</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">Memory Mapping (<code>mmap</code>) &amp; Shared Memory</h2>
+          <h2 class="part-title">Process Creation and Termination</h2>
           <p class="part-description">
-            Mapping files and anonymous pages into virtual memory, copy-on-write mappings, POSIX shared memory (<code>shm_open</code>), and <code>memfd_create</code>.
+            Dynamic process control with <code>fork()</code> and copy-on-write, shared file offsets and <code>stdio</code> buffering traps, <code>exit()</code>/<code>atexit()</code> and <code>execve()</code>/<code>exec()</code> wrappers, reaping zombies with <code>wait()</code>/<code>waitpid()</code> and <code>pread()</code>, asynchronous <code>SIGCHLD</code> handlers, and building <code>spl_sh</code>.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-11/11a.html" class="module-link" data-module-id="part-11-a">
+              <a href="parts/part-11/module-a.html" class="module-link" data-module-id="part-11-a">
                 <span class="module-code">11a</span>
-                <span class="module-title-text">File-Backed &amp; Anonymous Mappings with <code>mmap()</code></span>
+                <span class="module-title-text">Process Creation with <code>fork()</code>, Memory Images &amp; Copy-on-Write</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-11-a" aria-label="Toggle completion for 11a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-11/11b.html" class="module-link" data-module-id="part-11-b">
+              <a href="parts/part-11/module-b.html" class="module-link" data-module-id="part-11-b">
                 <span class="module-code">11b</span>
-                <span class="module-title-text"><code>MAP_SHARED</code> vs. <code>MAP_PRIVATE</code>, <code>msync</code>, and <code>SIGBUS</code></span>
+                <span class="module-title-text">Shared Open Files, Stream Buffering &amp; Synchronization</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-11-b" aria-label="Toggle completion for 11b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-11/11c.html" class="module-link" data-module-id="part-11-c">
+              <a href="parts/part-11/module-c.html" class="module-link" data-module-id="part-11-c">
                 <span class="module-code">11c</span>
-                <span class="module-title-text">POSIX Shared Memory (<code>shm_open</code>) &amp; Ring Buffers</span>
+                <span class="module-title-text">Process Termination, <code>atexit()</code> &amp; Executing Programs</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-11-c" aria-label="Toggle completion for 11c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-11/11d.html" class="module-link" data-module-id="part-11-d">
+              <a href="parts/part-11/module-d.html" class="module-link" data-module-id="part-11-d">
                 <span class="module-code">11d</span>
-                <span class="module-title-text">Page Protections (<code>mprotect</code>), <code>madvise</code>, and <code>memfd_create</code></span>
+                <span class="module-title-text">Waiting for Children, Zombies, Status Macros &amp; <code>waitpid()</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-11-d" aria-label="Toggle completion for 11d">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-11/module-e.html" class="module-link" data-module-id="part-11-e">
+                <span class="module-code">11e</span>
+                <span class="module-title-text">Asynchronous Reaping with <code>SIGCHLD</code> &amp; Zombie Prevention</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-11-e" aria-label="Toggle completion for 11e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-11/module-f.html" class="module-link" data-module-id="part-11-f">
+                <span class="module-code">11f</span>
+                <span class="module-title-text">Putting It All Together: Building <code>spl_sh</code> &amp; <code>system()</code></span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-11-f" aria-label="Toggle completion for 11f">✓</button>
             </li>
           </ul>
         </article>
@@ -587,40 +685,54 @@
         <article class="part-card" data-part="12">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 12</span>
-            <span class="part-progress">0 / 4</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">POSIX Threads (<code>pthreads</code>) &amp; Synchronization</h2>
+          <h2 class="part-title">Introduction to Interprocess Communication</h2>
           <p class="part-description">
-            1:1 kernel threads via <code>clone</code>, thread lifecycles, mutexes, deadlocks, and reader-writer locks.
+            Shared memory vs. data transfer IPC, POSIX shared memory objects, binary and counting semaphores, ring buffers, and synchronous or asynchronous POSIX message queues.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-12/12a.html" class="module-link" data-module-id="part-12-a">
+              <a href="parts/part-12/module-a.html" class="module-link" data-module-id="part-12-a">
                 <span class="module-code">12a</span>
-                <span class="module-title-text">Threads vs. Processes &amp; <code>pthread_create</code>/<code>join</code></span>
+                <span class="module-title-text">IPC Taxonomy: Shared Memory vs. Data Transfer &amp; POSIX vs. System V</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-12-a" aria-label="Toggle completion for 12a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-12/12b.html" class="module-link" data-module-id="part-12-b">
+              <a href="parts/part-12/module-b.html" class="module-link" data-module-id="part-12-b">
                 <span class="module-code">12b</span>
-                <span class="module-title-text">Mutual Exclusion with <code>pthread_mutex_t</code></span>
+                <span class="module-title-text">POSIX Shared Memory (<code>shm_open</code>, <code>mmap</code>) &amp; Pointer Pitfalls</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-12-b" aria-label="Toggle completion for 12b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-12/12c.html" class="module-link" data-module-id="part-12-c">
+              <a href="parts/part-12/module-c.html" class="module-link" data-module-id="part-12-c">
                 <span class="module-code">12c</span>
-                <span class="module-title-text">Deadlock Avoidance, Lock Ordering, and Futex Internals</span>
+                <span class="module-title-text">Race Conditions, Binary Semaphores &amp; POSIX Semaphores</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-12-c" aria-label="Toggle completion for 12c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-12/12d.html" class="module-link" data-module-id="part-12-d">
+              <a href="parts/part-12/module-d.html" class="module-link" data-module-id="part-12-d">
                 <span class="module-code">12d</span>
-                <span class="module-title-text">Reader-Writer Locks, Spinlocks, and Barriers</span>
+                <span class="module-title-text">Shared-Memory Producer-Consumer Ring Buffer &amp; Counting Semaphores</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-12-d" aria-label="Toggle completion for 12d">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-12/module-e.html" class="module-link" data-module-id="part-12-e">
+                <span class="module-code">12e</span>
+                <span class="module-title-text">POSIX Message Queues: Priority Mailboxes &amp; Synchronous I/O</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-12-e" aria-label="Toggle completion for 12e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-12/module-f.html" class="module-link" data-module-id="part-12-f">
+                <span class="module-code">12f</span>
+                <span class="module-title-text">Asynchronous Message Notification (<code>mq_notify()</code>) &amp; <code>ulogger</code></span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-12-f" aria-label="Toggle completion for 12f">✓</button>
             </li>
           </ul>
         </article>
@@ -629,40 +741,54 @@
         <article class="part-card" data-part="13">
           <div class="part-card-header">
             <span class="part-eyebrow">Part 13</span>
-            <span class="part-progress">0 / 4</span>
+            <span class="part-progress">0 / 6</span>
           </div>
-          <h2 class="part-title">Condition Variables, Thread Safety &amp; Atomics</h2>
+          <h2 class="part-title">Pipes and FIFOs</h2>
           <p class="part-description">
-            Producer-consumer queues with condition variables, thread-local storage, C11 <code>&lt;stdatomic.h&gt;</code>, and signals in multithreaded programs.
+            Kernel pipe buffering, POSIX read/write and <code>PIPE_BUF</code> atomicity, <code>dup2()</code> shell pipelines, <code>popen()</code>/<code>pclose()</code>, and FIFO client-server programs.
           </p>
           <ul class="part-modules">
             <li class="module-row">
-              <a href="parts/part-13/13a.html" class="module-link" data-module-id="part-13-a">
+              <a href="parts/part-13/module-a.html" class="module-link" data-module-id="part-13-a">
                 <span class="module-code">13a</span>
-                <span class="module-title-text">Condition Variables &amp; Spurious Wakeups</span>
+                <span class="module-title-text">Pipe Architecture, Kernel Buffering &amp; Read/Write Semantics</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-13-a" aria-label="Toggle completion for 13a">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-13/13b.html" class="module-link" data-module-id="part-13-b">
+              <a href="parts/part-13/module-b.html" class="module-link" data-module-id="part-13-b">
                 <span class="module-code">13b</span>
-                <span class="module-title-text">Thread Safety, <code>pthread_once</code>, and Thread-Local Storage</span>
+                <span class="module-title-text">Parent-Child Pipelines &amp; Producer-Consumer Streams</span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-13-b" aria-label="Toggle completion for 13b">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-13/13c.html" class="module-link" data-module-id="part-13-c">
+              <a href="parts/part-13/module-c.html" class="module-link" data-module-id="part-13-c">
                 <span class="module-code">13c</span>
-                <span class="module-title-text">C11 Atomics &amp; Memory Ordering Fundamentals</span>
+                <span class="module-title-text">Descriptor Redirection (<code>dup</code>, <code>dup2</code>) &amp; Building <code>shellpipe_demo</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-13-c" aria-label="Toggle completion for 13c">✓</button>
             </li>
             <li class="module-row">
-              <a href="parts/part-13/13d.html" class="module-link" data-module-id="part-13-d">
+              <a href="parts/part-13/module-d.html" class="module-link" data-module-id="part-13-d">
                 <span class="module-code">13d</span>
-                <span class="module-title-text">Thread Cancellation &amp; Signals in Multithreaded Programs</span>
+                <span class="module-title-text">Streaming Shell Commands with <code>popen()</code> and <code>pclose()</code></span>
               </a>
               <button type="button" class="module-check-btn" data-toggle-module="part-13-d" aria-label="Toggle completion for 13d">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-13/module-e.html" class="module-link" data-module-id="part-13-e">
+                <span class="module-code">13e</span>
+                <span class="module-title-text">Named Pipes (FIFOs): Creation, Persistence &amp; Opening Semantics</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-13-e" aria-label="Toggle completion for 13e">✓</button>
+            </li>
+            <li class="module-row">
+              <a href="parts/part-13/module-f.html" class="module-link" data-module-id="part-13-f">
+                <span class="module-code">13f</span>
+                <span class="module-title-text">Building Client-Server&ndash;Like FIFO Programs (<code>fifomonitor</code> &amp; <code>fifosender</code>)</span>
+              </a>
+              <button type="button" class="module-check-btn" data-toggle-module="part-13-f" aria-label="Toggle completion for 13f">✓</button>
             </li>
           </ul>
         </article>

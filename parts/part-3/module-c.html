@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3c: Building spl_date Incrementally: Formats, Grammar &amp; mktime() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Building spl_date1 and spl_date2 with custom format specifiers, specifying a clean time-adjustment grammar for spl_date3, and delegating fuzzy month and leap-year normalization to mktime()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-3-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 3 &middot; 3c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 3 &middot; Module 3c</p>
+        <h1>Building <code>spl_date</code> Incrementally: Formats, Grammar &amp; <code>mktime()</code></h1>
+        <p>
+          How <code>spl_date</code> grows from a single-format clock printer into a custom-formatted utility supporting past and future offsets, and how <code>mktime()</code> solves fuzzy calendar arithmetic automatically.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 3 modules">
+          <a href="module-a.html" data-module-id="part-3-a">3a</a>
+          <a href="module-b.html" data-module-id="part-3-b">3b</a>
+          <a href="module-c.html" class="active" data-module-id="part-3-c">3c</a>
+          <a href="module-d.html" data-module-id="part-3-d">3d</a>
+          <a href="module-e.html" data-module-id="part-3-e">3e</a>
+          <a href="module-f.html" data-module-id="part-3-f">3f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Adding "2 months" to December 30 is ambiguous on paper—February only has 28 days (or 29 in a leap year). Instead of writing fragile calendar tables by hand, you can add offsets straight into a <code>struct tm</code> and call <code>mktime()</code>, which normalizes invalid dates into valid ones and recalculates weekday and daylight-saving fields in one step.
+        </p>
+      </div>
+
+      <h2>Versions 1 and 2: From Default Output to Custom Formats</h2>
+      <p>
+        The initial version, <code>spl_date1</code>, chains four simple operations: read seconds with <code>time(NULL)</code>, convert via <code>localtime()</code>, store the formatted result using a <code>format_str</code> variable initialized to <code>"%c"</code>, and print with <code>printf()</code>. Keeping the format string in a variable rather than hardcoding <code>"%c"</code> makes the next revision trivial.
+      </p>
+      <p>
+        In <code>spl_date2</code>, we let users pass an optional <code>+"FORMAT"</code> argument on the command line. A helper named <code>getformat()</code> inspects the final argument, verifies the leading <code>'+'</code>, enforces buffer bounds against <code>MAXLEN</code>, and reports errors cleanly with <code>basename(argvec[0])</code>:
+      </p>
+
+      <pre><code>void getformat(int nargs, char *argvec[], char *format_str) {
+    char err_msg[MAXLEN];
+
+    if (argvec[nargs - 1][0] == '+') {
+        if (strlen(argvec[nargs - 1] + 1) &lt; MAXLEN) {
+            strncpy(format_str, argvec[nargs - 1] + 1, MAXLEN - 1);
+            format_str[MAXLEN - 1] = '\0';
+        } else {
+            snprintf(err_msg, MAXLEN, "Format string length is too long\n");
+            fatal_error(BAD_FORMAT_ERROR, err_msg);
+        }
+    } else {
+        snprintf(err_msg, MAXLEN, "%s: Format should be +\"format-string\"\n",
+                 basename(argvec[0]));
+        fatal_error(BAD_FORMAT_ERROR, err_msg);
+    }
+}</code></pre>
+
+      <p>
+        If <code>strftime()</code> returns <code>0</code>—because the caller passed an empty format or a specifier whose expansion overflowed <code>formatted_date</code>—<code>spl_date2</code> invokes <code>fatal_error(BAD_FORMAT_ERROR, ...)</code> and exits without crashing.
+      </p>
+
+      <h2>Designing the <code>spl_date3</code> Interface &amp; Grammar</h2>
+      <p>
+        Next, <code>spl_date3</code> adds two flags matching Unix conventions: <code>-h</code> (display usage and ignore all other arguments) and <code>-d "time-adjustment"</code> (shift the current time forward or backward before formatting):
+      </p>
+
+      <pre><code>$ spl_date3 [-h] | [-d "time-adjustment"] [+"format-specification"]</code></pre>
+
+      <p>
+        Natural English phrases like <em>"next Thursday"</em> or <em>"two years, three weeks"</em> demand a full NLP parser. Balancing user convenience against clean C parsing yields a strict, expressive grammar:
+      </p>
+
+      <pre><code>time-adjustment = &lt;num&gt; &lt;time-unit&gt; [&lt;num&gt; &lt;time-unit&gt; ... ]
+num             = [+|-]&lt;integer&gt;
+time-unit       = year[s] | month[s] | week[s] | day[s] | hour[s] | minute[s] | second[s]
+integer         = [1-9][0-9]...</code></pre>
+
+      <p>
+        Each sign applies only to its immediately following unit—so <code>"-4 hours 5 minutes"</code> means four hours earlier plus five minutes forward, equivalent to <code>"-3 hours -55 minutes"</code>. Repeated units (<code>"-2 months +4 months"</code>) accumulate naturally, while leading zeros are disallowed because base-<code>0</code> conversion interprets them as octal.
+      </p>
+
+      <h2>Fuzzy Calendar Arithmetic &amp; <code>mktime()</code> Normalization</h2>
+      <p>
+        GNU <code>date --date=</code> resolves impossible intermediate calendar dates by incrementing the month number and rolling excess days forward into the following month:
+      </p>
+      <ul>
+        <li><code>Dec 29, 2024 + 2 months</code> &rarr; <code>Feb 29, 2025</code> (invalid in non-leap 2025) &rarr; <strong>Mar 1, 2025</strong></li>
+        <li><code>Dec 30, 2024 + 2 months</code> &rarr; <code>Feb 30, 2025</code> &rarr; <strong>Mar 2, 2025</strong></li>
+        <li><code>Dec 30, 2023 + 2 months</code> &rarr; <code>Feb 30, 2024</code> (leap year has Feb 29) &rarr; <strong>Mar 1, 2024</strong></li>
+      </ul>
+      <p>
+        POSIX guarantees this exact normalization behavior inside <code>time_t mktime(struct tm *tm);</code>. Whenever any member of <code>*tm</code> sits outside its canonical bounds—such as <code>tm_mday = 40</code> in October, <code>tm_mday = -5</code>, or <code>tm_mon = 14</code>—<code>mktime()</code> adjusts all fields back into range, recomputes <code>tm_wday</code> and <code>tm_yday</code>, and sets <code>tm_isdst</code> regardless of its prior value.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Before mutating a <code>struct tm</code> and calling <code>mktime()</code>, keep <code>tm_isdst</code> accurate (for example from <code>localtime()</code>, or set <code>tm_isdst = -1</code> when building a brand-new date from scratch so <code>mktime()</code> determines automatically whether daylight saving time applies). Always clear <code>errno = 0</code> before calling <code>mktime()</code> and check <code>errno != 0</code> afterward to catch unrepresentable timestamps.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.5</span>
+        <h3>Implementing <code>yearday2date</code> via <code>mktime()</code></h3>
+        <p>
+          Write a program <code>yearday2date</code> that accepts an integer argument representing a day of the current year (where January 1 is day <code>1</code>) and prints the corresponding date formatted as <code>&lt;Monthname&gt; &lt;dayofmonth&gt;, &lt;year&gt;</code>. Report an error if the argument is <code>0</code>; allow values past <code>365</code>/<code>366</code> to roll into future years, and allow negative values to count backward into past years (e.g., in 1970, <code>100</code> prints <code>April 10, 1970</code>—or <code>-1</code> prints <code>December 31, 1969</code> and <code>-365</code> prints <code>January 1, 1969</code>).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Fetch the current year via <code>time(NULL)</code> and <code>localtime()</code>, then construct a fresh <code>struct tm target = {0};</code> with <code>target.tm_year = now_tm-&gt;tm_year;</code>, <code>target.tm_mon = 0;</code> (January), <code>target.tm_hour = 12;</code> (noon avoids midnight DST shifts), and <code>target.tm_isdst = -1;</code>.
+            <br />Be careful with the off-by-one boundary between positive and negative day offsets: for <code>day &gt; 0</code>, set <code>target.tm_mday = day</code> (so <code>1</code> is Jan 1); for <code>day &lt; 0</code>, set <code>target.tm_mday = day + 1</code> (so <code>-1</code> sets <code>tm_mday = 0</code>, which <code>mktime()</code> normalizes to Dec 31 of the previous year, and <code>-365</code> normalizes to Jan 1 of the previous non-leap year). Format the normalized result with <code>strftime(buf, sizeof(buf), "%B %e, %Y", &amp;target)</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.6</span>
+        <h3>Verifying Calendar Normalization Across Leap Years</h3>
+        <p>
+          Write a quick C test driver that initializes a <code>struct tm</code> to <code>2024-12-30 00:00:00</code> and adds <code>2</code> to <code>tm_mon</code>, then repeats the same experiment starting from <code>2023-12-30 00:00:00</code>. Print the normalized dates returned by <code>mktime()</code> and check how <code>tm_wday</code>, <code>tm_yday</code>, and <code>tm_isdst</code> update.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Remember that <code>tm_year</code> is <code>year - 1900</code> (<code>124</code> for 2024, <code>123</code> for 2023) and <code>tm_mon</code> is 0-indexed (<code>11</code> for December). Set <code>tm_isdst = -1</code>, add <code>2</code> to <code>tm_mon</code> (making it <code>13</code>), and call <code>mktime(&amp;t)</code>. You will see 2024-12-30 + 2 months normalize to <code>Sat Mar 1 2025</code>, whereas 2023-12-30 + 2 months normalizes to <code>Fri Mar 1 2024</code> because 2024 includes February 29.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 3b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 3d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

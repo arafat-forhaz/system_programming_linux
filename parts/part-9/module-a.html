@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>9a: Clocks, Hardware Timers &amp; Sleep vs. Timer Architecture &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Alarm clocks versus interval timers, why blocking sleep() fails for interactive progress indicators, hardware clocks and timers (RTC, PIT, jiffies, TSC, HPET), the software system clock, and time(7)."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-9-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 9 &middot; 9a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 9 &middot; Module 9a</p>
+        <h1>Clocks, Hardware Timers &amp; Sleep vs. Timer Architecture</h1>
+        <p>
+          How system monitors treat time intervals as inputs, alarm clocks versus interval timers, why blocking sleep calls fail for background progress tracking, and the hardware oscillators backing Linux timekeeping.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 9 modules">
+          <a href="module-a.html" class="active" data-module-id="part-9-a">9a</a>
+          <a href="module-b.html" data-module-id="part-9-b">9b</a>
+          <a href="module-c.html" data-module-id="part-9-c">9c</a>
+          <a href="module-d.html" data-module-id="part-9-d">9d</a>
+          <a href="module-e.html" data-module-id="part-9-e">9e</a>
+          <a href="module-f.html" data-module-id="part-9-f">9f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A sleep function puts a process to bed—nothing runs while it waits. A software <strong>timer</strong> works like a kitchen timer instead: you <em>set</em> an interval, <em>arm</em> it, keep doing real work in the foreground, and react asynchronously only when a timeout notification interrupts you.
+        </p>
+      </div>
+
+      <h2>Alarm Clocks, Timers &amp; Why Sleeping Falls Short</h2>
+      <p>
+        Interactive and monitoring tools—such as <code>top</code>, <code>pidstat</code>, <code>vmstat 3</code>, and <code>iostat</code>, as well as blinking cursors and idle timeouts—treat elapsed intervals as part of their input. Unlike an <strong>alarm clock</strong>, which fires at a specific wall-clock time of day, a <strong>timer</strong> measures a relative duration from now and emits a <em>timeout</em> when that interval expires.
+      </p>
+      <p>
+        Suppose you are copying thousands of files and want a progress bar that refreshes every second. Calling <code>sleep(1)</code> suspends the calling process so it cannot copy any files while waiting—defeating the entire point! Software timers solve this by letting the copy loop run continuously while periodic timer notifications briefly interrupt it to redraw the bar.
+      </p>
+
+      <h2>Starting with <code>time(7)</code> &amp; Hardware Timekeeping</h2>
+      <p>
+        Searching Section 7 with <code>apropos -s7 time timer</code> yields no standalone <code>timer(7)</code> page; instead, <code>time(7)</code> serves as the kernel's master overview of clocks, ticks, and timers (<code>alarm()</code>, <code>getitimer()</code>, <code>timer_create()</code>, <code>timerfd_create()</code>, <code>nanosleep()</code>, and <code>clock_nanosleep()</code>). Every software timer rests on physical hardware oscillators inside the machine:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Hardware Device</th>
+            <th>Typical Rate / Granularity</th>
+            <th>Kernel Role</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Real-Time Clock (RTC)</strong></td>
+            <td>1 Hz wall clock; 2–8,192 Hz IRQ option</td>
+            <td>Battery-backed wall-clock keeper; read at boot to initialize calendar time (and optional alarm interrupts).</td>
+          </tr>
+          <tr>
+            <td><strong>Programmable Interval Timer (PIT)</strong></td>
+            <td><code>HZ</code> ticks/sec (often 100–1,000 Hz)</td>
+            <td>Hardware metronome issuing periodic <em>timer interrupts</em>; each tick duration is one <strong>jiffy</strong>.</td>
+          </tr>
+          <tr>
+            <td><strong>Time Stamp Counter (TSC)</strong></td>
+            <td>Up to ~1+ GHz</td>
+            <td>High-frequency CPU cycle counter used for fine-grained elapsed measurements.</td>
+          </tr>
+          <tr>
+            <td><strong>High Precision Event Timer (HPET)</strong></td>
+            <td>&ge;100 KHz (&le;10 &micro;s updates)</td>
+            <td>Modern one-shot or periodic hardware timer (Linux 2.6+) powering high-resolution timers (HRTs).</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>The Software System Clock, Jiffies &amp; Legacy Sleep Pitfalls</h2>
+      <p>
+        The kernel's <strong>system clock</strong> is a software counter: at boot, it tracks uptime until initialized with calendar time (seconds since the Epoch) from the battery-backed RTC or an NTP server. Historically, every PIT interrupt advanced the system clock by one <strong>jiffy</strong> (e.g., 10 ms at 100 Hz or 4 ms at 250 Hz), capping software timer accuracy at one jiffy until modern Linux added HPET-backed <em>high-resolution timers (HRTs)</em>.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Avoid <code>sleep()</code> and <code>usleep()</code> in signal-heavy or precision programs. Not only is <code>sleep()</code> capped at 1-second resolution and <code>usleep()</code> rounded up by system activity, but traditional implementations also share a single per-process hidden timer with <code>alarm()</code> and interact with <code>SIGALRM</code>—causing overlapping calls to clobber each other. POSIX recommends <code>nanosleep()</code> instead.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.1</span>
+        <h3>Inspecting Live Kernel Clocks &amp; Timer Resolution</h3>
+        <p>
+          Read <code>time(7)</code> and inspect your host's active clock source and timer resolution by running <code>cat /sys/devices/system/clocksource/clocksource0/current_clocksource</code> and checking <code>/proc/timer_list</code> (if readable) or calling <code>clock_getres(CLOCK_MONOTONIC, &amp;res)</code> in a tiny C program. Compare the reported resolution against a 250 Hz / 1,000 Hz jiffy.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            On modern x86_64 Linux hosts, <code>current_clocksource</code> typically reports <code>tsc</code> (or <code>hpet</code> / <code>kvm-clock</code> inside VMs). Calling <code>clock_getres(CLOCK_MONOTONIC, &amp;res)</code> usually reports <code>0 s, 1 ns</code> on kernels with high-resolution timers enabled, demonstrating that timers are no longer quantized to 4 ms or 10 ms PIT jiffies.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.2</span>
+        <h3>Diagnosing <code>alarm()</code> and <code>sleep()</code> Interference</h3>
+        <p>
+          Explain why a program that calls <code>alarm(10)</code> to enforce an operation timeout and then calls <code>usleep(500000)</code> inside a helper library can malfunction on older Unix systems, and describe two ways modern Linux APIs eliminate that interference.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because legacy <code>sleep()</code>/<code>usleep()</code> and <code>alarm()</code> shared the same single per-process timer and <code>SIGALRM</code> disposition, calling <code>usleep()</code> could overwrite or cancel the caller's pending 10-second <code>alarm()</code>. Modern code prevents this completely by using <code>nanosleep()</code> or <code>clock_nanosleep()</code> (guaranteed never to touch signals or <code>SIGALRM</code>) and by using <code>timer_create()</code> with independent <code>timer_t</code> objects and custom signals like <code>SIGUSR1</code> or <code>SIGRTMIN+n</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-8/module-f.html" data-prev-link>&larr; Prev: 8f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 9b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

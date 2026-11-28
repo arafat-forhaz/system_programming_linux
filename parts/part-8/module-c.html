@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>8c: Sending Signals with kill(), pkill &amp; raise() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Sending signals from the shell with kill and pkill, the kill(pid, sig) system call permission model and process-group targets, cross-process signaling with kill_demo, and self-cleanup before re-raising in raise_demo and abort()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-8-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 8 &middot; 8c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 8 &middot; Module 8c</p>
+        <h1>Sending Signals with <code>kill()</code>, <code>pkill</code> &amp; <code>raise()</code></h1>
+        <p>
+          How shells and user-space programs ask the kernel to signal processes or process groups, UID permission checks, and the cleanup-then-reraise pattern for job control and <code>abort()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 8 modules">
+          <a href="module-a.html" data-module-id="part-8-a">8a</a>
+          <a href="module-b.html" data-module-id="part-8-b">8b</a>
+          <a href="module-c.html" class="active" data-module-id="part-8-c">8c</a>
+          <a href="module-d.html" data-module-id="part-8-d">8d</a>
+          <a href="module-e.html" data-module-id="part-8-e">8e</a>
+          <a href="module-f.html" data-module-id="part-8-f">8f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Despite its violent name, <code>kill</code> is simply a general-purpose signal-sending utility and system call. Whether a signal comes from <code>pkill</code> in a terminal, a parent coordinating child processes via <code>kill(pid, sig)</code>, or a process cleaning up temporary files and stopping itself via <code>raise(sig)</code>, every request passes through the kernel's permission gate.
+        </p>
+      </div>
+
+      <h2>Shell Commands: <code>kill</code> and <code>pkill</code></h2>
+      <p>
+        Searching Section 1 with <code>apropos -s1 -a send signal</code> surfaces <code>kill(1)</code> as the standard command-line tool for sending signals. By default, <code>kill pid</code> transmits <code>SIGTERM</code> (a polite, catchable termination request), while <code>kill -s signal-val pid ...</code> accepts a full macro name (<code>SIGKILL</code>), short suffix (<code>KILL</code>), or numeric value (<code>9</code>).
+      </p>
+      <p>
+        Passing <code>-1</code> as the PID targets every process the caller is permitted to signal—roughly all of your own running processes for an unprivileged user. When you do not want to look up PIDs with <code>ps</code>, <code>pkill signal_demo</code> sends <code>SIGTERM</code> (or <code>-s</code> any signal) to every process whose command matches the pattern.
+      </p>
+
+      <h2>The <code>kill()</code> System Call &amp; Permission Rules</h2>
+      <p>
+        Inside C programs, <code>kill(2)</code> requests the kernel to deliver <code>sig</code> to one or more processes—or to the caller itself if it passes <code>getpid()</code>. A non-root sender can signal a target process only when the sender's real or effective user ID equals the target's real or saved set-user-ID; otherwise <code>kill()</code> returns <code>-1</code> with <code>errno == EPERM</code> (<code>Operation not permitted</code>).
+      </p>
+
+      <pre><code>#include &lt;sys/types.h&gt;
+#include &lt;signal.h&gt;
+
+int kill(pid_t pid, int sig);
+int raise(int sig);   /* Equivalent to kill(getpid(), sig) */</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>pid</code> Argument</th>
+            <th>Target Processes Signaled</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>pid &gt; 0</code></td>
+            <td>Sent specifically to the single process whose PID equals <code>pid</code>.</td>
+          </tr>
+          <tr>
+            <td><code>pid == 0</code></td>
+            <td>Sent to every process in the sender's own <strong>process group</strong>.</td>
+          </tr>
+          <tr>
+            <td><code>pid == -1</code></td>
+            <td>Sent to all processes the sender has permission to signal (excluding PID 1 / kernel threads).</td>
+          </tr>
+          <tr>
+            <td><code>pid &lt; -1</code></td>
+            <td>Sent to every process in the process group whose PGID equals <code>|pid|</code>—handy for signaling all stages of a shell pipeline like <code>last | grep pts/0 | sort | uniq</code> at once.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Cross-Process Signaling: <code>kill_demo.c</code> &amp; <code>signal_demo3.c</code></h2>
+      <p>
+        To watch <code>kill()</code> across two independent processes, <code>signal_demo3.c</code> prints its <code>getpid()</code>, registers a handler only for <code>SIGINT</code>, and spins in a loop until an unhandled signal terminates it. Meanwhile, <code>kill_demo.c</code> parses a target PID from <code>argv[1]</code>, sends <code>SIGINT</code>, waits 1 second via <code>sleep(1)</code>, and then sends <code>SIGTERM</code>:
+      </p>
+
+      <pre><code>/* Excerpt from kill_demo.c */
+printf("Sending SIGINT to process %d.\n", pid);
+if (-1 == kill(pid, SIGINT))
+    fatal_error(errno, "kill() sending SIGINT");
+sleep(1); /* Give the target a moment to handle SIGINT */
+printf("Now sending SIGTERM to process %d.\n", pid);
+if (-1 == kill(pid, SIGTERM))
+    fatal_error(errno, "kill() sending SIGTERM");</code></pre>
+
+      <p>
+        Running <code>./signal_demo3 &amp;</code> prints its PID (say <code>18268</code>); invoking <code>./kill_demo 18268</code> causes <code>signal_demo3</code> to print <code>caught CTRL-C!</code> on the first signal and exit with <code>Terminated</code> on the second. Passing another user's PID (such as PID <code>1</code>) fails cleanly with <code>EPERM</code>.
+      </p>
+
+      <h2>Self-Signaling with <code>raise()</code> &amp; Job-Control Cleanup</h2>
+      <p>
+        A process can signal itself via <code>raise(sig)</code>, which returns <code>0</code> on success or <code>-1</code> only if <code>sig</code> is invalid; if a handler is installed for <code>sig</code>, it executes immediately before <code>raise()</code> returns. Why signal yourself? Consider a program that has altered terminal settings or created temporary files: when the user presses <code>CTRL-Z</code> (<code>SIGTSTP</code>), the program should clean up <em>and still suspend itself</em> using the default stop action.
+      </p>
+
+      <pre><code>void sigtstp_handler(int signum)
+{
+    if (SIG_ERR == signal(SIGTSTP, SIG_DFL))
+        fatal_error(errno, "signal()");
+    printf("\ncleaning up in progress...\ndone\n"); /* UNSAFE */
+    raise(SIGTSTP); /* Now comply with default stop disposition */
+    printf("raise() called to stop process.\n");   /* Runs after fg resume */
+}
+
+void sigcont_handler(int signum)
+{
+    /* Re-arm cleanup handler whenever user resumes via fg */
+    if (SIG_ERR == signal(SIGTSTP, sigtstp_handler))
+        fatal_error(errno, "signal()");
+}</code></pre>
+
+      <p>
+        Notice the interplay in <code>raise_demo.c</code>: <code>sigtstp_handler()</code> restores <code>SIG_DFL</code>, cleans up, and calls <code>raise(SIGTSTP)</code> so the process actually stops (remember <code>SIGTSTP</code> is catchable, unlike <code>SIGSTOP</code>). When the user later types <code>fg</code>, the kernel sends <code>SIGCONT</code>, running <code>sigcont_handler()</code> to re-install <code>sigtstp_handler()</code> before execution resumes right after <code>raise(SIGTSTP)</code>!
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Remember that <code>SIGTSTP</code> is catchable, whereas <code>SIGSTOP</code> can never be caught, blocked, or ignored. Because <code>sigtstp_handler()</code> sets <code>SIGTSTP</code> back to <code>SIG_DFL</code> before calling <code>raise(SIGTSTP)</code>, the process obeys the default stop action as soon as the signal is unblocked or the handler exits—and under <code>sigaction()</code>, you should explicitly unblock <code>SIGTSTP</code> with <code>sigprocmask()</code> before re-raising it so the stop happens immediately.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.5</span>
+        <h3>Implementing Standard <code>abort()</code> (Chapter Ex 3)</h3>
+        <p>
+          Read <code>abort(3)</code> and write your own <code>void spl_abort(void)</code> function. Why is calling <code>raise(SIGABRT)</code> by itself insufficient when a caller may have installed a handler or ignored or blocked <code>SIGABRT</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            POSIX requires <code>abort()</code> to abnormally terminate the process (producing a core dump if permitted) even if <code>SIGABRT</code> is blocked, ignored, or caught! Follow the standard sequence: (1) unblock <code>SIGABRT</code> with <code>sigprocmask(SIG_UNBLOCK, &amp;set, NULL)</code>, (2) call <code>raise(SIGABRT)</code> once so any user cleanup handler gets one chance to run (if the handler jumps out via <code>siglongjmp()</code>, <code>abort()</code> never continues), (3) if <code>raise()</code> returns, reset <code>SIGABRT</code>'s disposition to <code>SIG_DFL</code>, unblock it again, and call <code>raise(SIGABRT)</code> a second time, and (4) call <code>_exit(EXIT_FAILURE)</code> as a final fallback.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.6</span>
+        <h3>Checking Process Existence &amp; Permissions with Null Signal <code>0</code></h3>
+        <p>
+          Read <code>kill(2)</code> regarding <code>sig == 0</code> (the null signal). Extend <code>kill_demo.c</code> so it first probes whether the target PID exists and can be signaled before printing its messages, distinguishing <code>ESRCH</code> (no such process) from <code>EPERM</code> (permission denied).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Calling <code>kill(pid, 0)</code> runs the kernel's full PID lookup and UID permission checks without actually queuing or delivering any signal. If it returns <code>0</code>, the process exists and you have permission; if it returns <code>-1</code>, inspect <code>errno == ESRCH</code> (process does not exist or is a zombie? Wait: zombies still have a PID and return <code>0</code>!) vs. <code>errno == EPERM</code> (exists, owned by another user).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.7</span>
+        <h3>Signaling Yourself vs. External Processes</h3>
+        <p>
+          Modify <code>raise_demo.c</code> to replace <code>raise(SIGTSTP)</code> with <code>kill(getpid(), SIGTSTP)</code> and also test sending <code>SIGTSTP</code> and <code>SIGCONT</code> from a second terminal using <code>kill -s TSTP &lt;pid&gt;</code> and <code>kill -s CONT &lt;pid&gt;</code>. Observe when <code>sigcont_handler()</code> executes relative to the remaining <code>for</code>-loop iterations.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            When stopped from a second terminal, the shell job controller did not issue <code>fg</code>, so after <code>kill -s CONT &lt;pid&gt;</code> resumes the process in the background, <code>sigcont_handler()</code> still runs first, restores <code>sigtstp_handler</code>, and then <code>main()</code> resumes its interrupted <code>sleep(2)</code> loop. Notice that under background execution, <code>CTRL-Z</code> in the original terminal no longer reaches the process unless brought back to the foreground with <code>fg</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 8b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 8d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

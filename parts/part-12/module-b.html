@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>12b: POSIX Shared Memory (shm_open, mmap) &amp; Pointer Pitfalls &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Creating, sizing, mapping, and unlinking POSIX shared memory objects on Linux using shm_open(), ftruncate(), mmap(), munmap(), and shm_unlink(), plus why raw pointers fail across process virtual address spaces."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-12-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 12 &middot; 12b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 12 &middot; Module 12b</p>
+        <h1>POSIX Shared Memory (<code>shm_open</code>, <code>mmap</code>) &amp; Pointer Pitfalls</h1>
+        <p>
+          Sharing physical RAM across unrelated processes: the creator and consumer lifecycles with <code>shm_open()</code>, <code>ftruncate()</code>, <code>mmap()</code>, and <code>shm_unlink()</code>, and why shared structures must use integer offsets instead of pointers.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 12 modules">
+          <a href="module-a.html" data-module-id="part-12-a">12a</a>
+          <a href="module-b.html" class="active" data-module-id="part-12-b">12b</a>
+          <a href="module-c.html" data-module-id="part-12-c">12c</a>
+          <a href="module-d.html" data-module-id="part-12-d">12d</a>
+          <a href="module-e.html" data-module-id="part-12-e">12e</a>
+          <a href="module-f.html" data-module-id="part-12-f">12f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Think of a POSIX shared memory object as an in-memory file living in <code>/dev/shm</code>: one process creates it with <code>shm_open()</code>, gives it a non-zero byte size with <code>ftruncate()</code>, and maps those physical pages into its virtual address space with <code>mmap()</code>. Because the kernel picks a different base virtual address in every process, raw C pointers written by one process point into thin air in another.
+        </p>
+      </div>
+
+      <h2>The POSIX Shared Memory Lifecycle</h2>
+      <p>
+        As summarized in <code>shm_overview(7)</code>, POSIX shared memory separates object creation, sizing, virtual address mapping, and cleanup into clean steps (programs using <code>shm_open()</code> / <code>shm_unlink()</code> link with <code>-lrt</code> on older glibc):
+      </p>
+      <ol>
+        <li><strong>Create or open (<code>shm_open()</code>):</strong> Pass a slash-prefixed name like <code>"/shmdemo1"</code> (up to <code>NAME_MAX</code> characters; leading <code>/</code> required for portability). Creators pass <code>O_CREAT | O_EXCL | O_RDWR</code> with mode <code>S_IRUSR | S_IWUSR</code> (<code>0600</code>); existing consumers pass <code>O_RDWR</code> (or <code>O_RDONLY</code>) with mode <code>0</code>.</li>
+        <li><strong>Allocate backing bytes (<code>ftruncate()</code>):</strong> Newly created objects start at <code>0</code> bytes. Only the creator calls <code>ftruncate(fd, size)</code> to allocate physical pages; consumers skip this step.</li>
+        <li><strong>Map into virtual memory (<code>mmap()</code>):</strong> Both creator and consumer call <code>mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)</code> to bind virtual addresses (typically above shared libraries) to the shared physical pages, then immediately <code>close(fd)</code> since the mapping stays active without the descriptor.</li>
+        <li><strong>Unmap and unlink (<code>munmap()</code>, <code>shm_unlink()</code>):</strong> Each process unmaps its addresses when done (or on exit). Calling <code>shm_unlink(name)</code> removes the <code>/dev/shm</code> name right away while keeping the memory alive until the last mapped process unmaps or exits.</li>
+      </ol>
+
+      <pre><code>#include &lt;sys/mman.h&gt;
+#include &lt;sys/stat.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;unistd.h&gt;
+
+int   shm_open(const char *name, int oflag, mode_t mode);
+int   ftruncate(int fd, off_t length);
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
+int   munmap(void *addr, size_t length);
+int   shm_unlink(const char *name);</code></pre>
+
+      <h2>Creator vs. Consumer Example</h2>
+      <p>
+        In <code>shm_creator_demo1.c</code> and <code>shm_user_demo1.c</code>, two independent processes exchange strings inside an 8,192-byte region by writing and reading at agreed offsets <code>offset1 = 0x64</code> and <code>offset2 = 0xC8</code> from their own <code>mmap()</code> base pointer:
+      </p>
+
+      <pre><code>/* Creator: allocate, size, map, close fd, write at offsets */
+int fd = shm_open(argv[1], O_CREAT | O_EXCL | O_RDWR, S_IRUSR | S_IWUSR);
+ftruncate(fd, BUF_SIZE);
+char *shmp = mmap(NULL, BUF_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+close(fd);
+strcpy(shmp + offset1, "Hello");
+strcpy(shmp + offset2, "World");</code></pre>
+
+      <p>
+        Notice the critical flag in <code>mmap()</code>: <code>MAP_SHARED</code> ensures stores become visible to every other mapped process, whereas <code>MAP_PRIVATE</code> creates a copy-on-write private branch invisible to peers. Check failure against <code>MAP_FAILED</code> (<code>(void *)-1</code>), not <code>NULL</code>!
+      </p>
+
+      <h2>Why Pointers Fail Inside Shared Memory</h2>
+      <p>
+        Because ASLR and independent address-space layouts assign different virtual addresses on every run, <code>shmp</code> in Process A (say <code>0x7f75cd792000</code>) almost never matches <code>shmp</code> in Process B (say <code>0x7fa439bb9000</code>). That breaks two common C habits inside shared structs (demonstrated in <code>shm_creator_demo2.c</code> and <code>shm_user_demo2.c</code>):
+      </p>
+      <ul>
+        <li><strong>Storing <code>malloc()</code> pointers:</strong> <code>shmp-&gt;ptr1 = malloc(20)</code> allocates in Process A's private heap—Process B has no mapping at that address and segfaults on dereference.</li>
+        <li><strong>Storing self-referential pointers:</strong> Even <code>shmp-&gt;ptr2 = shmp-&gt;data</code> embeds Process A's virtual base address (<code>0x7f75cd792000 + offset</code>), which is invalid or points elsewhere inside Process B!</li>
+      </ul>
+      <p>
+        The golden rule of shared memory: <strong>never store raw pointers inside shared memory</strong>. Store integer byte offsets (or array indices) relative to the start of the shared region, and compute <code>(char *)shmp + offset</code> inside whichever process accesses the data.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Remember that POSIX shared memory objects have <em>kernel persistence</em>: if a creator exits without calling <code>shm_unlink()</code> (intentionally, so a later consumer can read it), the object remains visible in <code>/dev/shm</code> until explicitly unlinked or rebooted. Always validate that <code>shm_open()</code> consumers pass <code>MAP_SHARED</code> and verify offsets stay within the mapped <code>length</code> bounds.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.3</span>
+        <h3>Designing Offset-Based <code>shmalloc()</code> &amp; <code>shfree()</code> (Chapter Ex 6)</h3>
+        <p>
+          Design two library functions—<code>int shmalloc(int shmd, int numbytes);</code> and <code>int shfree(int shmd, int location);</code>—that manage dynamic variable-sized allocations inside a POSIX shared memory object identified by descriptor <code>shmd</code>, returning an integer byte offset (or <code>-1</code> on failure) instead of a pointer.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Maintain a header struct at offset <code>0</code> inside the shared segment containing the total region size (queried via <code>fstat(shmd, &amp;st)</code> or grown carefully with <code>ftruncate()</code>), a synchronization primitive (e.g., a process-shared semaphore), and the offset of the head of a free-block list. Each block stores a small metadata header (<code>size</code>, <code>in_use</code> flag, and <code>next_offset</code> integer—never a pointer!). On <code>shmalloc()</code>, map the region (or cache its base per descriptor), lock the allocator, walk the free list using first-fit (splitting blocks larger than <code>numbytes + sizeof(block_hdr)</code>), and return the byte offset right past the block header. On <code>shfree()</code>, mark the block free and coalesce adjacent free blocks by comparing <code>offset + block_size == next_offset</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.4</span>
+        <h3>Converting a Pointer-Based Shared Struct to Offset Addressing</h3>
+        <p>
+          Take the broken <code>shareddata</code> layout (<code>char *ptr1; char *ptr2; char data[4096];</code>) from <code>shm_creator_demo2.c</code> and rewrite both creator and user programs using integer offsets so two messages of arbitrary length packed into <code>data[]</code> can be located safely without segfaulting, even when ASLR maps the region at different base addresses.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Replace <code>char *ptr1; char *ptr2;</code> with <code>size_t off1; size_t off2;</code> (or <code>off_t</code>) and store both strings contiguously inside <code>shmp-&gt;data</code>. Set <code>shmp-&gt;off1 = offsetof(shareddata, data);</code> and copy <code>"Problem"</code> at <code>(char *)shmp + shmp-&gt;off1</code>; then set <code>shmp-&gt;off2 = shmp-&gt;off1 + strlen("Problem") + 1;</code> and copy <code>"Hello World"</code> there. In the user process, print <code>(char *)shmp + shmp-&gt;off1</code> and <code>(char *)shmp + shmp-&gt;off2</code> (first verifying both offsets are less than <code>sizeof(shareddata)</code>) and call <code>shm_unlink()</code> afterward.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 12a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 12c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

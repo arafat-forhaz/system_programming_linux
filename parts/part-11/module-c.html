@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>11c: Process Termination, atexit() &amp; Executing Programs &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Normal vs. abnormal process termination, exit() vs. _exit(), LIFO cleanup handlers with atexit(), orphan adoption by init, and replacing the process image with execve() and the six exec() library wrappers."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-11-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 11 &middot; 11c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 11 &middot; Module 11c</p>
+        <h1>Process Termination, <code>atexit()</code> &amp; Executing Programs</h1>
+        <p>
+          Closing out a process cleanly and swapping in a brand-new binary: normal versus abnormal termination, <code>exit()</code> against <code>_exit()</code>, LIFO <code>atexit()</code> handlers, orphan adoption, <code>execve()</code>, and the six <code>exec()</code> wrappers.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 11 modules">
+          <a href="module-a.html" data-module-id="part-11-a">11a</a>
+          <a href="module-b.html" data-module-id="part-11-b">11b</a>
+          <a href="module-c.html" class="active" data-module-id="part-11-c">11c</a>
+          <a href="module-d.html" data-module-id="part-11-d">11d</a>
+          <a href="module-e.html" data-module-id="part-11-e">11e</a>
+          <a href="module-f.html" data-module-id="part-11-f">11f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Calling <code>exit()</code> runs user-space cleanup before asking the kernel to dismantle the process via <code>_exit()</code>, whereas calling <code>execve()</code> preserves the kernel process container—keeping its PID, open file descriptors, and working directory—while completely replacing the code and data inside it.
+        </p>
+      </div>
+
+      <h2>Normal vs. Abnormal Termination &amp; <code>exit()</code></h2>
+      <p>
+        A process ends <strong>normally</strong> when it calls <code>exit(status)</code>, invokes the raw <code>_exit(status)</code> system call, or executes an integer <code>return</code> from <code>main()</code>. It terminates <strong>abnormally</strong> when it calls <code>abort()</code> or dies from an uncaught signal such as <code>SIGKILL</code> or <code>SIGSEGV</code>.
+      </p>
+      <p>
+        Although <code>_exit()</code> immediately hands control to the kernel, the C library's <code>exit()</code> executes three ordered steps:
+      </p>
+      <ol>
+        <li>Invoke every function registered via <code>atexit()</code> in <strong>reverse (LIFO) order</strong> of registration.</li>
+        <li>Flush and close all open Standard I/O <code>FILE *</code> streams.</li>
+        <li>Call the kernel's <code>_exit(status)</code> system call.</li>
+      </ol>
+      <p>
+        Inside the kernel, <code>_exit()</code> closes every remaining open file descriptor, releases all process memory, reparents any surviving children (<strong>orphans</strong>) to <code>init</code> (PID 1), stores the low-order 8 bits of <code>status</code> as the exit status, and normally sends <code>SIGCHLD</code> to the parent.
+      </p>
+
+      <h2>Registering Exit Handlers with <code>atexit()</code></h2>
+      <p>
+        Large programs with many failure paths use <code>atexit()</code> (<code>&lt;stdlib.h&gt;</code>) to guarantee cleanup actions—like flushing a log or unlocking a state file—without repeating calls before every <code>exit()</code>. Pass a <code>void fn(void)</code> pointer; <code>atexit()</code> returns <code>0</code> on success, and <code>sysconf(_SC_ATEXIT_MAX)</code> reports the system limit:
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+
+static void lockingup(void) { printf("Locking up. Goodbye.\n"); }
+static void sweeper(void)   { printf("Sweeping the floor.\n"); }
+
+int main(void)
+{
+    if (atexit(lockingup) != 0 || atexit(sweeper) != 0) {
+        fprintf(stderr, "Failed to register exit handler\n");
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS; /* Prints sweeper first, then lockingup */
+}</code></pre>
+
+      <p>
+        Remember two interactions with process control: a child created by <code>fork()</code> <em>inherits</em> the parent's registered <code>atexit()</code> list, whereas calling <code>_exit()</code> directly skips both <code>atexit()</code> handlers and <code>stdio</code> flushing—making <code>_exit()</code> essential in a child branch when <code>execve()</code> fails so the child does not double-flush parent streams.
+      </p>
+
+      <h2>Replacing the Program Image with <code>execve()</code></h2>
+      <p>
+        By itself, <code>fork()</code> only clones the current program. To run a different program, the child calls <code>execve(pathname, argv, envp)</code>, which loads either an ELF binary executable or a script beginning with <code>#! interpreter [optional-arg]</code>:
+      </p>
+
+      <pre><code>#include &lt;unistd.h&gt;
+
+int execve(const char *pathname, char *const argv[], char *const envp[]);</code></pre>
+
+      <p>
+        Notice that <code>execve()</code> expects a relative or absolute <code>pathname</code> (it never searches <code>PATH</code>) plus two <code>NULL</code>-terminated string arrays (vectors)—<code>argv[]</code> with the executable's base name in <code>argv[0]</code>, and <code>envp[]</code> containing <code>key=value</code> strings exposed to the new program via <code>extern char **environ</code>.
+      </p>
+      <p>
+        If <code>execve()</code> succeeds, it <strong>never returns</strong>: the old text, stack, heap, data, and BSS are discarded and replaced. It returns <code>-1</code> (setting <code>errno</code>) only on failure. Because the same kernel process continues running, key attributes behave differently across the boundary:
+      </p>
+      <ul>
+        <li><strong>Preserved:</strong> PID, PPID, PGID, SID, controlling terminal, current working directory, <code>umask</code>, signal mask, pending signals, remaining alarm clock time, interval timers, and open file descriptors (unless marked <code>FD_CLOEXEC</code>).</li>
+        <li><strong>Reset or discarded:</strong> Caught signal dispositions reset to <code>SIG_DFL</code>, open directory streams close, POSIX timers (<code>timer_create()</code>) are deleted, <code>atexit()</code> handlers disappear, and the locale resets to <code>"C"</code>.</li>
+      </ul>
+
+      <h2>The Six <code>exec()</code> Library Wrappers</h2>
+      <p>
+        Layered atop <code>execve()</code>, <code>&lt;unistd.h&gt;</code> provides six convenience wrappers whose names encode their parameter style: <code>l</code> (variadic list ending in <code>(char *)NULL</code>) vs. <code>v</code> (<code>argv[]</code> vector), <code>p</code> (searches <code>PATH</code> when the filename has no <code>/</code>), and <code>e</code> (custom <code>envp[]</code> instead of inheriting caller <code>environ</code>):
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Function</th>
+            <th>First Argument</th>
+            <th>Arguments Form</th>
+            <th>Environment Source</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>execl()</code></td>
+            <td>Pathname</td>
+            <td>Variadic list</td>
+            <td>Caller's <code>environ</code></td>
+          </tr>
+          <tr>
+            <td><code>execlp()</code></td>
+            <td>Filename (uses <code>PATH</code>)</td>
+            <td>Variadic list</td>
+            <td>Caller's <code>environ</code></td>
+          </tr>
+          <tr>
+            <td><code>execle()</code></td>
+            <td>Pathname</td>
+            <td>Variadic list</td>
+            <td>Explicit <code>envp[]</code></td>
+          </tr>
+          <tr>
+            <td><code>execv()</code></td>
+            <td>Pathname</td>
+            <td>Vector <code>argv[]</code></td>
+            <td>Caller's <code>environ</code></td>
+          </tr>
+          <tr>
+            <td><code>execvp()</code></td>
+            <td>Filename (uses <code>PATH</code>)</td>
+            <td>Vector <code>argv[]</code></td>
+            <td>Caller's <code>environ</code></td>
+          </tr>
+          <tr>
+            <td><code>execvpe()</code></td>
+            <td>Filename (uses <code>PATH</code>)</td>
+            <td>Vector <code>argv[]</code></td>
+            <td>Explicit <code>envp[]</code> (<code>_GNU_SOURCE</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        List functions (<code>execl</code>, <code>execlp</code>, <code>execle</code>) are handy when the argument count is fixed at compile time, whereas vector functions (<code>execv</code>, <code>execvp</code>, <code>execvpe</code>) are required whenever a shell or launcher forwards an arbitrary number of user arguments.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          When passing a user-supplied path like <code>/opt/print_args_env</code> to <code>execve()</code> or <code>execl()</code>, keep the full path as the first argument while stripping directory prefixes for <code>argv[0]</code> via <code>strrchr(path, '/')</code> or <code>basename()</code>. Remember also that GNU <code>execvpe()</code> requires <code>#define _GNU_SOURCE</code> before any header includes.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.5</span>
+        <h3>Tracing <code>atexit()</code> Across <code>fork()</code>, <code>_exit()</code>, and <code>execve()</code></h3>
+        <p>
+          Write a small test program that registers an <code>atexit()</code> cleanup handler in <code>main()</code>, writes a prompt without a trailing newline, and forks two children: Child A calls <code>exit(0)</code> directly, while Child B calls <code>execve("/bin/true", ...)</code> (or falls back to <code>_exit(1)</code> if <code>execve</code> fails). Observe how many times the cleanup handler and buffered prompt appear.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Without flushing <code>stdout</code> before <code>fork()</code>, Child A inherits both the buffered prompt and the parent's registered <code>atexit()</code> handler—so Child A prints the buffered line and executes the cleanup handler on <code>exit(0)</code>. Child B replaces its entire address space inside <code>execve()</code>, wiping out both the inherited <code>atexit()</code> function pointers and any unflushed <code>stdio</code> buffers (and if <code>execve()</code> fails, calling <code>_exit(1)</code> ensures it still avoids running the parent's cleanup handlers twice).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.6</span>
+        <h3>Building a Command Runner with <code>execvp()</code> and <code>execvpe()</code></h3>
+        <p>
+          Implement a launcher <code>run_with_env.c</code> that accepts a command name and an arbitrary number of arguments (<code>./run_with_env cmd [args...]</code>), strips any leading path from <code>argv[1]</code> when constructing the child's <code>argv[0]</code>, and executes it using a custom minimal environment containing only <code>PATH=/usr/bin:/bin</code> and <code>CHAPTER=Process_Creation</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define <code>#define _GNU_SOURCE</code> at line 1 so <code>execvpe()</code> is declared in <code>&lt;unistd.h&gt;</code>. Save the original command string <code>const char *cmd = argv[1];</code> before replacing <code>argv[1]</code> with <code>p ? p + 1 : argv[1]</code> (where <code>p = strrchr(argv[1], '/')</code>). Pass <code>cmd</code> as the first argument, <code>argv + 1</code> as the vector, and your <code>NULL</code>-terminated <code>new_env[]</code> array as the third argument to <code>execvpe()</code>. Test it against a small helper like <code>print_args_env</code> or <code>/usr/bin/env</code> to confirm only your two environment variables appear.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 11b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 11d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

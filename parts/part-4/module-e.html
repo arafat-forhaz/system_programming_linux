@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>4e: Measuring I/O Performance, Syscall Overhead &amp; Buffer Sizing &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Profiling real, user, and sys time with /usr/bin/time, understanding syscall overhead versus library calls, avoiding kernel buffer-cache bias in benchmarks, and analyzing the diminishing returns of large I/O buffers."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-4-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 4 &middot; 4e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 4 &middot; Module 4e</p>
+        <h1>Measuring I/O Performance, Syscall Overhead &amp; Buffer Sizing</h1>
+        <p>
+          Breaking down <code>real</code>, <code>user</code>, and <code>sys</code> times with <code>/usr/bin/time</code>, isolating system-call trap overhead, accounting for the kernel buffer cache, and choosing optimal transfer buffer sizes.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 4 modules">
+          <a href="module-a.html" data-module-id="part-4-a">4a</a>
+          <a href="module-b.html" data-module-id="part-4-b">4b</a>
+          <a href="module-c.html" data-module-id="part-4-c">4c</a>
+          <a href="module-d.html" data-module-id="part-4-d">4d</a>
+          <a href="module-e.html" class="active" data-module-id="part-4-e">4e</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Correctness comes first, but I/O performance depends heavily on how many times your program crosses the user/kernel boundary. Copying 4 MB one byte at a time triggers 8 million syscall traps; increasing the buffer size slashes system time dramatically until memory-copy bandwidth—not syscall overhead—becomes the bottleneck.
+        </p>
+      </div>
+
+      <h2>Measuring Execution Time: <code>/usr/bin/time</code></h2>
+      <p>
+        Shells like <code>bash</code> supply a limited builtin <code>time</code> keyword, so invoke <code>/usr/bin/time -p command</code> explicitly to get standard POSIX metrics (written to <code>stderr</code>) or use <code>-f "\t%e \t%U \t%S"</code> with <code>-o</code>/<code>-a</code> to log tabular benchmark rows:
+      </p>
+      <ul>
+        <li><strong><code>real</code> (elapsed wall time):</strong> Total seconds from process start until exit.</li>
+        <li><strong><code>user</code> (user CPU time):</strong> CPU seconds spent executing your program's user-mode code.</li>
+        <li><strong><code>sys</code> (system CPU time):</strong> CPU seconds spent inside the kernel on your process's behalf.</li>
+      </ul>
+      <p>
+        Notice that <code>real</code> is usually much larger than <code>user + sys</code>: whenever a process waits for slow disk I/O (becoming <em>blocked</em> off the CPU) or sits in the CPU run queue behind other processes, wall clock keeps ticking while CPU counters pause. Across 60 MB to 480 MB copies using <code>spl_cp1</code>, <code>sys</code> and <code>real</code> grow linearly with file size while <code>user</code> stays tiny because almost all work happens inside the kernel.
+      </p>
+
+      <h2>The Cost of System Call Traps</h2>
+      <p>
+        Every system call copies arguments across the user/kernel boundary, traps into privileged mode, dispatches inside the kernel, and switches back. Timing 100 million calls to a tiny syscall like <code>uname()</code> takes roughly <strong>42.25 seconds</strong> on a typical Linux host, whereas 100 million calls to user-space <code>rand()</code> complete in <strong>1.47 seconds</strong>—nearly a 30&times; gap attributable directly to syscall trap overhead.
+      </p>
+
+      <h2>The Kernel Buffer Cache &amp; Benchmarking Pitfalls</h2>
+      <p>
+        When you call <code>read()</code> on a disk file, the kernel fetches disk blocks into its in-memory <strong>buffer cache</strong> (system buffering) before copying bytes into your buffer; on <code>write()</code>, it copies into the buffer cache and returns immediately, flushing to disk asynchronously later.
+      </p>
+      <p>
+        Because repeated runs on the same file serve data straight out of warm RAM instead of physical disk, rigorous I/O benchmarks must clear the cache between iterations (for example by unmounting and remounting an isolated test filesystem in a script).
+      </p>
+
+      <h2>Buffer Size vs. Running Time: Diminishing Returns</h2>
+      <p>
+        Varying the transfer buffer size in <code>spl_cp2</code> from 1 byte up to 64 KiB on a fixed file demonstrates the tradeoff between syscall count and memory transfer cost:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Buffer Size (Bytes)</th>
+            <th>Real Time (s)</th>
+            <th>User Time (s)</th>
+            <th>System Time (s)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>1</code></td>
+            <td>214.242</td>
+            <td>58.556</td>
+            <td>155.608</td>
+          </tr>
+          <tr>
+            <td><code>64</code></td>
+            <td>3.986</td>
+            <td>0.920</td>
+            <td>2.562</td>
+          </tr>
+          <tr>
+            <td><code>512</code></td>
+            <td>1.010</td>
+            <td>0.110</td>
+            <td>0.396</td>
+          </tr>
+          <tr>
+            <td><code>4,096</code></td>
+            <td>0.640</td>
+            <td>0.012</td>
+            <td>0.134</td>
+          </tr>
+          <tr>
+            <td><code>16,384</code></td>
+            <td>0.642</td>
+            <td>0.000</td>
+            <td>0.108</td>
+          </tr>
+          <tr>
+            <td><code>65,536</code></td>
+            <td>0.608</td>
+            <td>0.000</td>
+            <td>0.108</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        For tiny buffers, doubling buffer size cuts system time roughly in half because it halves the number of <code>read()</code>/<code>write()</code> calls. Beyond <code>4,096</code> bytes, however, gains flatten out—because regardless of buffer size, the kernel still has to copy the exact same total byte count between its buffer cache and process memory. Conversely, buffers larger than the file itself waste memory allocations.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          In modern GNU Coreutils (9.6+), <code>cp</code> picks an I/O block size dynamically via <code>io_blksize()</code>, defaulting to <strong>128 KiB (2<sup>17</sup> bytes)</strong> for ordinary files—far larger than 4 KiB to amortize modern high-throughput NVMe and network-filesystem round trips.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.9</span>
+        <h3>Adding Configurable Buffer Sizes to <code>spl_cp2</code></h3>
+        <p>
+          Rewrite <code>spl_cp1.c</code> as <code>spl_cp2.c</code> so the user can pass an optional <code>-B bufsize</code> flag via <code>getopt()</code> (defaulting to <code>4096</code> when omitted), validate <code>bufsize</code> as a strictly positive integer using <code>get_int()</code> (with <code>POS_ONLY | PURE</code>), and allocate the transfer buffer dynamically with <code>malloc()</code> and <code>free()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Use <code>getopt(argc, argv, ":B:h")</code> with <code>opterr = 0</code>. On <code>'B'</code>, parse <code>optarg</code> with <code>get_int(optarg, POS_ONLY | PURE, &amp;bufsize, msg)</code> so non-positive or malformed sizes fail cleanly. After the <code>getopt()</code> loop, verify <code>argc - optind == 2</code> (source at <code>argv[optind]</code>, target at <code>argv[optind + 1]</code>), allocate <code>char *buffer = malloc((size_t)bufsize);</code>, and <code>free(buffer);</code> before exiting.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.10</span>
+        <h3>Profiling Buffer Size Curves on Your Own Machine</h3>
+        <p>
+          Create a 32 MB test file using <code>dd if=/dev/urandom of=/tmp/test32m bs=1M count=32</code>, then run a bash loop invoking <code>/usr/bin/time -f "%e\t%U\t%S" ./spl_cp2 -B "$sz" /tmp/test32m /tmp/test32m.out</code> across <code>sz</code> in <code>64 512 4096 16384 131072</code>. Why does <code>sys</code> time drop sharply from <code>64</code> to <code>4096</code> and level off toward <code>131072</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            At <code>64</code> bytes, copying 32 MiB demands ~524,288 <code>read()</code> calls plus ~524,288 <code>write()</code> calls—over a million kernel crossings. At <code>4096</code> bytes, that drops 64&times; to ~16,384 syscalls total, so trap overhead becomes negligible compared to copying 32 MiB through RAM and flushing via <code>fsync()</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 4d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-5/module-a.html" data-next-link>Next: 5a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

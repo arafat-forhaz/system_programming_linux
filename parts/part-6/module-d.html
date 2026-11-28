@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>6d: File Mode Bits, Special Permissions &amp; Reading statx() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Decoding the 16-bit st_mode layout, S_IS* predicates, how setgid enables /usr/bin/write and the sticky bit protects /var/tmp, why struct stat lacks birth time, and calling Linux-specific statx() and readlink()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-6-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 6 &middot; 6d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 6 &middot; Module 6d</p>
+        <h1>File Mode Bits, Special Permissions &amp; Reading <code>statx()</code></h1>
+        <p>
+          Unpacking the 16-bit <code>st_mode</code> field, understanding how <code>setgid</code> and the sticky bit change executable and directory behavior, seeing where POSIX <code>lstat()</code> falls short on creation timestamps, and mastering Linux's <code>statx()</code> and <code>readlink()</code> syscalls.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 6 modules">
+          <a href="module-a.html" data-module-id="part-6-a">6a</a>
+          <a href="module-b.html" data-module-id="part-6-b">6b</a>
+          <a href="module-c.html" data-module-id="part-6-c">6c</a>
+          <a href="module-d.html" class="active" data-module-id="part-6-d">6d</a>
+          <a href="module-e.html" data-module-id="part-6-e">6e</a>
+          <a href="module-f.html" data-module-id="part-6-f">6f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Every file's identity and access policy fits inside a single 16-bit integer: four top bits classify the file type, three middle bits modify execution or deletion rules, and nine low bits control <code>rwx</code> access. Yet when GNU <code>stat</code> displays a file's <strong>Birth</strong> timestamp, classic <code>struct stat</code> cannot supply it—forcing a jump to the modern Linux-only <code>statx()</code> interface.
+        </p>
+      </div>
+
+      <h2>Decoding the 16-Bit <code>st_mode</code> Layout</h2>
+      <p>
+        POSIX.1-2024 specifies every bit of <code>st_mode</code> (defined via masks in <code>&lt;sys/stat.h&gt;</code> and documented in <code>inode(7)</code>). The top 4 bits hold the mutually exclusive <em>file type</em> code, while the low 12 bits form the <em>file mode</em>: 3 <em>special bits</em> (<code>u</code>/<code>g</code>/<code>t</code>) followed by 9 <em>permission bits</em> grouped for User, Group, and Others.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Bit Range</th>
+            <th>Octal Mask</th>
+            <th>Macros &amp; Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Bits 15&ndash;12 (File Type)</td>
+            <td><code>0170000</code> (<code>S_IFMT</code>)</td>
+            <td><code>S_IFSOCK</code> (<code>0140000</code>), <code>S_IFLNK</code> (<code>0120000</code>), <code>S_IFREG</code> (<code>0100000</code>), <code>S_IFBLK</code> (<code>0060000</code>), <code>S_IFDIR</code> (<code>0040000</code>), <code>S_IFCHR</code> (<code>0020000</code>), <code>S_IFIFO</code> (<code>0010000</code>)</td>
+          </tr>
+          <tr>
+            <td>Bits 11&ndash;9 (Special)</td>
+            <td><code>0007000</code></td>
+            <td><code>S_ISUID</code> (<code>0004000</code>), <code>S_ISGID</code> (<code>0002000</code>), <code>S_ISVTX</code> (<code>0001000</code>)</td>
+          </tr>
+          <tr>
+            <td>Bits 8&ndash;6 (User)</td>
+            <td><code>0000700</code> (<code>S_IRWXU</code>)</td>
+            <td><code>S_IRUSR</code> (<code>0400</code>), <code>S_IWUSR</code> (<code>0200</code>), <code>S_IXUSR</code> (<code>0100</code>)</td>
+          </tr>
+          <tr>
+            <td>Bits 5&ndash;3 (Group)</td>
+            <td><code>0000070</code> (<code>S_IRWXG</code>)</td>
+            <td><code>S_IRGRP</code> (<code>0040</code>), <code>S_IWGRP</code> (<code>0020</code>), <code>S_IXGRP</code> (<code>0010</code>)</td>
+          </tr>
+          <tr>
+            <td>Bits 2&ndash;0 (Others)</td>
+            <td><code>0000007</code> (<code>S_IRWXO</code>)</td>
+            <td><code>S_IROTH</code> (<code>0004</code>), <code>S_IWOTH</code> (<code>0002</code>), <code>S_IXOTH</code> (<code>0001</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Because bitwise <code>&amp;</code> has lower C operator precedence than <code>==</code>, testing raw masks always requires parentheses: <code>(sb.st_mode &amp; S_IFMT) == S_IFDIR</code>. In practice, POSIX provides cleaner predicate macros that apply that mask automatically: <code>S_ISREG(m)</code>, <code>S_ISDIR(m)</code>, <code>S_ISCHR(m)</code>, <code>S_ISBLK(m)</code>, <code>S_ISFIFO(m)</code>, <code>S_ISLNK(m)</code>, and <code>S_ISSOCK(m)</code>.
+      </p>
+
+      <h2>Special Permissions: <code>setgid</code> and the Sticky Bit</h2>
+      <p>
+        Just as processes carry real, effective, and saved user IDs (Module 4a), they maintain parallel real, effective, and saved group IDs. When an executable carries <code>S_ISGID</code> (<code>setgid</code>), running it sets the process's <strong>effective group ID</strong> to the file's group—displayed with <code>s</code> in the group execute slot (<code>-rwxr-sr-x</code>).
+      </p>
+      <p>
+        A classic example is <code>/usr/bin/write</code>, owned by group <code>tty</code> with mode <code>-rwxr-sr-x</code>. Pseudoterminals under <code>/dev/pts/*</code> also belong to group <code>tty</code> and toggle group write permission via <code>mesg y</code> or <code>mesg n</code>, so <code>write</code> can send messages only to terminals whose owners have opted in. On a <em>directory</em>, <code>setgid</code> causes newly created files inside to inherit the directory's group ID rather than the creator's primary group.
+      </p>
+      <p>
+        The <strong>sticky bit</strong> (<code>S_ISVTX</code>, originally the <em>save-text-image</em> bit that pinned shared binaries in Unix's swap partition) now protects shared directories such as <code>/var/tmp</code> (<code>drwxrwxrwt</code>). Even when a directory grants write access to everyone, the sticky bit ensures only a file's owner, the directory's owner, or <code>root</code> can unlink or rename an entry inside it.
+      </p>
+
+      <h2>Inspecting <code>lstat()</code> Output &amp; Discovering the Birth-Time Gap</h2>
+      <p>
+        The <code>stat(2)</code> man page includes a complete <code>EXAMPLES</code> program calling <code>lstat()</code>. It splits <code>sb.st_dev</code> using <code>major()</code> and <code>minor()</code> from <code>&lt;sys/sysmacros.h&gt;</code>, formats integers portably by casting to <code>uintmax_t</code>/<code>intmax_t</code> with <code>%jx</code>/<code>%ju</code>/<code>%jd</code>, and switches on <code>sb.st_mode &amp; S_IFMT</code>.
+      </p>
+      <p>
+        Running that example on a symbolic link (<code>ln -s /var/log/lastlog ./ll</code>) reveals two key behaviors: <code>lstat()</code> reports the link's own inode, byte length (16 bytes for the target string), zero data blocks, and mode <code>0120777</code> (POSIX attaches no meaning to symlink permission bits). Just as importantly, comparing against <code>stat ll</code> and <code>stat -L ll</code> shows a missing field: <code>struct stat</code> has no file creation (<strong>Birth</strong>) timestamp, even though Ext4 stores <code>i_crtime</code> in its on-disk inode!
+      </p>
+
+      <h2>Calling <code>statx()</code> and Kernel Fixed-Width Types</h2>
+      <p>
+        Introduced in Linux 4.11 (2017) and documented in <code>statx(2)</code>, <code>statx()</code> returns an extended <code>struct statx</code> containing <code>stx_btime</code> alongside nanosecond access, change, and modification timestamps. Because <code>statx()</code> is Linux-specific, glibc (&ge; 2.28) exposes it only when <code>#define _GNU_SOURCE</code> precedes <code>&lt;sys/stat.h&gt;</code> and <code>&lt;fcntl.h&gt;</code> (older glibc requires <code>&lt;linux/stat.h&gt;</code> and <code>&lt;linux/fcntl.h&gt;</code>).
+      </p>
+
+      <pre><code>#define _GNU_SOURCE
+#include &lt;sys/stat.h&gt;
+#include &lt;fcntl.h&gt;
+
+int statx(int dirfd, const char *pathname, int flags,
+          unsigned int mask, struct statx *statxbuf);</code></pre>
+
+      <p>
+        Instead of POSIX types like <code>uid_t</code>, <code>struct statx</code> uses double-underscore kernel types such as <code>__u16</code>, <code>__u32</code>, <code>__u64</code>, and <code>__s64</code>. Searching <code>/usr/include</code> (<code>grep -R '__u64' /usr/include</code>) traces them to <code>&lt;asm-generic/int-ll64.h&gt;</code> or <code>int-l64.h</code>, guaranteeing exact bit widths and signedness across architectures; casting <code>__u32</code> to <code>unsigned long</code> (<code>%lu</code>) and <code>__u64</code> to <code>unsigned long long</code> (<code>%llu</code>) formats them safely.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>statx()</code> Argument</th>
+            <th>How Target &amp; Scope Are Controlled</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>dirfd</code> + <code>pathname</code></td>
+            <td>Supports four modes: (1) absolute path (<code>dirfd</code> ignored), (2) <code>AT_FDCWD</code> + relative path (relative to CWD), (3) open directory <code>dirfd</code> + relative path, or (4) open file <code>fd</code> with <code>""</code> and <code>AT_EMPTY_PATH</code>.</td>
+          </tr>
+          <tr>
+            <td><code>flags</code></td>
+            <td>Bitwise OR of modifiers: pass <code>AT_SYMLINK_NOFOLLOW</code> to inspect a symlink itself (like <code>lstat</code>), or <code>0</code> to dereference it (like <code>stat</code>).</td>
+          </tr>
+          <tr>
+            <td><code>mask</code> vs. <code>stx_mask</code></td>
+            <td>Pass <code>STATX_BASIC_STATS | STATX_BTIME</code> (or <code>STATX_ALL</code>) to request fields, then check <code>statxbuf.stx_mask &amp; STATX_*</code> afterward—the kernel may omit unsupported fields or supply unrequested ones. (Note: <code>stx_blksize</code> has no mask bit.)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Reading Symlink Targets Safely with <code>readlink()</code></h2>
+      <p>
+        While <code>statx()</code> with <code>AT_SYMLINK_NOFOLLOW</code> tells you <code>S_ISLNK(stx.stx_mode)</code> is true, it does not return the target pathname needed to print <code>File: ll -&gt; /var/log/lastlog</code>. For that, <code>&lt;unistd.h&gt;</code> provides <code>ssize_t readlink(const char *pathname, char *buf, size_t bufsiz)</code>.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <code>readlink()</code> deliberately does <strong>not</strong> append a terminating <code>'\0'</code> byte to <code>buf</code>! Always pass <code>sizeof(target) - 1</code> as <code>bufsiz</code> so that writing <code>target[nbytes] = '\0';</code> never overflows the buffer when the target string fills the capacity.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.8</span>
+        <h3>Observing <code>setgid</code>, the Sticky Bit &amp; Symlinks on Live Files</h3>
+        <p>
+          Run <code>ls -l /usr/bin/write</code>, <code>ls -l /dev/pts</code>, and <code>ls -ld /var/tmp</code> to inspect special permission bits in action, then compile the <code>stat(2)</code> man page's <code>lstat</code> example and run it against both a regular file and a symlink (<code>ln -s /var/log/lastlog ./ll</code>). Verify why <code>lstat()</code> shows mode <code>120777</code> and lacks creation time.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Notice <code>s</code> in the group field of <code>/usr/bin/write</code> (effective GID becomes <code>tty</code>) and <code>t</code> in the others field of <code>/var/tmp</code> (only owner/dir-owner/root can unlink files). In the compiled <code>lstat</code> program, compare <code>sb.st_size</code> on <code>ll</code> (the byte length of the target path string <code>"/var/log/lastlog"</code>, 16 bytes) and <code>sb.st_blocks</code> (<code>0</code>, stored inline as a fast symlink) against running <code>stat -L ll</code>, which additionally prints <code>Birth:</code> via <code>statx()</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.9</span>
+        <h3>Comparing Timestamps with <code>newer()</code> &amp; <code>statx()</code> (Chapter Ex 4)</h3>
+        <p>
+          Write <code>int newer(const char *pathname1, const char *pathname2);</code> returning <code>1</code> if <code>pathname1</code> was modified at the same nanosecond as or more recently than <code>pathname2</code>, <code>0</code> if older, and <code>-1</code> on error, reporting on symbolic links themselves rather than their targets. Build a CLI wrapper that prints the newer pathname, then extend it with <code>getopt()</code> options <code>-a</code> (access), <code>-b</code> (birth), <code>-c</code> (status change), and <code>-m</code> (default modification).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            To support birth time (<code>-b</code>), query both paths with <code>statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &amp;stx)</code>. Store a global or helper selector (<code>enum ts_kind { TS_ATIME, TS_BTIME, TS_CTIME, TS_MTIME }</code>) controlled by <code>getopt(argc, argv, "abcm")</code> (remembering <code>int ch;</code>). Verify the corresponding <code>stx_mask</code> bit (e.g., <code>STATX_BTIME</code>) is set on both files before comparing; if <code>ts1.tv_sec != ts2.tv_sec</code> compare seconds, otherwise compare <code>ts1.tv_nsec &gt;= ts2.tv_nsec</code>!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 6c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 6e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>5b: Login Accounting Databases, paths.h &amp; Header Search &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Discovering Linux login accounting utilities with apropos, using portable macros in paths.h, understanding why /var/log/lastlog is sparse, tracing header include paths with cpp -v, and reading struct lastlog portably."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-5-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 5 &middot; 5b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 5 &middot; Module 5b</p>
+        <h1>Login Accounting Databases, <code>paths.h</code> &amp; Header Search</h1>
+        <p>
+          How Linux tracks every user login in world-readable binary files, why <code>/var/log/lastlog</code> is sparse by design, how <code>&lt;paths.h&gt;</code> keeps file locations portable, and how the C preprocessor locates nested system headers.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 5 modules">
+          <a href="module-a.html" data-module-id="part-5-a">5a</a>
+          <a href="module-b.html" class="active" data-module-id="part-5-b">5b</a>
+          <a href="module-c.html" data-module-id="part-5-c">5c</a>
+          <a href="module-d.html" data-module-id="part-5-d">5d</a>
+          <a href="module-e.html" data-module-id="part-5-e">5e</a>
+          <a href="module-f.html" data-module-id="part-5-f">5f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Unix systems maintain login logs in world-readable binary files so any user can check who is logged in or when an account was last used. Rather than storing a user ID inside each record, <code>/var/log/lastlog</code> treats the entire file as an array indexed by <code>uid</code>—making <code>lseek(fd, uid * sizeof(struct lastlog), SEEK_SET)</code> an instant O(1) lookup, at the cost of huge sparse holes whenever UIDs jump.
+        </p>
+      </div>
+
+      <h2>Discovering Login Commands &amp; Portable Paths</h2>
+      <p>
+        Searching manual sections 1 (user commands) and 8 (system administration commands) with <code>apropos -s1,8 -a log last</code> surfaces the core login-history utilities:
+      </p>
+
+      <pre><code>$ apropos -s1,8 -a log last
+last (1)             - show a listing of last logged in users
+lastb (1)            - show a listing of last logged in users
+lastlog (8)          - reports the most recent login of all users or of a given user</code></pre>
+
+      <p>
+        <code>last</code> reads backward through <code>wtmp</code> to list login/logout history, <code>lastb</code> reports failed attempts (requiring root privilege), and <code>lastlog</code> prints each account's most recent login using locale-sensitive timestamps (honoring <code>LC_TIME</code>).
+      </p>
+      <p>
+        Because Unix distributions do not always place log files in identical directories, avoid hardcoding paths like <code>"/var/log/lastlog"</code>. Instead, include <code>&lt;paths.h&gt;</code> and reference its system macros:
+      </p>
+
+      <pre><code>#include &lt;paths.h&gt;
+
+/* Typical definitions in /usr/include/paths.h */
+#define _PATH_LASTLOG "/var/log/lastlog"
+#define _PATH_WTMP    "/var/log/wtmp"
+#define _PATH_MAN     "/usr/share/man"</code></pre>
+
+      <h2>Why the <code>lastlog</code> File Is Sparse</h2>
+      <p>
+        Examining <code>lastlog(8)</code> reveals a telling caveat: large gaps in user IDs (for instance, no users between UID <code>170</code> and <code>800</code>) cause the system command to pause with no output as it scans empty records, and high UIDs make the file appear enormous even when almost nobody has logged in.
+      </p>
+      <p>
+        That behavior proves the file layout: <code>lastlog</code> is an array of fixed-size <code>struct lastlog</code> records indexed directly by UID. User <code>m</code>'s record lives at byte offset <code>m &times; sizeof(struct lastlog)</code>; accounts that never logged in leave untouched file holes (zeroed bytes) occupying zero disk blocks.
+      </p>
+
+      <h2>Tracing System Headers with <code>cpp -v</code></h2>
+      <p>
+        Since there is no <code>lastlog(5)</code> man page, we inspect <code>/usr/include/lastlog.h</code>, which delegates the struct definition to <code>&lt;bits/utmp.h&gt;</code> via <code>#include &lt;utmp.h&gt;</code>. When multiple files share a header name across <code>/usr/include</code> subdirectories, ask the C preprocessor <code>cpp</code> for its exact search order:
+      </p>
+
+      <pre><code>$ cpp -v /dev/null -o /dev/null
+--snip--
+#include &lt;...&gt; search starts here:
+ /usr/lib/gcc/x86_64-linux-gnu/11/include
+ /usr/local/include
+ /usr/include/x86_64-linux-gnu
+ /usr/include
+End of search list.</code></pre>
+
+      <p>
+        Scanning those directories in order locates <code>/usr/include/x86_64-linux-gnu/bits/utmp.h</code>. Never <code>#include &lt;bits/utmp.h&gt;</code> directly—that internal header triggers an explicit <code>#error</code> unless included through <code>&lt;utmp.h&gt;</code> or <code>&lt;lastlog.h&gt;</code>.
+      </p>
+
+      <h2>Inside <code>struct lastlog</code> &amp; 32/64-Bit Compatibility</h2>
+      <p>
+        Inside <code>bits/utmp.h</code>, each entry has three members: the login timestamp, terminal line name, and remote hostname:
+      </p>
+
+      <pre><code>#define UT_LINESIZE 32
+#define UT_NAMESIZE 32
+#define UT_HOSTSIZE 256
+
+struct lastlog {
+#if __WORDSIZE_TIME64_COMPAT32
+    int32_t ll_time;
+#else
+    __time_t ll_time;
+#endif
+    char ll_line[UT_LINESIZE];
+    char ll_host[UT_HOSTSIZE];
+};</code></pre>
+
+      <p>
+        Notice that <code>struct lastlog</code> contains neither a UID nor a username—the UID is implicit from the record's byte offset. Meanwhile, <code>&lt;bits/wordsize.h&gt;</code> sets <code>__WORDSIZE_TIME64_COMPAT32</code> to <code>1</code> on architectures like <code>x86_64</code> that also execute 32-bit binaries, forcing <code>ll_time</code> to be a fixed 4-byte <code>int32_t</code> so 32-bit and 64-bit programs share the exact same binary file format.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Always measure the record width with <code>sizeof(struct lastlog)</code> rather than summing field sizes manually, and never cast <code>(time_t *)&amp;ll_entry.ll_time</code>! On 64-bit Linux, <code>time_t</code> is 8 bytes while <code>ll_time</code> is 4 bytes—pointer casting causes <code>localtime()</code> to read 4 garbage bytes from <code>ll_line</code>. Copy <code>ll_time</code> into a real <code>time_t</code> variable when <code>__WORDSIZE_TIME64_COMPAT32</code> is enabled.
+        </p>
+      </div>
+
+      <p>
+        Reading a complete struct from disk simply passes the struct address and <code>sizeof(struct lastlog)</code> to <code>read()</code>, checking for both errors (<code>&lt; 0</code>) and truncated reads:
+      </p>
+
+      <pre><code>struct lastlog ll_record;
+size_t ll_size = sizeof(struct lastlog);
+ssize_t nread;
+
+errno = 0;
+nread = read(fd, &amp;ll_record, ll_size);
+if (nread == -1) {
+    /* Handle syscall error via errno */
+} else if ((size_t)nread != ll_size) {
+    /* Handle EOF or incomplete struct read */
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.3</span>
+        <h3>Tracing Preprocessor Search Paths &amp; Locating <code>bits/utmp.h</code></h3>
+        <p>
+          Run <code>cpp -v /dev/null -o /dev/null</code> on your Linux machine and trace the directories listed under <code>#include &lt;...&gt; search starts here:</code>. Locate the active <code>bits/utmp.h</code> and <code>bits/wordsize.h</code> headers, and check whether <code>__WORDSIZE_TIME64_COMPAT32</code> evaluates to <code>1</code> or <code>0</code> on your architecture.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            You can ask <code>cpp</code> directly where a header resolves using <code>echo "#include &lt;lastlog.h&gt;" | cpp -H -o /dev/null</code>. On <code>x86_64</code> systems, <code>bits/wordsize.h</code> defines <code>__WORDSIZE_TIME64_COMPAT32 1</code>, making <code>ll_time</code> a 32-bit <code>int32_t</code> (4 bytes) while <code>time_t</code> remains 8 bytes.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.4</span>
+        <h3>Probing <code>struct lastlog</code> Geometry &amp; Offset Math</h3>
+        <p>
+          Write a small C diagnostic program that includes <code>&lt;lastlog.h&gt;</code> and <code>&lt;paths.h&gt;</code>, prints <code>_PATH_LASTLOG</code>, prints <code>sizeof(struct lastlog)</code>, <code>sizeof(ll.ll_time)</code>, and <code>sizeof(time_t)</code>, and computes the exact byte offset where UID <code>1000</code>'s record begins.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            On standard <code>x86_64</code> glibc systems, <code>ll_time</code> (4 bytes) + <code>ll_line[32]</code> (32 bytes) + <code>ll_host[256]</code> (256 bytes) equals <strong>292 bytes</strong> per record (4-byte aligned, no tail padding needed). UID <code>1000</code> therefore starts at byte <code>1000 * 292 = 292,000</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 5a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 5c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

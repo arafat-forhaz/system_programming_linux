@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>9c: One-Shot alarm() Timers &amp; Building progress_bar1 &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Using alarm() and SIGALRM for 1-second timeouts, canceling and overlapping alarms, re-arming inside a handler to drive progress_bar1.c, protecting shared progress with sigprocmask(), carriage-return redraws, and C line buffering."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-9-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 9 &middot; 9c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 9 &middot; Module 9c</p>
+        <h1>One-Shot <code>alarm()</code> Timers &amp; Building <code>progress_bar1</code></h1>
+        <p>
+          Unix's original 1-second <code>alarm()</code> system call, re-arming <code>SIGALRM</code> to animate a terminal progress bar, guarding shared state with <code>sigprocmask()</code>, and defeating stdio line buffering with <code>\r</code> and <code>fflush()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 9 modules">
+          <a href="module-a.html" data-module-id="part-9-a">9a</a>
+          <a href="module-b.html" data-module-id="part-9-b">9b</a>
+          <a href="module-c.html" class="active" data-module-id="part-9-c">9c</a>
+          <a href="module-d.html" data-module-id="part-9-d">9d</a>
+          <a href="module-e.html" data-module-id="part-9-e">9e</a>
+          <a href="module-f.html" data-module-id="part-9-f">9f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Even though <code>alarm()</code> is only a 1-second one-shot timer, it demonstrates the core event-driven pattern behind live terminal UIs: install a <code>SIGALRM</code> handler before starting work, update a progress metric in the main loop under signal masking, and let each alarm expiration redraw the bar in place before re-arming itself.
+        </p>
+      </div>
+
+      <h2>The <code>alarm()</code> System Call</h2>
+      <p>
+        Introduced in Seventh Edition Unix (1979), <code>unsigned int alarm(unsigned int seconds)</code> schedules the kernel to deliver <code>SIGALRM</code> to the calling process after <code>seconds</code> seconds. Calling <code>alarm(0)</code> cancels any pending alarm, and calling <code>alarm(20)</code> 4 seconds after <code>alarm(10)</code> replaces the earlier alarm and returns the <code>6</code> remaining seconds.
+      </p>
+      <p>
+        In <code>alarm_demo1.c</code>, calling <code>alarm(k)</code> followed by <code>pause()</code> terminates after <code>k</code> seconds with the shell printing <code>Alarm clock</code> (the default action of <code>SIGALRM</code>). Adding a handler in <code>alarm_demo2.c</code> catches <code>SIGALRM</code> safely via <code>write()</code> + <code>_exit()</code> (or <code>exit()</code>) while a main loop ticks off elapsed seconds with <code>nanosleep()</code>.
+      </p>
+
+      <h2>Designing <code>progress_bar1.c</code>: Simulation &amp; Race Protection</h2>
+      <p>
+        To simulate a lengthy workload without burning CPU calculating digits of &pi;, <code>lengthy_task()</code> repeatedly sleeps for <code>dt = 0.48</code> seconds via <code>nanosleep()</code> and advances a global <code>double fraction_completed</code> by <code>progress_rate * drand48()</code> (where <code>progress_rate = dt / MIN_SIMULATION_SECS</code> guarantees at least <code>16</code> seconds total, ~32 seconds on average).
+      </p>
+      <p>
+        Because both <code>lengthy_task()</code> and <code>refresh_progressbar()</code> read or modify <code>fraction_completed</code>, a <code>SIGALRM</code> arriving mid-update creates a <strong>race condition</strong>. Wrapping the update in <code>sigprocmask(SIG_BLOCK, &amp;blocked_signals, NULL)</code> and <code>SIG_UNBLOCK</code> ensures the handler never observes a half-written <code>double</code>:
+      </p>
+
+      <pre><code>while (fraction_completed &lt; 1.0) {
+    if (-1 == nanosleep(&amp;dt, &amp;rem))
+        nanosleep(&amp;rem, NULL);
+    sigprocmask(SIG_BLOCK, &amp;blocked_signals, NULL);
+    fraction_completed += progress_rate * drand48();
+    if (fraction_completed &gt; 1.0)
+        fraction_completed = 1.0;
+    sigprocmask(SIG_UNBLOCK, &amp;blocked_signals, NULL);
+}</code></pre>
+
+      <h2>In-Place Terminal Rendering &amp; Line Buffering</h2>
+      <p>
+        Drawing <code>[############------------------------------------------------] %21</code> on the same line requires two terminal fundamentals: building the string cleanly with <code>memset()</code> (filling 64 bytes with <code>'-'</code> then overwriting the first <code>finished_work</code> bytes with <code>'#'</code>), and starting each string with carriage return <code>\r</code> (move cursor to column 1) instead of newline <code>\n</code> (advance one row down).
+      </p>
+
+      <pre><code>void refresh_progressbar(int signum)
+{
+    char bar[BAR_LENGTH + 1];
+    int finished_work = (int)(fraction_completed * BAR_LENGTH);
+
+    bar[BAR_LENGTH] = '\0';
+    memset(bar, NOT_DONE_CHAR, BAR_LENGTH);
+    memset(bar, DONE_CHAR, finished_work);
+    printf("\r[%s] %%%d", bar, (int)(100 * fraction_completed));
+    fflush(stdout);
+    alarm(REFRESH_INTERVAL);
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          When writing to a terminal, C's standard I/O library uses <strong>line buffering</strong>: output stays in user-space buffers until the buffer fills, the stream closes, input is read on <code>stdin</code>, a <code>\n</code> appears, or you call <code>fflush(stdout)</code>. Without <code>fflush(stdout)</code>, a <code>\r</code> progress bar remains invisible until the program exits! Note also that in production code, formatting + <code>write(STDOUT_FILENO, ...)</code> should replace <code>printf()</code> inside signal handlers to stay strictly async-signal-safe.
+        </p>
+      </div>
+
+      <p>
+        Notice the startup and teardown order in <code>main()</code>: call <code>draw_initial_bar()</code> first so feedback is instant, install handlers for <code>SIGINT</code>/<code>SIGQUIT</code> (to call <code>erase_progress_bar()</code> and re-raise <code>SIGTERM</code>) and <code>SIGALRM</code> <em>before</em> arming <code>alarm(REFRESH_INTERVAL)</code>, pause briefly after <code>lengthy_task()</code> so <code>100%</code> renders, and call <code>alarm(0)</code> before erasing the bar and printing <code>Done</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.5</span>
+        <h3>Building <code>countdown</code> with Minutes &amp; <code>-s</code> Seconds Flag (Chapter Exs 3 &amp; 4)</h3>
+        <p>
+          Write a command-line tool <code>countdown [-s] duration [refresh_interval]</code>. It clears the screen, prints <code>Number of minutes remaining: &lt;N&gt;</code> (or seconds when <code>-s</code> is passed via <code>getopt()</code>) at the top, refreshes every <code>refresh_interval</code> (default <code>1</code>), clears the screen upon reaching zero, and terminates cleanly on signals or prints a usage error on non-positive integers.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Parse <code>-s</code> with <code>getopt(argc, argv, "s")</code>, then validate <code>argv[optind]</code> (and optional <code>argv[optind + 1]</code>) with <code>get_int(arg, NON_NEG_ONLY | PURE, ...)</code> rejecting values <code>&lt;= 0</code>. Clear the screen with <code>write(STDOUT_FILENO, "\033[2J\033[1;1H", 10)</code>, and track remaining ticks in a loop using <code>nanosleep()</code> (or <code>alarm()</code> + <code>pause()</code>) stepping by <code>min(refresh, remaining)</code> seconds so even if <code>duration</code> isn't evenly divisible by <code>refresh_interval</code>, it finishes at zero cleanly before erasing with <code>\033[2J\033[1;1H</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.6</span>
+        <h3>Eliminating <code>printf()</code> from <code>progress_bar1</code>'s Signal Handler</h3>
+        <p>
+          Refactor <code>refresh_progressbar()</code> in <code>progress_bar1.c</code> so that <code>SIGALRM</code>'s handler is 100% async-signal-safe: either build the <code>\r[...]\ %NN</code> line manually and emit it with <code>write(STDOUT_FILENO, ...)</code>, or have the handler only set a <code>volatile sig_atomic_t need_refresh = 1;</code> flag that <code>lengthy_task()</code> checks after each <code>dt</code> slice.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Remember that <code>alarm_demo2.c</code> and <code>progress_bar1.c</code> both call stdio inside a handler if <code>printf()</code> is kept; if <code>main()</code> ever called <code>printf()</code> while <code>SIGALRM</code> fired, stdout's internal lock could deadlock. Using <code>write(STDOUT_FILENO, line, len)</code> avoids stdio buffering altogether (no <code>fflush()</code> needed!)—and formatting a 0–100 integer into 3 ASCII chars takes only <code>pct / 10</code> and <code>pct % 10</code>!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 9b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 9d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

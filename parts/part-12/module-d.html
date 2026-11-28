@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>12d: Shared-Memory Producer-Consumer Ring Buffer &amp; Counting Semaphores &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Building a multi-process circular ring buffer in POSIX shared memory using two counting semaphores (emptybuf_count, filledbuf_count) and one binary mutex semaphore to eliminate busy waiting and lock races."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-12-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 12 &middot; 12d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 12 &middot; Module 12d</p>
+        <h1>Shared-Memory Producer-Consumer Ring Buffer &amp; Counting Semaphores</h1>
+        <p>
+          Designing a lock-safe, zero-busy-wait circular buffer in POSIX shared memory: combining two counting semaphores with a binary mutex, avoiding deadlock in lock order, and cleaning up on signals.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 12 modules">
+          <a href="module-a.html" data-module-id="part-12-a">12a</a>
+          <a href="module-b.html" data-module-id="part-12-b">12b</a>
+          <a href="module-c.html" data-module-id="part-12-c">12c</a>
+          <a href="module-d.html" class="active" data-module-id="part-12-d">12d</a>
+          <a href="module-e.html" data-module-id="part-12-e">12e</a>
+          <a href="module-f.html" data-module-id="part-12-f">12f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A circular buffer with <code>BUF_SIZE</code> slots needs three distinct guarantees: producers must sleep when the buffer is full, consumers must sleep when it is empty, and nobody may update <code>front</code>, <code>rear</code>, or <code>buf[]</code> simultaneously. Two <strong>counting semaphores</strong> track free and filled slots without busy-waiting, while one <strong>binary semaphore</strong> protects the ring indices.
+        </p>
+      </div>
+
+      <h2>Why a Shared Counter Causes Busy-Waiting</h2>
+      <p>
+        Inside a POSIX shared memory object, we can store a fixed-capacity ring array along with <code>front</code> (next read index) and <code>rear</code> (next write index) wrapped modulo <code>BUF_SIZE</code>. Even when a binary semaphore protects updates to the array, tracking occupancy with an ordinary integer counter forces producers and consumers into <code>while</code> loops that burn millions of CPU cycles polling whether the buffer is non-full or non-empty.
+      </p>
+      <p>
+        Replacing that integer counter with two counting semaphores eliminates polling completely—the kernel suspends any process that hits zero and wakes it only when a slot changes state:
+      </p>
+
+      <pre><code>#define BUF_SIZE 512
+
+typedef struct shmbuf {
+    sem_t filledbuf_count; /* Initialized to 0        */
+    sem_t emptybuf_count;  /* Initialized to BUF_SIZE */
+    sem_t mutex;           /* Binary semaphore (1)    */
+    int   front, rear;     /* Circular read/write idx */
+    int   buf[BUF_SIZE];   /* Ring payload            */
+} sharedbuf;</code></pre>
+
+      <h2>The Three-Semaphore Protocol</h2>
+      <p>
+        Look closely at the exact order in which <code>add_next()</code> and <code>get_next()</code> acquire their semaphores—notice that both wait on their counting semaphore <em>before</em> locking <code>mutex</code>:
+      </p>
+
+      <pre><code>void add_next(sharedbuf *pool, int data)
+{
+    WAIT(&amp;pool-&gt;emptybuf_count);        /* Sleep if buffer is full */
+    WAIT(&amp;pool-&gt;mutex);                 /* Enter critical section  */
+    pool-&gt;buf[pool-&gt;rear] = data;
+    pool-&gt;rear = (pool-&gt;rear + 1) % BUF_SIZE;
+    POST(&amp;pool-&gt;mutex);                 /* Leave critical section  */
+    POST(&amp;pool-&gt;filledbuf_count);       /* Wake a waiting consumer */
+}
+
+int get_next(sharedbuf *pool)
+{
+    WAIT(&amp;pool-&gt;filledbuf_count);       /* Sleep if buffer is empty */
+    WAIT(&amp;pool-&gt;mutex);                 /* Enter critical section   */
+    int val = pool-&gt;buf[pool-&gt;front];
+    pool-&gt;front = (pool-&gt;front + 1) % BUF_SIZE;
+    POST(&amp;pool-&gt;mutex);                 /* Leave critical section   */
+    POST(&amp;pool-&gt;emptybuf_count);        /* Wake a waiting producer  */
+    return val;
+}</code></pre>
+
+      <p>
+        Because <code>emptybuf_count + filledbuf_count &lt;= BUF_SIZE</code> at all times, multiple producers and multiple consumers can run concurrently across separate terminals without ever dropping or duplicating items.
+      </p>
+
+      <h2>Coordinating <code>shm_consumer</code> &amp; <code>shm_producer</code></h2>
+      <p>
+        In <code>shm_consumer.c</code> and <code>shm_producer.c</code>, the consumer starts first to create the shared memory object (<code>O_CREAT | O_EXCL</code>), size it with <code>ftruncate()</code>, map it with <code>MAP_SHARED</code>, initialize all three semaphores with <code>pshared = 1</code>, and zero <code>front</code> and <code>rear</code>. It also registers a signal handler (for <code>SIGINT</code>) to destroy the semaphores and call <code>shm_unlink()</code> when stopped.
+      </p>
+      <p>
+        The producer simply opens the existing shared memory object (<code>O_RDWR</code>), maps it, reads integers from <code>stdin</code>, and calls <code>add_next()</code>. Piping <code>seq 1 10000 | ./shm_producer /PRODCONS</code> transfers all 10,000 numbers reliably—and shrinking <code>BUF_SIZE</code> (for instance to <code>20</code>) while adding randomized delays lets you observe natural backpressure as producer and consumer block each other when full or empty.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Never reverse the order of <code>WAIT(&amp;emptybuf_count)</code> and <code>WAIT(&amp;mutex)</code>! If a producer locks <code>mutex</code> first while the buffer is full, it sleeps inside <code>WAIT(&amp;emptybuf_count)</code> while still holding <code>mutex</code>—making it impossible for any consumer to enter <code>WAIT(&amp;mutex)</code> to empty a slot, resulting in permanent <strong>deadlock</strong>.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.7</span>
+        <h3>String Ring Buffer with Shared-Memory Offsets (Chapter Ex 4)</h3>
+        <p>
+          Modify the shared-memory producer-consumer pair so items are null-terminated strings of up to 64 bytes each instead of integers. Because raw <code>char *</code> pointers fail across processes, store integer byte offsets in the ring buffer pointing into a reserved <code>64 &times; BUF_SIZE</code> byte string pool inside the same shared memory object.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define <code>#define MAX_STR 64</code> and replace <code>int buf[BUF_SIZE]</code> in <code>sharedbuf</code> with <code>size_t slot_offsets[BUF_SIZE];</code> plus a flat character pool <code>char pool[BUF_SIZE][MAX_STR];</code> (or <code>char pool[BUF_SIZE * MAX_STR];</code>). Inside the critical section, the producer writes the incoming string safely (via <code>snprintf(shmp-&gt;pool[shmp-&gt;rear], MAX_STR, "%s", str)</code> or copying at offset <code>shmp-&gt;rear * MAX_STR</code>) and records that byte offset into <code>slot_offsets[rear]</code>. The consumer reads the offset <code>off = slot_offsets[front]</code> inside the critical section, copies the string out to a local <code>char local[MAX_STR]</code> buffer <em>before</em> posting <code>emptybuf_count</code> (so the producer cannot overwrite that slot while the consumer is still printing it!), and prints <code>local</code> after leaving the critical section.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.8</span>
+        <h3>Diagnosing Lock-Order Deadlock &amp; Clean Shutdown</h3>
+        <p>
+          Explain what happens if (a) <code>get_next()</code> accidentally swaps its first two lines to <code>WAIT(&amp;mutex)</code> followed by <code>WAIT(&amp;filledbuf_count)</code> when the buffer starts empty, and (b) how you could add a sentinel value or shutdown flag so <code>shm_consumer</code> exits automatically when the producer finishes EOF instead of needing <code>CTRL-C</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <strong>(a) Immediate deadlock:</strong> When the buffer starts empty (<code>filledbuf_count == 0</code>), the consumer acquires <code>mutex</code> (setting it to <code>0</code>) and then blocks on <code>filledbuf_count</code>. When the producer subsequently tries to push the first item, it decrements <code>emptybuf_count</code> and blocks forever on <code>WAIT(&amp;mutex)</code>—neither process can ever proceed. <strong>(b) Clean EOF sentinel:</strong> Agree on a sentinel payload (or wrap each slot in a struct with <code>int is_eof; int value;</code>), push one EOF item when <code>scanf()</code> hits <code>EOF</code> in <code>shm_producer</code>, and have <code>shm_consumer</code> break out of its loop, call <code>sem_destroy()</code> on all three semaphores, <code>munmap()</code>, and <code>shm_unlink()</code> cleanly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 12c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 12e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

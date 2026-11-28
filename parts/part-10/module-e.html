@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>10e: The /proc Pseudofilesystem &amp; Tree Utilities &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Exploring the Linux /proc pseudofilesystem (proc(5)): on-the-fly kernel VFS reads, /proc/self magic, per-process cmdline/comm/maps/status files, and building the ancestors.c process-tree tracer."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-10-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 10 &middot; 10e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 10 &middot; Module 10e</p>
+        <h1>The <code>/proc</code> Pseudofilesystem &amp; Tree Utilities</h1>
+        <p>
+          Reading live kernel data through ordinary file I/O: how <code>/proc</code> synthesizes system and per-PID views on demand, key process files in <code>proc(5)</code>, the <code>/proc/self</code> symlink, and writing <code>ancestors.c</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 10 modules">
+          <a href="module-a.html" data-module-id="part-10-a">10a</a>
+          <a href="module-b.html" data-module-id="part-10-b">10b</a>
+          <a href="module-c.html" data-module-id="part-10-c">10c</a>
+          <a href="module-d.html" data-module-id="part-10-d">10d</a>
+          <a href="module-e.html" class="active" data-module-id="part-10-e">10e</a>
+          <a href="module-f.html" data-module-id="part-10-f">10f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Nothing inside <code>/proc</code> resides on a disk. It is a <strong>pseudofilesystem</strong>—when a program calls <code>open()</code> or <code>read()</code> on <code>/proc/1/status</code>, the VFS dispatches directly to kernel functions that format live fields out of <code>task_struct</code> on the fly, letting standard C tools inspect kernel state like an X-ray.
+        </p>
+      </div>
+
+      <h2>System Files, Numbered Directories &amp; <code>/proc/self</code></h2>
+      <p>
+        Originally introduced in Eighth Edition Unix (1984) and expanded in 4.4BSD and Linux, <code>/proc</code> contains both named system-wide entries (<code>uptime</code>, <code>version</code>, <code>cpuinfo</code>, <code>stat</code>) and one numbered directory <code>/proc/[pid]/</code> per live process.
+      </p>
+      <p>
+        In addition, the special symlink <code>/proc/self</code> dynamically resolves to the numeric PID directory of whichever process accesses it—so running <code>cat /proc/self/comm</code> prints <code>cat</code>, and <code>grep '^PPid:' /proc/self/status</code> prints the shell's PID.
+      </p>
+
+      <h2>Essential Per-Process Files (<code>proc(5)</code>)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>File / Link</th>
+            <th>Contents Exposed by Kernel</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>cmdline</code> &amp; <code>environ</code></td>
+            <td>Complete argument vector and initial environment strings, separated by <code>\0</code> (NUL) bytes.</td>
+          </tr>
+          <tr>
+            <td><code>comm</code></td>
+            <td>Short executable filename (modifiable by the process itself).</td>
+          </tr>
+          <tr>
+            <td><code>cwd</code>, <code>exe</code>, <code>fd/</code></td>
+            <td>Symlinks to current directory, executed binary, and open file descriptors.</td>
+          </tr>
+          <tr>
+            <td><code>maps</code>, <code>io</code>, <code>statm</code></td>
+            <td>Virtual memory mappings with permissions, I/O byte counters, and page counts.</td>
+          </tr>
+          <tr>
+            <td><code>status</code> &amp; <code>stat</code></td>
+            <td>Human-readable key-value process summary (<code>PPid:</code>, <code>Uid:</code>, <code>State:</code>) vs. single-line raw format parsed by <code>ps</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Because <code>/proc/[pid]/cmdline</code> and <code>environ</code> delimit tokens with NUL bytes rather than spaces or newlines, piping <code>cat /proc/1/cmdline</code> straight into a terminal drops separators; translate them first with <code>tr '\0' ' '</code>. Also note that restricted <code>hidepid</code> mount options may hide other users' PID directories.
+        </p>
+      </div>
+
+      <h2>Walking Up the Process Tree: <code>ancestors.c</code></h2>
+      <p>
+        Because <code>getppid()</code> returns only the caller's parent, tracing any arbitrary process's lineage requires reading <code>/proc/[pid]/status</code> repeatedly until reaching PID 1 (whose <code>PPid:</code> is <code>0</code>). Listing 10-3 encapsulates one step in <code>getparentid(pid_t p)</code> using <code>getline()</code> and <code>sscanf()</code>:
+      </p>
+
+      <pre><code>pid_t getparentid(pid_t p)
+{
+    pid_t parentpid = 0;
+    char *buf = NULL;
+    char pathname[32];
+    size_t len = 0;
+
+    snprintf(pathname, sizeof(pathname), "/proc/%d/status", p);
+    FILE *fp = fopen(pathname, "r");
+    if (fp == NULL)
+        fatal_error(errno, "fopen");
+
+    while (getline(&amp;buf, &amp;len, fp) != -1) {
+        if (1 == sscanf(buf, "PPid: %d", &amp;parentpid))
+            break;
+    }
+    free(buf);
+    fclose(fp);
+    return parentpid;
+}</code></pre>
+
+      <p>
+        Notice two clean engineering touches in the snippet above compared to a quick prototype: calling <code>fclose(fp)</code> prevents leaking file descriptors when walking deep process trees, and setting <code>buf = NULL; len = 0;</code> lets <code>getline()</code> size the line buffer automatically. Calling <code>./ancestors $(pidof -s mate-terminal)</code> walks straight up to <code>1</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.9</span>
+        <h3>Adding Command Names to <code>ancestors</code> &amp; Building <code>nca</code> (Chapter Exs 1 &amp; 2)</h3>
+        <p>
+          First update <code>ancestors.c</code> to print each ancestor's executable name alongside its PID. Then write <code>nca &lt;p1&gt; &lt;p2&gt;</code> (<em>nearest common ancestor</em>) to print the deepest process <code>q</code> that is an ancestor of both <code>p1</code> and <code>p2</code> (treating every process as its own ancestor so <code>nca p p</code> prints <code>p</code> and <code>nca p1 1</code> prints <code>1</code>).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            You can read the command name either from the <code>Name:</code> line in the already-open <code>/proc/%d/status</code> stream or from <code>/proc/%d/comm</code>. For <code>nca</code>, walk upward from <code>p1</code> storing its ancestor chain <code>[p1, ..., 1]</code> in an array, then walk upward from <code>p2</code> checking each PID against <code>p1</code>'s chain: the very first match you encounter moving up from <code>p2</code> is guaranteed to be the nearest common ancestor!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.10</span>
+        <h3>Building a Recursive <code>pstree -c</code> Clone (Chapter Ex 5)</h3>
+        <p>
+          Write a simplified <code>pstree -c</code> utility that accepts a root PID, prints its command name, and recursively prints all descendant processes indented by four spaces per depth level.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            For any PID <code>p</code>, open <code>/proc/&lt;p&gt;/task/&lt;p&gt;/children</code> (note: on kernels with <code>CONFIG_PROC_CHILDREN</code> enabled, this file lists space-separated child PIDs; as a portable fallback, you can also build an adjacency list by scanning <code>/proc/[0-9]*/status</code> once!). Read the command name from <code>/proc/&lt;p&gt;/comm</code>, print <code>%*s%s\n</code> with <code>depth * 4</code> spaces, and recurse on each child PID.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 10d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 10f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

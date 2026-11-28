@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>8b: Basic Signal Handling &amp; Unreliable signal() Semantics &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Registering signal handlers with signal(), kernel execution flow into sighandler_t, SIG_DFL and SIG_IGN dispositions, BSD vs. System V SVID reset-to-default hazards, and interrupted sleep() calls."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-8-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 8 &middot; 8b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 8 &middot; Module 8b</p>
+        <h1>Basic Signal Handling &amp; Unreliable <code>signal()</code> Semantics</h1>
+        <p>
+          How the kernel redirects user execution into a registered handler and back, configuring <code>SIG_DFL</code> and <code>SIG_IGN</code>, and why System V vs. BSD semantics turned <code>signal()</code> into a portability trap.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 8 modules">
+          <a href="module-a.html" data-module-id="part-8-a">8a</a>
+          <a href="module-b.html" class="active" data-module-id="part-8-b">8b</a>
+          <a href="module-c.html" data-module-id="part-8-c">8c</a>
+          <a href="module-d.html" data-module-id="part-8-d">8d</a>
+          <a href="module-e.html" data-module-id="part-8-e">8e</a>
+          <a href="module-f.html" data-module-id="part-8-f">8f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Installing a signal handler tells the kernel: "If this signal arrives, pause my <code>main()</code> instruction stream, jump into my handler function, and resume <code>main()</code> right after the interrupted instruction when it returns." Every signal except <code>SIGKILL</code> and <code>SIGSTOP</code> can be redirected this way—yet the original <code>signal()</code> API predates reliable POSIX signaling and behaves differently across Unix standards.
+        </p>
+      </div>
+
+      <h2>Two-Step Registration &amp; Kernel Control Flow</h2>
+      <p>
+        Changing a signal's disposition from its default action takes two steps: writing a handler function with prototype <code>void sighandler(int signum);</code> (where <code>signum</code> identifies the delivered signal), and <em>installing</em> (registering) it with the kernel. By default, the handler executes on the process's normal runtime stack.
+      </p>
+      <p>
+        When a caught signal arrives between <code>instrN</code> and <code>instrN+1</code> inside <code>main()</code>, the CPU switches to kernel mode, prepares a stack frame so <code>sighandler()</code> runs in user mode, and—once <code>sighandler()</code> returns—transitions back through kernel mode (<code>resume_user_program()</code>) to continue at <code>instrN+1</code>.
+      </p>
+
+      <pre><code>#include &lt;signal.h&gt;
+
+typedef void (*sighandler_t)(int);
+sighandler_t signal(int signum, sighandler_t handler);
+
+/* Fake handler constants defined in &lt;signal.h&gt; */
+/* SIG_ERR ((__sighandler_t) -1)  -- Error return   */
+/* SIG_DFL ((__sighandler_t)  0)  -- Default action */
+/* SIG_IGN ((__sighandler_t)  1)  -- Ignore signal  */</code></pre>
+
+      <p>
+        On success, <code>signal()</code> returns the previous disposition; on failure, it returns <code>SIG_ERR</code>. Passing <code>SIG_DFL</code> restores the kernel's default action, while <code>SIG_IGN</code> instructs the process to discard the signal upon delivery.
+      </p>
+
+      <h2>Catching <code>SIGINT</code> and <code>SIGQUIT</code> in <code>signal_demo1.c</code></h2>
+      <p>
+        Listing 8-1 (<code>signal_demo1.c</code>) installs two distinct handlers for <code>SIGINT</code> (<code>CTRL-C</code>) and <code>SIGQUIT</code> (<code>CTRL-\</code>) while looping over <code>sleep(1)</code>. Under default Linux GCC compiler flags (effectively <code>_BSD_SOURCE</code>), <code>signal()</code> preserves BSD-style semantics: the handler stays installed across repeated deliveries.
+      </p>
+
+      <pre><code>#include "common_hdrs.h"
+#include &lt;signal.h&gt;
+
+void catch_sigint(int signum)
+{
+    printf("I'm not terminated by CTRL-C!\n"); /* UNSAFE in production */
+}
+
+void catch_sigquit(int signum)
+{
+    printf("I'm not terminated by CTRL-\\!\n"); /* UNSAFE in production */
+}
+
+int main(void)
+{
+    if (SIG_ERR == signal(SIGINT, catch_sigint))
+        fatal_error(errno, "signal()");
+    if (SIG_ERR == signal(SIGQUIT, catch_sigquit))
+        fatal_error(errno, "signal()");
+
+    for (int i = 20; i &gt; 0; i--) {
+        printf("Try to terminate me with ^C or ^\\.\n");
+        sleep(1);
+    }
+    return 0;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          The <code>printf()</code> calls inside these textbook demo handlers are flagged <code>UNSAFE</code>! Standard I/O functions use internal locks and buffers that are <strong>not async-signal-safe</strong>—calling them from a handler can corrupt state if the signal interrupted another <code>printf()</code>. Module <code>8f</code> covers safe alternatives like <code>write()</code> and atomic flags.
+        </p>
+      </div>
+
+      <h2>Why <code>signal()</code> Is Unreliable: System V vs. BSD</h2>
+      <p>
+        In early Unix, signals were built strictly for one-off error traps, so the kernel reset a signal's disposition back to <code>SIG_DFL</code> the instant a handler began executing. Attempting to re-arm the handler by calling <code>signal(sig, sig_handler)</code> on the first line of the handler left a fatal race window: a second signal arriving right before that line terminated the process, while one arriving right after reentered the handler recursively.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Model / Feature Macro</th>
+            <th>Disposition After Delivery</th>
+            <th>Linux Function / Compile Flag</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>BSD 4.4 / POSIX.1 intent</strong></td>
+            <td>Handler remains installed; same signal is blocked while handler runs.</td>
+            <td>Default <code>signal()</code> on Linux (<code>_DEFAULT_SOURCE</code> / <code>_BSD_SOURCE</code>)</td>
+          </tr>
+          <tr>
+            <td><strong>System V (SVID)</strong></td>
+            <td>Disposition resets to <code>SIG_DFL</code> on delivery—second signal triggers default action.</td>
+            <td>Compile with <code>-D_XOPEN_SOURCE</code>, or call GNU <code>sysv_signal()</code> (<code>_GNU_SOURCE</code>)</td>
+          </tr>
+          <tr>
+            <td><strong>Modern Portable Standard</strong></td>
+            <td>Explicit control via <code>sa_mask</code> and <code>sa_flags</code> (no hidden defaults).</td>
+            <td>POSIX <code>sigaction()</code> (covered in Module <code>8f</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Compiling <code>signal_demo1.c</code> with <code>gcc -D_XOPEN_SOURCE</code>—or calling <code>sysv_signal()</code> explicitly as in <code>sysv_signal_demo.c</code>—exposes SVID behavior directly on Linux: the first <code>CTRL-C</code> prints the handler message, and the second terminates the program immediately.
+      </p>
+
+      <h2>Ignoring Signals &amp; System Call Interruption</h2>
+      <p>
+        In <code>signal_demo2.c</code>, passing <code>SIG_IGN</code> to <code>signal(SIGINT, SIG_IGN)</code> and <code>signal(SIGQUIT, SIG_IGN)</code> causes both keyboard signals to be silently dropped throughout the 10-second loop. Even when a signal is caught by a handler rather than ignored, timing matters because processes spend most of their time blocked inside system calls like <code>sleep()</code>.
+      </p>
+      <p>
+        When a caught signal arrives while a process is sleeping inside <code>sleep(1)</code>, the kernel marks it pending, runs the handler once the process is scheduled, and then decides whether to restart the interrupted call. On Linux, <code>sleep()</code> is <strong>not restarted</strong> after a handler returns—it returns early with the unslept seconds remaining—meaning at most one caught signal fires per <code>sleep()</code> iteration.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.3</span>
+        <h3>Observing SVID vs. BSD Semantics with <code>sysv_signal()</code></h3>
+        <p>
+          Write a program using <code>#define _GNU_SOURCE</code> and <code>sysv_signal()</code> (or compile <code>signal_demo1.c</code> once with default flags and once with <code>-D_XOPEN_SOURCE</code>) that handles <code>SIGINT</code> and <code>SIGQUIT</code>. Send two consecutive <code>CTRL-C</code> signals, then re-run and send one <code>CTRL-C</code> followed by one <code>CTRL-\</code>, and verify why the second <code>CTRL-\</code> is still caught.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            System V resets <em>only the delivered signal's</em> disposition back to <code>SIG_DFL</code>. Delivering <code>SIGINT</code> resets <code>SIGINT</code> to default termination, leaving <code>SIGQUIT</code>'s handler intact until a <code>SIGQUIT</code> arrives. You can confirm this deterministically without manual timing by inspecting the return value of a second <code>signal(SIGINT, SIG_IGN)</code> call after catching one <code>SIGINT</code>—under <code>-D_XOPEN_SOURCE</code> it returns <code>SIG_DFL</code>, whereas under default Linux flags it returns your handler pointer.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.4</span>
+        <h3>Measuring Early Wakeups in Interrupted <code>sleep()</code></h3>
+        <p>
+          Modify <code>signal_demo1.c</code> so the main loop calls <code>unsigned rem = sleep(10);</code> once and prints <code>rem</code> when <code>sleep()</code> returns. Run the program, press <code>CTRL-C</code> after ~2 seconds, and verify that <code>sleep()</code> wakes up early rather than restarting for the remaining 8 seconds.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Check <code>sleep(3)</code>: <code>sleep()</code> returns <code>0</code> if the requested interval elapsed, or the number of unslept seconds if interrupted by a signal handler that returns. If you want a program to sleep the full 10 seconds despite handled signals, wrap it in <code>while ((rem = sleep(rem)) &gt; 0) continue;</code>—and note that under <code>SIG_IGN</code> (<code>signal_demo2.c</code>), <code>sleep()</code> is not interrupted at all and always returns <code>0</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 8a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 8c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

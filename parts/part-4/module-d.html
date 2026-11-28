@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>4d: Reading, Writing &amp; Building spl_cp1 &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Using read() and write() with ssize_t and partial-transfer checks, designing a POSIX-faithful file copy utility (spl_cp1), verifying binary copies with cmp, and testing universal I/O across terminal devices."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-4-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 4 &middot; 4d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 4 &middot; Module 4d</p>
+        <h1>Reading, Writing &amp; Building <code>spl_cp1</code></h1>
+        <p>
+          Mastering symmetric byte transfers with <code>read()</code> and <code>write()</code>, handling short transfers and partial writes, implementing <code>spl_cp1</code>, and verifying universal I/O across disk files and terminals.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 4 modules">
+          <a href="module-a.html" data-module-id="part-4-a">4a</a>
+          <a href="module-b.html" data-module-id="part-4-b">4b</a>
+          <a href="module-c.html" data-module-id="part-4-c">4c</a>
+          <a href="module-d.html" class="active" data-module-id="part-4-d">4d</a>
+          <a href="module-e.html" data-module-id="part-4-e">4e</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Unlike formatted library calls, <code>read()</code> and <code>write()</code> treat every file as an unstructured sequence of bytes and advance the kernel's file offset automatically by however many bytes actually moved. Because the kernel is free to return fewer bytes than requested near end-of-file, on terminals, or when disk space runs out, every loop must trust the returned <code>ssize_t</code> count—never the requested buffer size.
+        </p>
+      </div>
+
+      <h2>Reading and Writing Raw Bytes</h2>
+      <p>
+        Be sure to run <code>man 2 read</code> (not plain <code>man read</code>, which displays the shell builtin!). Both <code>read()</code> and <code>write()</code> are declared in <code>&lt;unistd.h&gt;</code> and return <code>ssize_t</code>—a signed counterpart to <code>size_t</code> capable of returning <code>-1</code> alongside byte counts:
+      </p>
+
+      <pre><code>#include &lt;unistd.h&gt;
+
+ssize_t read(int fd, void *buf, size_t nbytes);
+ssize_t write(int fd, const void *buf, size_t nbytes);</code></pre>
+
+      <ul>
+        <li><strong><code>read()</code> return semantics:</strong> Returns <code>-1</code> on error (check <code>errno</code>), <code>0</code> at end-of-file (or <code>Ctrl+D</code> on a terminal), or <code>1..nbytes</code>—potentially <em>fewer</em> than <code>nbytes</code> if the file ends mid-chunk (for example, <code>256</code> remaining bytes yield <code>100</code>, <code>100</code>, and <code>56</code>) or a terminal line arrives.</li>
+        <li><strong><code>write()</code> return semantics:</strong> Writes from <code>buf</code> at the current file offset and advances the offset by the number of bytes actually transferred (leaving no holes). If it returns <code>0 &lt;= n &lt; nbytes</code>, a <strong>partial write</strong> occurred (caused by disk full, quota limits, or file-size limits); treat it as an error or loop over the remaining tail.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          A successful <code>write()</code> does not guarantee bytes have hit physical spinning platters or flash yet—the kernel copies them into its in-memory page/buffer cache and schedules physical disk writes asynchronously unless you flush with <code>fsync()</code>.
+        </p>
+      </div>
+
+      <h2>Designing &amp; Implementing <code>spl_cp1</code></h2>
+      <p>
+        Before writing <code>spl_cp1</code> (<code>spl_cp1 source target</code>), note how POSIX specifies <code>cp</code>: it overwrites (<em>clobbers</em>) existing targets unless <code>-i</code> is given, preserves an existing target's permissions/ownership while applying <code>mode &amp; ~umask</code> to new files, follows symbolic links to copy their target data (inspectable with <code>readlink</code>/<code>realpath</code>), refuses directories without recursive options, and checks inodes (<code>ls -i</code>) to prevent copying a hard-linked file onto itself.
+      </p>
+      <p>
+        Using an overridable <code>BUFFER_SIZE</code> macro (compile with <code>gcc -DBUFFER_SIZE=4096 ...</code>), <code>spl_cp1.c</code> pairs a classic <code>while ((n = read(...)) &gt; 0)</code> loop with strict write, <code>fsync()</code>, and <code>close()</code> checks:
+      </p>
+
+      <pre><code>#define _GNU_SOURCE
+#include "common_hdrs.h"
+
+#ifndef BUFFER_SIZE
+#define BUFFER_SIZE 4096
+#endif
+#define MESSAGE_SIZE 512
+#define PERMISSIONS (S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH)
+
+int main(int argc, char *argv[]) {
+    int source_fd, target_fd;
+    ssize_t num_bytes_read, num_bytes_written;
+    char buffer[BUFFER_SIZE];
+    char message[MESSAGE_SIZE];
+
+    if (argc != 3) {
+        snprintf(message, sizeof(message), "%s source destination", basename(argv[0]));
+        usage_error(message);
+    }
+
+    errno = 0;
+    if ((source_fd = open(argv[1], O_RDONLY)) == -1) {
+        snprintf(message, sizeof(message), "unable to open %s for reading", argv[1]);
+        fatal_error(errno, message);
+    }
+
+    if ((target_fd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, PERMISSIONS)) == -1) {
+        snprintf(message, sizeof(message), "unable to open %s for writing", argv[2]);
+        fatal_error(errno, message);
+    }
+
+    errno = 0;
+    while ((num_bytes_read = read(source_fd, buffer, BUFFER_SIZE)) &gt; 0) {
+        errno = 0;
+        num_bytes_written = write(target_fd, buffer, (size_t)num_bytes_read);
+        if (num_bytes_written == -1)
+            fatal_error(errno, "copy");
+        if (num_bytes_written != num_bytes_read) {
+            snprintf(message, sizeof(message), "write error to %s\n", argv[2]);
+            fatal_error(-1, message);
+        }
+        errno = 0;
+    }
+    if (num_bytes_read == -1)
+        fatal_error(errno, "error reading");
+
+    if (close(source_fd) == -1)
+        fatal_error(errno, "error closing source file");
+
+    errno = 0;
+    if (fsync(target_fd) == -1 &amp;&amp; errno != EINVAL)
+        fatal_error(errno, "fsync");
+
+    if (close(target_fd) == -1)
+        fatal_error(errno, "error closing target file");
+
+    return 0;
+}</code></pre>
+
+      <h2>Testing Binary Fidelity &amp; Universal I/O</h2>
+      <p>
+        To validate <code>spl_cp1</code> thoroughly, test zero-byte files, medium files, and multi-gigabyte disk-full cases. Use <code>diff -s</code> for text files and <code>cmp</code> (or <code>cmp -l</code>) for arbitrary binaries such as copying the <code>spl_cp1</code> executable itself—<code>cmp</code> exits silently when bytes match identically.
+      </p>
+      <p>
+        Because Unix I/O is universal, the exact same binary also works interactively across terminal device files without a single line of terminal-specific code:
+      </p>
+
+      <pre><code>$ ./spl_cp1 testfile /dev/tty        # Copy disk file to terminal screen
+$ ./spl_cp1 /dev/tty newfile         # Type lines, then press Ctrl+D (EOF)
+$ ./spl_cp1 /dev/tty /dev/pts/2      # Stream typed text to another terminal</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.7</span>
+        <h3>Implementing <code>transcript</code> (Dual-Output Standard Input Filter)</h3>
+        <p>
+          Implement a utility named <code>transcript</code> so that running <code>transcript myfile</code> (or inside a pipeline like <code>ls | transcript mydir</code>) copies every byte read from standard input (<code>STDIN_FILENO</code>) to <em>both</em> standard output (<code>STDOUT_FILENO</code>) and the file <code>myfile</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Start from <code>spl_cp1.c</code>: verify <code>argc == 2</code>, skip opening a source file (read directly from <code>STDIN_FILENO</code>), and open <code>argv[1]</code> with <code>O_WRONLY | O_CREAT | O_TRUNC</code>. Inside the read loop, call <code>write(STDOUT_FILENO, buffer, n)</code> and <code>write(target_fd, buffer, n)</code>, checking both for errors or partial writes. Notice that <code>fsync(target_fd)</code> succeeds on regular files while you should neither <code>open()</code> nor <code>close()</code> <code>STDIN_FILENO</code>/<code>STDOUT_FILENO</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.8</span>
+        <h3>Implementing a Multi-File <code>cat</code> Clone</h3>
+        <p>
+          Write a C program imitating <code>cat f1 f2 f3</code> that accepts up to 10 filenames on the command line, reads each file sequentially using <code>open()</code>/<code>read()</code>/<code>close()</code>, and writes their concatenated bytes to <code>STDOUT_FILENO</code> (without opening or closing standard output).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Check <code>argc &gt;= 2 &amp;&amp; argc &lt;= 11</code> (plus <code>argv[0]</code>). Loop <code>for (int i = 1; i &lt; argc; i++)</code>: open <code>argv[i]</code> with <code>O_RDONLY</code>, stream all bytes in a <code>while ((n = read(fd, buf, sizeof(buf))) &gt; 0)</code> loop to <code>STDOUT_FILENO</code> (handling partial writes to pipes/terminals cleanly), check <code>n == -1</code>, and <code>close(fd)</code> before advancing to <code>argv[i + 1]</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 4c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 4e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

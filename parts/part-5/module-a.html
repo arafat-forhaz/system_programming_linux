@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>5a: Controlling the File Offset (lseek) &amp; Sparse File Holes &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Repositioning the open file offset with lseek(), measuring file sizes, creating sparse file holes past EOF, and comparing apparent size against physical 4 KiB block allocation with ls, du, and od."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-5-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 5 &middot; 5a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 5 &middot; Module 5a</p>
+        <h1>Controlling the File Offset (<code>lseek</code>) &amp; Sparse File Holes</h1>
+        <p>
+          Moving beyond sequential streaming: aligning I/O with fixed-size binary records via <code>lseek()</code>, detecting boundary errors, creating sparse file holes beyond EOF, and inspecting physical disk block allocation.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 5 modules">
+          <a href="module-a.html" class="active" data-module-id="part-5-a">5a</a>
+          <a href="module-b.html" data-module-id="part-5-b">5b</a>
+          <a href="module-c.html" data-module-id="part-5-c">5c</a>
+          <a href="module-d.html" data-module-id="part-5-d">5d</a>
+          <a href="module-e.html" data-module-id="part-5-e">5e</a>
+          <a href="module-f.html" data-module-id="part-5-f">5f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Sequential utilities like <code>cp</code> stream bytes blindly from start to finish, unaware of whether a transfer slices straight through the middle of a binary struct. Database and login utilities cannot afford that: they must jump directly to record boundaries—and when a program jumps past the end of a file before writing, Linux leaves an unallocated <strong>file hole</strong> that consumes zero disk blocks while still reporting a huge logical size.
+        </p>
+      </div>
+
+      <h2>Why Random Access Beats Blind Streaming</h2>
+      <p>
+        Whenever a file is opened without <code>O_APPEND</code>, the kernel initializes its open file description (OFD) offset to byte <code>0</code>. Each successful <code>read()</code> or <code>write()</code> of <em>N</em> bytes advances that offset automatically by <em>N</em>.
+      </p>
+      <p>
+        For copying raw bytes, arbitrary buffer sizes work fine even when reads start or end mid-record. When reading an array of fixed-size C <code>struct</code> entries—such as login records—your program must position the file offset explicitly to an exact byte multiple before reading or updating a specific entry.
+      </p>
+
+      <h2>Repositioning the Offset with <code>lseek()</code></h2>
+      <p>
+        Explicitly moving the file offset is called <strong>seeking</strong>. Declared in <code>&lt;unistd.h&gt;</code> (with <code>off_t</code> from <code>&lt;sys/types.h&gt;</code>), <code>lseek()</code> updates the offset stored in the OFD without transferring any data:
+      </p>
+
+      <pre><code>#include &lt;sys/types.h&gt;
+#include &lt;unistd.h&gt;
+
+off_t lseek(int fd, off_t offset, int whence);</code></pre>
+
+      <p>
+        The signed <code>offset</code> argument specifies how many bytes to move (positive moves forward, negative moves backward), while <code>whence</code> selects the reference point:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>whence</code> Constant</th>
+            <th>Anchor Position</th>
+            <th>Common Idiom</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>SEEK_SET</code></td>
+            <td>Start of file (byte <code>0</code>)</td>
+            <td><code>lseek(fd, 0, SEEK_SET)</code> &rarr; rewind to start</td>
+          </tr>
+          <tr>
+            <td><code>SEEK_CUR</code></td>
+            <td>Current file offset</td>
+            <td><code>lseek(fd, 0, SEEK_CUR)</code> &rarr; query current position</td>
+          </tr>
+          <tr>
+            <td><code>SEEK_END</code></td>
+            <td>End of file (current size)</td>
+            <td><code>lseek(fd, 0, SEEK_END)</code> &rarr; get file size in bytes</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        On success, <code>lseek()</code> returns the new offset measured from the beginning of the file. If the resulting offset would be negative (before byte <code>0</code>), the kernel leaves the offset unchanged, returns <code>(off_t)-1</code>, and sets <code>errno</code> to <code>EINVAL</code>. Non-seekable descriptors like pipes or terminals fail with <code>ESPIPE</code>.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice two handy idioms: calling <code>lseek(fd, 0, SEEK_CUR)</code> reads the current offset without moving it, and <code>lseek(fd, 0, SEEK_END)</code> both jumps to EOF and returns the file's byte length. Also beware unsigned arithmetic: if <code>sz</code> is an unsigned <code>size_t</code>, passing <code>-sz</code> to <code>lseek()</code> wraps to a giant positive value before converting to <code>off_t</code>—always cast to <code>(off_t)</code> first (<code>-(off_t)sz</code>).
+        </p>
+      </div>
+
+      <h2>File Holes &amp; Sparse Files</h2>
+      <p>
+        Although seeking before byte <code>0</code> is illegal, seeking <em>past</em> the end of a file is completely valid. Writing bytes at that distant offset creates a gap—called a <strong>file hole</strong>—between the old EOF and the newly written data.
+      </p>
+      <p>
+        Reading from inside a hole does not error; the kernel synthesizes zero bytes (<code>0x00</code> / <code>NUL</code>) for every byte in the gap. Yet the filesystem does not allocate physical disk blocks for blocks containing only a hole. Files whose logical size far exceeds their allocated disk space are called <strong>sparse files</strong>.
+      </p>
+
+      <pre><code>/* makefilehole.c — Create a 1,000,020-byte sparse file using lseek() */
+#include "common_hdrs.h"
+
+#define BUFFER_SIZE 10
+
+int main(int argc, char *argv[])
+{
+    int fd;
+    char buffer[BUFFER_SIZE] = "0123456789";
+
+    if (argc &lt; 2) {
+        fprintf(stderr, "Usage: %s &lt;file-to-create&gt;\n", basename(argv[0]));
+        exit(EXIT_FAILURE);
+    }
+
+    if ((fd = open(argv[1], O_WRONLY | O_CREAT | O_EXCL, 0644)) == -1)
+        fatal_error(errno, "open");
+
+    if (write(fd, buffer, BUFFER_SIZE) != BUFFER_SIZE)
+        fatal_error(errno, "write");
+
+    /* Jump 1,000,000 bytes past current EOF */
+    if (lseek(fd, 1000000, SEEK_END) == -1)
+        fatal_error(errno, "lseek");
+
+    if (write(fd, buffer, BUFFER_SIZE) != BUFFER_SIZE)
+        fatal_error(errno, "write");
+
+    if (close(fd) == -1)
+        fatal_error(errno, "close");
+
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <h2>Apparent Size vs. Physical Block Allocation</h2>
+      <p>
+        Running <code>./makefilehole file_with_hole</code> writes 10 bytes at offset <code>0</code> and 10 bytes at offset <code>1,000,010</code>, producing an apparent size of <code>1,000,020</code> bytes. Comparing <code>ls -l</code> against <code>ls -s --block-size=1</code> or <code>du --block-size=1</code> exposes the illusion:
+      </p>
+
+      <pre><code>$ ./makefilehole file_with_hole
+$ ls -l file_with_hole
+-rw-r--r-- 1 stewart stewart 1000020 Jun  3 11:57 file_with_hole
+$ ls -s --block-size=1 file_with_hole
+8192 file_with_hole
+$ du --block-size=1 file_with_hole
+8192 file_with_hole</code></pre>
+
+      <p>
+        On a filesystem with 4096-byte (4 KiB) blocks, the first write allocates <strong>Block 0</strong> (bytes <code>0..4095</code>). The second write at offset <code>1,000,010</code> lands in the block starting at <code>&lfloor;1,000,010 / 4096&rfloor; &times; 4096 = 999,424</code>—allocating just one more 4 KiB block (<strong>Block 1</strong>, bytes <code>999,424..1,003,519</code>), for <code>8192</code> bytes total on disk.
+      </p>
+      <p>
+        Dumping the file with <code>od -a -Ad file_with_hole</code> (<code>-a</code> prints ASCII names such as <code>nul</code>; <code>-Ad</code> displays decimal offsets) collapses identical lines of 16 zero bytes with <code>*</code>, confirming that the million-byte gap reads back as pure zeros:
+      </p>
+
+      <pre><code>$ od -a -Ad file_with_hole
+0000000   0   1   2   3   4   5   6   7   8   9 nul nul nul nul nul nul
+0000016 nul nul nul nul nul nul nul nul nul nul nul nul nul nul nul nul
+*
+1000000 nul nul nul nul nul nul nul nul nul nul   0   1   2   3   4   5
+1000016   6   7   8   9
+1000020</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.1</span>
+        <h3>Inspecting Sparse Block Math with <code>makefilehole</code></h3>
+        <p>
+          Compile and run <code>makefilehole.c</code> to create <code>/tmp/hole.dat</code>, then check both <code>ls -l</code> and <code>du --block-size=1</code>. Next, edit the seek distance from <code>1000000</code> to <code>4086</code> and run it on a second file <code>/tmp/nohole.dat</code>. Why does <code>du --block-size=1</code> drop to <code>4096</code> bytes instead of <code>8192</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            After writing 10 bytes at offset <code>0</code>, seeking <code>4086</code> bytes past EOF lands at offset <code>4096</code>? Actually, <code>10 + 4086 = 4096</code>—the very first byte of the <em>second</em> 4 KiB block! To stay inside Block 0, seek <code>4076</code> bytes past EOF (writing bytes <code>4086..4095</code>). Then both writes fit inside bytes <code>0..4095</code>, so the filesystem allocates only a single <code>4096</code>-byte block.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.2</span>
+        <h3>Reading Across a File Hole Boundary &amp; Testing <code>EINVAL</code></h3>
+        <p>
+          Write a short C program that opens <code>/tmp/hole.dat</code> with <code>O_RDONLY</code>, seeks to byte <code>1,000,005</code> using <code>SEEK_SET</code>, reads <code>15</code> bytes, and prints each byte's index and hex value. Afterward, try <code>lseek(fd, -5, SEEK_SET)</code> and verify that it returns <code>-1</code> with <code>errno == EINVAL</code> while leaving the file offset unchanged.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            From offset <code>1,000,005</code>, the first 5 bytes (<code>1,000,005..1,000,009</code>) fall inside the hole and read as <code>0x00</code>; the remaining 10 bytes (<code>1,000,010..1,000,019</code>) read as ASCII <code>'0'</code> (<code>0x30</code>) through <code>'9'</code> (<code>0x39</code>). Calling <code>lseek(fd, -5, SEEK_SET)</code> fails immediately with <code>EINVAL</code>, and a subsequent <code>lseek(fd, 0, SEEK_CUR)</code> confirms the offset remains at <code>1,000,020</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-4/module-e.html" data-prev-link>&larr; Prev: 4e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 5b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>10c: Virtual Address Space &amp; Memory Layout &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Process virtual memory layout on x86-64 Linux: text, initialized data, zero-filled BSS, heap and sbrk(0) program break, downward stack, dynamic libraries, ASLR/PIE, etext/edata/end, and displayvm.c."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-10-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 10 &middot; 10c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 10 &middot; Module 10c</p>
+        <h1>Virtual Address Space &amp; Memory Layout</h1>
+        <p>
+          Mapping a running process in virtual memory: text, initialized data, BSS, the <code>sbrk()</code> heap break, downward-growing stack frames, shared libraries, ASLR randomization, and inspecting symbol addresses with <code>displayvm.c</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 10 modules">
+          <a href="module-a.html" data-module-id="part-10-a">10a</a>
+          <a href="module-b.html" data-module-id="part-10-b">10b</a>
+          <a href="module-c.html" class="active" data-module-id="part-10-c">10c</a>
+          <a href="module-d.html" data-module-id="part-10-d">10d</a>
+          <a href="module-e.html" data-module-id="part-10-e">10e</a>
+          <a href="module-f.html" data-module-id="part-10-f">10f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          When the kernel loads an ELF binary, it hands the process a vast virtual address canvas (128 TB or more on 64-bit Linux) mostly filled with unmapped gaps. Only the touched pages inside five distinct regions—text, initialized data, BSS, heap, and stack—plus dynamically mapped libraries consume actual physical RAM frames.
+        </p>
+      </div>
+
+      <h2>User-Space Regions &amp; Kernel Mapping</h2>
+      <p>
+        Ordered from lowest virtual addresses upward on x86-64 Linux, user space holds the <strong>text segment</strong>, <strong>initialized data segment</strong>, <strong>uninitialized data segment (BSS)</strong>, upward-growing <strong>heap</strong>, dynamically linked libraries, unallocated virtual address gap, and downward-growing <strong>user stack</strong> topped by <code>argc</code>/<code>argv</code>/environment strings.
+      </p>
+      <p>
+        Above the user stack sits the <strong>kernel-addressable</strong> high region, mapped into every process's address space (split into shared kernel code and per-process metadata + kernel stack). Unprivileged user instructions trap if they touch kernel pages, making system-call privilege transitions fast without switching address tables.
+      </p>
+
+      <h2>Text, Data, BSS, Heap &amp; Stack</h2>
+      <ul>
+        <li><strong>Text segment:</strong> Fixed-size, read-only machine code mapped shared across all processes running the same program—preventing accidental writes and saving physical RAM and swap I/O.</li>
+        <li><strong>Initialized data &amp; BSS:</strong> Explicitly initialized globals/statics sit in initialized data; uninitialized globals/statics live in <strong>BSS</strong> (<em>Block Started by Symbol</em>), which occupies zero bytes on disk in the ELF file and is zero-filled by the loader.</li>
+        <li><strong>Heap &amp; program break:</strong> Dynamic memory grows upward toward the <em>program break</em>. Calling <code>sbrk(0)</code> reads the current break (shown in <code>showbreak.c</code>), though applications must allocate via <code>malloc()</code>/<code>calloc()</code>/<code>free()</code> rather than calling <code>brk()</code> or <code>sbrk()</code> directly.</li>
+        <li><strong>Stack segment:</strong> Each function call pushes a stack frame holding locals and return addresses, growing <em>downward</em> toward lower virtual addresses.</li>
+      </ul>
+
+      <h2>ASLR &amp; Symbol Boundary Markers</h2>
+      <p>
+        Older Unix systems placed text at a predictable address (such as <code>0x08048000</code>), which made memory-corruption exploits easier. Modern Linux enables <strong>Address Space Layout Randomization (ASLR)</strong> alongside <strong>Position-Independent Executables (PIE)</strong>, shifting every region's base by a random offset on each run while preserving their relative ordering.
+      </p>
+      <p>
+        On most Unix systems, three non-standard external symbols—<code>etext</code>, <code>edata</code>, and <code>end</code>—mark the first virtual address past the text, initialized data, and BSS segments, respectively. Note that on modern systems with ASLR, <code>sbrk(0)</code> generally sits above <code>&amp;end</code> rather than equal to it.
+      </p>
+
+      <pre><code>extern int etext, edata, end;
+
+void *progbreak = sbrk(0);
+/* Typical ascending virtual addresses on x86-64 Linux:
+   sort(), main() &lt; &amp;etext &lt; title &lt; &amp;edata &lt; string, diff &lt; &amp;end
+   &lt;= *inheap &lt; progbreak &lt; write(), strcpy() [libc] &lt; i, argc, argv, envp */</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice from <code>displayvm.c</code>'s output that glibc functions such as <code>strcpy()</code> and the <code>write()</code> syscall wrapper live at high addresses <em>between</em> <code>sbrk(0)</code> and the user stack—because the dynamic linker maps shared libraries into the middle virtual memory region rather than inside the heap.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.5</span>
+        <h3>Observing ASLR vs. Non-PIE Builds with <code>displayvm.c</code> (Chapter Ex 6)</h3>
+        <p>
+          Compile a program like <code>displayvm.c</code> twice: once with default PIE flags, and once with <code>gcc -no-pie -fno-pie -O0 -o displayvm_no_pie</code>. Run each binary three times and compare which symbol addresses stay fixed and which continue shifting.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            With default PIE enabled, <em>every</em> region shifts between runs—text (<code>&amp;main</code>), data/BSS (<code>&amp;end</code>), heap (<code>sbrk(0)</code>), shared libraries (<code>&amp;write</code>), and stack (<code>&amp;i</code>). With <code>-no-pie -fno-pie</code>, the executable's own code and static segments load at fixed low addresses (near <code>0x400000</code> on x86-64), so <code>&amp;main</code>, <code>&amp;etext</code>, <code>&amp;edata</code>, and <code>&amp;end</code> become identical across every run—while the kernel's ASLR still randomizes the heap, dynamic libraries, and stack!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.6</span>
+        <h3>Comparing <code>displayvm</code> Addresses Against <code>/proc/self/maps</code></h3>
+        <p>
+          Modify a small test program that prints <code>&amp;main</code>, <code>&amp;end</code>, <code>sbrk(0)</code>, and a stack variable <code>&amp;x</code> to also pause or dump <code>/proc/self/maps</code> before exiting, matching each symbol to its kernel VMA permissions (<code>r-xp</code>, <code>r--p</code>, <code>rw-p</code>).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Open <code>/proc/self/maps</code> inside the same process and echo its lines to <code>stdout</code>. You will see <code>&amp;main</code> inside the <code>r-xp</code> executable text mapping, <code>&amp;end</code> at the top of the executable's <code>rw-p</code> BSS mapping, <code>sbrk(0)</code> at the upper limit of the <code>[heap]</code> anonymous region, <code>&amp;write</code> inside <code>libc.so.6</code>'s <code>r-xp</code> segment, and <code>&amp;x</code> near the bottom of the <code>[stack]</code> mapping.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 10b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 10d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

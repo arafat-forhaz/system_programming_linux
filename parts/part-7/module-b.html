@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>7b: Stream Positioning (telldir / seekdir), scandir() &amp; Sorting spl_ls3 &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Rewinding and bookmarking directory streams with rewinddir(), telldir(), and seekdir() cookies, feature-testing d_type in isdir(), building two-pass spl_ls2, and mastering scandir() function pointers and alphasort() in spl_ls3."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-7-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 7 &middot; 7b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 7 &middot; Module 7b</p>
+        <h1>Stream Positioning (<code>telldir</code> / <code>seekdir</code>), <code>scandir()</code> &amp; Sorting <code>spl_ls3</code></h1>
+        <p>
+          Saving and jumping across directory positions with opaque stream cookies, grouping directories before files in <code>spl_ls2</code>, and replacing manual stream loops with <code>scandir()</code> filter and comparator callbacks in <code>spl_ls3</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 7 modules">
+          <a href="module-a.html" data-module-id="part-7-a">7a</a>
+          <a href="module-b.html" class="active" data-module-id="part-7-b">7b</a>
+          <a href="module-c.html" data-module-id="part-7-c">7c</a>
+          <a href="module-d.html" data-module-id="part-7-d">7d</a>
+          <a href="module-e.html" data-module-id="part-7-e">7e</a>
+          <a href="module-f.html" data-module-id="part-7-f">7f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A directory stream behaves like a forward-only tape with bookmarks: <code>rewinddir()</code> jumps back to the beginning for a second pass, while <code>telldir()</code> and <code>seekdir()</code> save and restore opaque position cookies so you can defer selected entries. When you need full filtering and sorting at once, <code>scandir()</code> encapsulates the whole loop and hands you a sorted <code>struct dirent **</code> array.
+        </p>
+      </div>
+
+      <h2>Rewinding and Bookmarking: <code>rewinddir()</code>, <code>telldir()</code> &amp; <code>seekdir()</code></h2>
+      <p>
+        When one pass over a directory is not enough—such as counting matching entries before printing them—<code>void rewinddir(DIR *dirp)</code> resets the stream to its start. For finer random access, <code>long telldir(DIR *dirp)</code> captures the position of the <em>next</em> unread entry, and <code>void seekdir(DIR *dirp, long loc)</code> jumps the iterator back to that saved entry.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Never treat the <code>long</code> returned by <code>telldir()</code> as a byte offset! Modern filesystems index directories with hash tables or B-trees, so <code>telldir()</code> returns an opaque <em>cookie</em> meaningful only to <code>seekdir()</code> on the same open stream. Also always call <code>telldir(dirp)</code> <strong>before</strong> calling <code>readdir(dirp)</code> if you want the bookmark of the entry you are about to read.
+        </p>
+      </div>
+
+      <h2>Feature-Testing <code>d_type</code> &amp; Building Two-Pass <code>spl_ls2</code></h2>
+      <p>
+        To print all subdirectories before nondirectories without calling <code>stat()</code> needlessly, we write <code>BOOL isdir(const struct dirent *direntp)</code> guarded by <code>_DIRENT_HAVE_D_TYPE</code>:
+      </p>
+
+      <pre><code>BOOL isdir(const struct dirent *direntp)
+{
+#ifdef _DIRENT_HAVE_D_TYPE
+    if (direntp-&gt;d_type != DT_UNKNOWN)
+        return direntp-&gt;d_type == DT_DIR;
+#endif
+    struct stat statbuf;
+    if (stat(direntp-&gt;d_name, &amp;statbuf) == -1)
+        return FALSE;
+    return S_ISDIR(statbuf.st_mode);
+}</code></pre>
+
+      <p>
+        Notice that even when <code>_DIRENT_HAVE_D_TYPE</code> is defined, some filesystems return <code>DT_UNKNOWN</code>, making a <code>stat()</code> fallback good practice. Using <code>isdir()</code>, <code>spl_ls2.c</code> runs <code>telldir()</code> before each <code>readdir()</code>: directories print immediately with a trailing <code>/</code>, while nondirectory positions go onto a <code>poslist</code> linked list (<code>save()</code>), then <code>printlist()</code> calls <code>seekdir()</code> + <code>readdir()</code> to emit them afterward before <code>eraselist()</code> frees the nodes.
+      </p>
+
+      <h2>Filtering &amp; Sorting in One Call with <code>scandir()</code></h2>
+      <p>
+        Notice that <code>spl_ls2</code> still prints entries in unordered filesystem sequence. Rather than managing streams and linked lists manually, <code>scandir()</code> opens, filters, sorts, and allocates the entry array in a single library call:
+      </p>
+
+      <pre><code>#define _DEFAULT_SOURCE
+#include &lt;dirent.h&gt;
+
+int scandir(const char *dirp, struct dirent ***namelist,
+            int (*filter)(const struct dirent *),
+            int (*compar)(const struct dirent **, const struct dirent **));
+
+int alphasort(const struct dirent **a, const struct dirent **b);
+int versionsort(const struct dirent **a, const struct dirent **b);</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>scandir()</code> Parameter</th>
+            <th>Role &amp; Memory Ownership</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>struct dirent ***namelist</code></td>
+            <td>Three levels of indirection: pass <code>&amp;namelist</code> where <code>struct dirent **namelist;</code>. <code>scandir()</code> allocates both the pointer array and each entry; the caller must <code>free(namelist[i])</code> and then <code>free(namelist)</code>.</td>
+          </tr>
+          <tr>
+            <td><code>int (*filter)(const struct dirent *)</code></td>
+            <td>Function pointer invoked per entry: return nonzero to keep, <code>0</code> to discard (e.g., <code>skipdot()</code> drops <code>"."</code> and <code>".."</code>). Pass <code>NULL</code> to keep all entries.</td>
+          </tr>
+          <tr>
+            <td><code>int (*compar)(const struct dirent **, const struct dirent **)</code></td>
+            <td>Comparator returning <code>&lt; 0</code>, <code>0</code>, or <code>&gt; 0</code>. Built-in <code>alphasort()</code> calls <code>strcoll()</code>, sorting in the active <code>LC_COLLATE</code> locale order (remember to call <code>setlocale()</code>!).</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Callbacks Inside <code>spl_ls3</code>: <code>dirsfirstsort()</code> &amp; <code>scan_one_dir()</code></h2>
+      <p>
+        In <code>spl_ls3.c</code>, we pair a custom comparator <code>dirsfirstsort()</code> with a general traversal wrapper <code>scan_one_dir(const char *dirname, void (*process)(const struct dirent *))</code>. By passing <code>process</code> as a function pointer, <code>scan_one_dir()</code> cleanly separates directory scanning and memory cleanup from per-entry action:
+      </p>
+
+      <pre><code>int dirsfirstsort(const struct dirent **a, const struct dirent **b)
+{
+    if (isdir(*a))
+        return isdir(*b) ? alphasort(a, b) : -1;
+    else
+        return isdir(*b) ? 1 : alphasort(a, b);
+}
+
+int scan_one_dir(const char *dirname, void (*process)(const struct dirent *))
+{
+    struct dirent **namelist;
+    int n = scandir(dirname, &amp;namelist, NULL, dirsfirstsort);
+    if (n &lt; 0)
+        fatal_error(errno, "scandir");
+
+    for (int i = 0; i &lt; n; i++) {
+        process(namelist[i]);
+        free(namelist[i]);
+    }
+    free(namelist);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Because <code>scandir()</code> operates on a single directory at a time, all of the APIs we have seen so far—<code>readdir()</code>, <code>seekdir()</code>, and <code>scandir()</code>—remain flat. Descending subdirectories or climbing up toward <code>/</code> requires new techniques that respect mount boundaries.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.4</span>
+        <h3>Fixing Relative Paths in <code>isdir()</code> Across Target Directories</h3>
+        <p>
+          Look closely at the <code>#else</code> fallback inside <code>isdir(const struct dirent *direntp)</code>: it calls <code>stat(direntp-&gt;d_name, &amp;statbuf)</code>. Explain why that breaks when <code>spl_ls2</code> or <code>spl_ls3</code> inspects a directory other than <code>"."</code> on a filesystem returning <code>DT_UNKNOWN</code>, and update the signature to <code>isdir_at(int dirfd, const struct dirent *direntp)</code> using <code>fstatat()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>direntp-&gt;d_name</code> is a bare filename relative to the inspected directory, not the process's current working directory—so <code>stat(direntp-&gt;d_name, &amp;statbuf)</code> looks in CWD instead and fails with <code>ENOENT</code> (or worse, stats an unrelated file with the same name!). Replace <code>stat()</code> with <code>fstatat(dirfd, direntp-&gt;d_name, &amp;statbuf, AT_SYMLINK_NOFOLLOW)</code> inside <code>spl_ls2</code> using <code>dirfd(dirp)</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.5</span>
+        <h3>Custom Filtering &amp; Size-Based Sorting with <code>scandir()</code></h3>
+        <p>
+          Write a program using <code>scandir()</code> that combines a <code>filter</code> function (omitting hidden dot-files whose names begin with <code>'.'</code>) and a custom <code>compar</code> function sorting entries from largest <code>st_size</code> to smallest (using <code>fstatat()</code> relative to the scanned directory, breaking ties with <code>alphasort()</code>).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            In <code>skip_hidden(const struct dirent *d)</code>, return <code>d-&gt;d_name[0] != '.'</code> (which filters out <code>"."</code>, <code>".."</code>, and all dotfiles in one test). Since <code>scandir()</code>'s comparator lacks a <code>dirfd</code> parameter, either open the directory fd into a file-scope variable before calling <code>scandir()</code> or <code>chdir()</code> into <code>argv[1]</code> first; compare <code>off_t</code> sizes carefully without subtracting into a 32-bit <code>int</code> (which overflows on multi-GB files!). Use <code>if (b_size &gt; a_size) return 1; if (b_size &lt; a_size) return -1; return alphasort(a, b);</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 7a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 7c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

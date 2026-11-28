@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>13a: Pipe Architecture, Kernel Buffering &amp; Read/Write Semantics &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Foundations of Unix unnamed pipes: shell pipeline origins, pipefs kernel buffering, pipe(pipefd) lifecycle, closing unused descriptors, and POSIX read/write semantics including PIPE_BUF atomicity."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-13-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 13 &middot; 13a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 13 &middot; Module 13a</p>
+        <h1>Pipe Architecture, Kernel Buffering &amp; Read/Write Semantics</h1>
+        <p>
+          How the classic Unix pipe works inside the kernel: unidirectional byte streams, <code>pipe()</code> descriptor pairs, closing unused ends to avoid deadlocks, and POSIX blocking vs. <code>PIPE_BUF</code> atomicity rules.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 13 modules">
+          <a href="module-a.html" class="active" data-module-id="part-13-a">13a</a>
+          <a href="module-b.html" data-module-id="part-13-b">13b</a>
+          <a href="module-c.html" data-module-id="part-13-c">13c</a>
+          <a href="module-d.html" data-module-id="part-13-d">13d</a>
+          <a href="module-e.html" data-module-id="part-13-e">13e</a>
+          <a href="module-f.html" data-module-id="part-13-f">13f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Think of a pipe as a kernel-managed conveyor belt of raw bytes rather than a mailbox of discrete messages. Bytes poured into the write end emerge in strict first-in, first-out order at the read end, and once a reader consumes those bytes, they vanish from the belt—no process can ever rewind or re-read them.
+        </p>
+      </div>
+
+      <h2>1. Origins &amp; Core Properties of Pipes</h2>
+      <p>
+        Every time you run a shell pipeline such as <code>last | grep 'reboot'</code>, the shell wires the standard output of the first command directly into the standard input of the second. Ken Thompson famously implemented both the <code>pipe()</code> system call and the shell pipe operator in a single night for Third Edition UNIX in 1973 after Doug McIlroy championed composable filter programs.
+      </p>
+      <p>
+        Whether you create an unnamed pipe with <code>pipe()</code> or a named pipe (FIFO), both share identical data-transfer semantics once opened. The <code>pipe(7)</code> manual page summarizes six defining rules:
+      </p>
+      <ul>
+        <li><strong>Unidirectional byte stream:</strong> Data flows strictly from the write end to the read end with no record or message boundaries; writing 100 bytes lets a reader pull 32 bytes, then 68 bytes.</li>
+        <li><strong>FIFO ordering &amp; destructive reads:</strong> Bytes arrive in exact write order, and every <code>read()</code> drains those bytes out of kernel memory so no second reader can see the same bytes.</li>
+        <li><strong>Blocking by default:</strong> Reading an empty pipe with at least one open writer blocks; reading an empty pipe when <em>all</em> write ends are closed immediately returns <code>0</code> (EOF).</li>
+        <li><strong>Finite kernel capacity:</strong> On modern Linux, an unnamed pipe defaults to 16 memory pages (<code>65,536</code> bytes on 4 KiB pages); writes to a full pipe block unless <code>O_NONBLOCK</code> is set.</li>
+        <li><strong>Atomic small writes:</strong> Writes of at most <code>PIPE_BUF</code> bytes (4,096 bytes on Linux, minimum 512 per POSIX) are guaranteed contiguous and never interleaved with concurrent writers.</li>
+        <li><strong>Non-seekable:</strong> Calling <code>lseek()</code> on either descriptor fails immediately with <code>ESPIPE</code>.</li>
+      </ul>
+
+      <h2>2. Kernel Plumbing &amp; Creating Unnamed Pipes</h2>
+      <p>
+        An unnamed pipe is created with a single system call declared in <code>&lt;unistd.h&gt;</code>:
+      </p>
+
+      <pre><code>#include &lt;unistd.h&gt;
+
+int pipe(int pipefd[2]);   /* Returns 0 on success, -1 (errno set) on error */</code></pre>
+
+      <p>
+        Calling <code>pipe(pipefd)</code> allocates two open file descriptions inside a hidden, unmounted kernel filesystem called <code>pipefs</code> along with an in-memory inode and kernel page buffer—zero disk blocks are ever touched. Descriptor <code>pipefd[0]</code> refers to the <strong>read end</strong>, and <code>pipefd[1]</code> refers to the <strong>write end</strong>.
+      </p>
+      <p>
+        Because an unnamed pipe has no filesystem path, only processes that inherit its descriptors across <code>fork()</code> (parent-child or sibling pairs) can share it. Creating the pipe <em>before</em> calling <code>fork()</code> is mandatory so both processes receive descriptors pointing to the same kernel pipe object.
+      </p>
+
+      <pre><code>#include &lt;errno.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;unistd.h&gt;
+
+enum { READ_FD = 0, WRITE_FD = 1 };
+
+int main(int argc, char *argv[])
+{
+    int pipefd[2];
+    char ch;
+
+    if (argc &lt; 2) {
+        fprintf(stderr, "Usage: %s &lt;message&gt;\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (pipe(pipefd) == -1) {
+        perror("pipe");
+        return EXIT_FAILURE;
+    }
+
+    switch (fork()) {
+    case -1:
+        perror("fork");
+        return EXIT_FAILURE;
+    case 0: { /* Child: reader */
+        const char prefix[] = "Child received: ";
+        close(pipefd[WRITE_FD]); /* Crucial: close unused write end */
+        write(STDOUT_FILENO, prefix, sizeof(prefix) - 1);
+        while (read(pipefd[READ_FD], &amp;ch, 1) &gt; 0)
+            write(STDOUT_FILENO, &amp;ch, 1);
+        write(STDOUT_FILENO, "\n", 1);
+        close(pipefd[READ_FD]);
+        _exit(EXIT_SUCCESS);
+    }
+    default: /* Parent: writer */
+        close(pipefd[READ_FD]); /* Close unused read end */
+        write(pipefd[WRITE_FD], argv[1], strlen(argv[1]));
+        close(pipefd[WRITE_FD]); /* Sends EOF once child drains pipe */
+        wait(NULL);
+        return EXIT_SUCCESS;
+    }
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Forgetting to close unused pipe descriptors is the single most common pipe deadlock bug. As long as <em>any</em> process—even the reader itself!—keeps a copy of <code>pipefd[1]</code> open, the kernel assumes more data might arrive later, so <code>read()</code> on an empty pipe sleeps forever instead of returning <code>0</code> (EOF). Likewise, if a writer leaves <code>pipefd[0]</code> open, <code>SIGPIPE</code> / <code>EPIPE</code> will never fire when the real reader exits.
+        </p>
+      </div>
+
+      <h2>3. POSIX Read Semantics (Table 13-1)</h2>
+      <p>
+        Whether <code>read(fd, buf, n)</code> blocks, returns partial bytes, returns <code>0</code>, or fails with <code>EAGAIN</code> depends on three variables: how many bytes <code>p</code> currently sit in the buffer, whether any process still holds the write end open, and whether any writer is currently asleep waiting for buffer space.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Bytes in Pipe (<code>p</code>)</th>
+            <th>Blocking, Writer Asleep</th>
+            <th>Blocking, No Sleeping Writer</th>
+            <th>Nonblocking (<code>O_NONBLOCK</code>)</th>
+            <th>No Open Writer</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>p == 0</code></td>
+            <td>Wake writer(s), wait repeatedly until all <code>n</code> bytes are read; return <code>n</code></td>
+            <td>Block until data arrives; copy available bytes and return count</td>
+            <td>Return <code>-1</code> with <code>errno = EAGAIN</code></td>
+            <td>Return <code>0</code> immediately (EOF)</td>
+          </tr>
+          <tr>
+            <td><code>0 &lt; p &lt; n</code></td>
+            <td>Copy <code>p</code> bytes and return <code>p</code>, leaving pipe empty</td>
+            <td>Copy <code>p</code> bytes and return <code>p</code>, leaving pipe empty</td>
+            <td>Copy <code>p</code> bytes and return <code>p</code></td>
+            <td>Copy <code>p</code> bytes and return <code>p</code></td>
+          </tr>
+          <tr>
+            <td><code>n &lt;= p</code></td>
+            <td>Copy <code>n</code> bytes and return <code>n</code>, leaving <code>p - n</code> bytes</td>
+            <td>Copy <code>n</code> bytes and return <code>n</code>, leaving <code>p - n</code> bytes</td>
+            <td>Copy <code>n</code> bytes and return <code>n</code></td>
+            <td>Copy <code>n</code> bytes and return <code>n</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>4. POSIX Write Semantics (Table 13-2)</h2>
+      <p>
+        Conversely, <code>write(fd, buf, n)</code> depends on whether any reader still holds <code>pipefd[0]</code> open, how many free bytes <code>f</code> remain in the pipe buffer, and how <code>n</code> compares against <code>PIPE_BUF</code> (4,096 bytes).
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Free Buffer Space (<code>f</code>)</th>
+            <th>Blocking Write (&ge;1 Reader)</th>
+            <th>Nonblocking Write (&ge;1 Reader)</th>
+            <th>No Open Reader</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>f &lt; n &lt;= PIPE_BUF</code></td>
+            <td>Block until <code>n - f</code> bytes are drained; write all <code>n</code> atomically</td>
+            <td>Return <code>-1</code> with <code>errno = EAGAIN</code> (nothing written)</td>
+            <td>Deliver <code>SIGPIPE</code>; if caught/ignored, return <code>-1</code> (<code>EPIPE</code>)</td>
+          </tr>
+          <tr>
+            <td><code>PIPE_BUF &lt; n</code></td>
+            <td>Write <code>n</code> bytes in chunks (non-atomic, blocking as needed)</td>
+            <td>If <code>f &gt; 0</code>, copy <code>f</code> bytes and return <code>f</code>; else <code>EAGAIN</code></td>
+            <td>Deliver <code>SIGPIPE</code>; if caught/ignored, return <code>-1</code> (<code>EPIPE</code>)</td>
+          </tr>
+          <tr>
+            <td><code>n &lt;= f</code></td>
+            <td>Copy all <code>n</code> bytes immediately and return <code>n</code> (atomic if <code>n &lt;= PIPE_BUF</code>)</td>
+            <td>Copy all <code>n</code> bytes immediately and return <code>n</code></td>
+            <td>Deliver <code>SIGPIPE</code>; if caught/ignored, return <code>-1</code> (<code>EPIPE</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.1</span>
+        <h3>Empirically Measuring Pipe Capacity &amp; <code>PIPE_BUF</code> Thresholds (Chapter Ex 3)</h3>
+        <p>
+          Write a C program that creates a pipe, enables <code>O_NONBLOCK</code> on both ends using <code>fcntl(fd, F_SETFL, flags | O_NONBLOCK)</code>, fills the pipe 1 byte at a time until <code>write()</code> fails with <code>EAGAIN</code> to print the exact pipe capacity, and then drains 1 byte at a time until a <code>PIPE_BUF</code>-sized write succeeds to verify the exact free-space threshold required for atomic writes.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            After calling <code>pipe(pfd)</code>, set <code>O_NONBLOCK</code> on <code>pfd[1]</code> via <code>fcntl()</code>. Loop writing 1 byte (<code>'x'</code>) and incrementing <code>cap</code> until <code>write()</code> returns <code>-1</code> with <code>errno == EAGAIN</code>; on standard Linux kernels this reports <code>65536</code> (16 &times; 4096 bytes). Next, allocate a buffer of size <code>PIPE_BUF</code> and loop: read 1 byte from <code>pfd[0]</code>, increment <code>drained</code>, and attempt <code>write(pfd[1], bigbuf, PIPE_BUF)</code>. Notice that when fewer than <code>PIPE_BUF</code> free bytes exist, the nonblocking <code>PIPE_BUF</code> write returns <code>-1</code> (<code>EAGAIN</code>), and succeeds the moment <code>drained == PIPE_BUF</code> (4096).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.2</span>
+        <h3>Diagnosing Read Deadlocks &amp; <code>SIGPIPE</code> Behavior</h3>
+        <p>
+          Modify the parent-to-child pipe example above in two separate experiments: (a) remove <code>close(pipefd[WRITE_FD])</code> from the child reader and observe why the child hangs after printing the string; (b) close <code>pipefd[READ_FD]</code> early in the child after reading 5 bytes while the parent writes a 100-byte payload with <code>SIGPIPE</code> caught vs. ignored.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            In experiment (a), the parent closes its copy of <code>pipefd[WRITE_FD]</code> and blocks forever in <code>wait(NULL)</code>, while the child stays blocked in <code>read()</code> because the child itself still owns an open write descriptor! In experiment (b), once the child closes <code>pipefd[READ_FD]</code>, zero open read ends remain. Without a handler, the parent's next <code>write()</code> triggers lethal <code>SIGPIPE</code> (termination); if <code>SIG_IGN</code> is installed for <code>SIGPIPE</code>, <code>write()</code> cleanly returns <code>-1</code> with <code>errno == EPIPE</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-12/module-f.html" data-prev-link>&larr; Prev: 12f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 13b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>13d: Streaming Shell Commands with <code>popen()</code> and <code>pclose()</code> &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Using standard C library popen() and pclose() to stream input or output to/from shell commands asynchronously: read/write/close-on-exec modes, FILE* block buffering caveats, ECHILD reaping hazards, and popen_demo.c."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-13-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 13 &middot; 13d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 13 &middot; Module 13d</p>
+        <h1>Streaming Shell Commands with <code>popen()</code> and <code>pclose()</code></h1>
+        <p>
+          Spawning shell pipelines attached to a C <code>FILE *</code> stream via <code>popen()</code>, why <code>pclose()</code> must never be replaced by <code>fclose()</code>, and managing <code>stdio</code> block buffering.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 13 modules">
+          <a href="module-a.html" data-module-id="part-13-a">13a</a>
+          <a href="module-b.html" data-module-id="part-13-b">13b</a>
+          <a href="module-c.html" data-module-id="part-13-c">13c</a>
+          <a href="module-d.html" class="active" data-module-id="part-13-d">13d</a>
+          <a href="module-e.html" data-module-id="part-13-e">13e</a>
+          <a href="module-f.html" data-module-id="part-13-f">13f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          While <code>system()</code> freezes your program until a shell command finishes and gives you zero access to its input or output bytes, <code>popen()</code> works like <code>fopen()</code> for commands: it wires a pipe between your process and <code>/bin/sh -c</code>, returns a standard <code>FILE *</code> stream, and lets both run concurrently.
+        </p>
+      </div>
+
+      <h2>1. How <code>popen()</code> &amp; <code>pclose()</code> Work Under the Hood</h2>
+      <p>
+        Declared in <code>&lt;stdio.h&gt;</code>, <code>popen()</code> creates an unnamed pipe, forks a child, redirects the appropriate standard descriptor with <code>dup2()</code>, closes any streams inherited from earlier still-open <code>popen()</code> calls in the child, and executes <code>execl("/bin/sh", "sh", "-c", command, (char *)NULL)</code>.
+      </p>
+
+      <pre><code>#include &lt;stdio.h&gt;
+
+FILE *popen(const char *command, const char *mode);
+int   pclose(FILE *stream);</code></pre>
+
+      <p>
+        The <code>mode</code> string specifies a single direction—never both—plus an optional Linux flag:
+      </p>
+      <ul>
+        <li><strong><code>"r"</code> (read from command):</strong> The child's <code>stdout</code> is wired to the pipe's write end, and the parent receives a read-only <code>FILE *</code> attached to the pipe's read end.</li>
+        <li><strong><code>"w"</code> (write to command):</strong> The child's <code>stdin</code> is wired to the pipe's read end, and the parent receives a write-only <code>FILE *</code> attached to the pipe's write end.</li>
+        <li><strong><code>"e"</code> (Linux extension, <code>"re"</code> / <code>"we"</code>):</strong> Atomically sets <code>FD_CLOEXEC</code> on the parent's returned pipe descriptor so subsequent <code>execve()</code> calls in the parent do not leak it.</li>
+      </ul>
+
+      <p>
+        When finished, you <strong>must</strong> call <code>pclose(stream)</code> rather than <code>fclose(stream)</code>. Not only does <code>pclose()</code> flush and close the underlying <code>FILE *</code>, it also calls <code>waitpid()</code> to reap the child shell and return its exit status (just like <code>wait()</code>). Using <code>fclose()</code> leaves a zombie process; conversely, if your code prematurely reaps children via a broad <code>wait(NULL)</code> or <code>SIGCHLD</code> handler before calling <code>pclose()</code>, <code>pclose()</code> fails with <code>-1</code> and sets <code>errno = ECHILD</code>.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Because <code>popen()</code> wraps the pipe descriptor in a C <code>FILE *</code> stream, <code>stdio</code> defaults to <strong>block buffering</strong> (typically 4 KiB) rather than line buffering! Writes sent via <code>fprintf(fp, ...)</code> sit in user space until the buffer fills, <code>fflush(fp)</code> is called, <code>setvbuf(fp, NULL, _IONBF, 0)</code> disables buffering, or <code>pclose()</code> flushes on close. Also remember that <code>popen()</code> inherits <code>system()</code>'s shell overhead and <code>setuid</code> security dangers—never pass unsanitized user strings into <code>popen()</code>.
+        </p>
+      </div>
+
+      <h2>2. Relaying Between Two Commands: <code>popen_demo.c</code></h2>
+      <p>
+        Although <code>popen()</code> cannot directly create a single pipe connecting two arbitrary processes without passing through your parent process, <code>popen_demo.c</code> demonstrates pairing a <code>"r"</code> stream and a <code>"w"</code> stream so the parent relays bytes from <code>argv[1]</code> to <code>argv[2]</code> and checks both exit statuses for signal termination:
+      </p>
+
+      <pre><code>#include &lt;limits.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(int argc, char *argv[])
+{
+    FILE *fin, *fout;
+    char buffer[PIPE_BUF];
+    ssize_t nbytes;
+
+    if (argc &lt; 3) {
+        fprintf(stderr, "Usage: %s &lt;cmd1&gt; &lt;cmd2&gt;\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    if ((fin = popen(argv[1], "r")) == NULL) {
+        perror("popen read");
+        return EXIT_FAILURE;
+    }
+    if ((fout = popen(argv[2], "w")) == NULL) {
+        perror("popen write");
+        pclose(fin);
+        return EXIT_FAILURE;
+    }
+
+    /* Transfer raw bytes directly via fileno() to bypass extra stdio buffering */
+    while ((nbytes = read(fileno(fin), buffer, sizeof(buffer))) &gt; 0) {
+        if (write(fileno(fout), buffer, (size_t)nbytes) == -1) {
+            perror("write");
+            break;
+        }
+    }
+    if (nbytes &lt; 0) perror("read");
+
+    int st1 = pclose(fin);
+    int st2 = pclose(fout);
+    if (st1 == -1 || st2 == -1) {
+        perror("pclose");
+        return EXIT_FAILURE;
+    }
+    if (WIFSIGNALED(st1))
+        printf("'%s' killed by signal %d\n", argv[1], WTERMSIG(st1));
+    if (WIFSIGNALED(st2))
+        printf("'%s' killed by signal %d\n", argv[2], WTERMSIG(st2));
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Notice that <code>popen_demo.c</code> closes <code>fin</code> before <code>fout</code>: closing <code>fout</code> sends EOF to <code>cmd2</code> only after all output from <code>cmd1</code> has been delivered. If you reversed the two <code>pclose()</code> calls, <code>pclose(fout)</code> would cleanly wait for <code>cmd2</code> first, though reading <code>buffer</code> via <code>fileno()</code> guarantees nothing stayed buffered inside <code>fout</code>'s <code>FILE</code> stream.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.7</span>
+        <h3>Implementing <code>mypopen()</code> &amp; <code>mypclose()</code> with Multi-Stream Tracking (Chapter Ex 2a–d)</h3>
+        <p>
+          Create <code>mypopenclose.h</code>, <code>mypopenclose.c</code>, and <code>testpopen.c</code> (adapted from <code>popen_demo.c</code>) to implement your own <code>mypopen(command, mode)</code> and <code>mypclose(fp)</code> using <code>pipe()</code>, <code>fork()</code>, <code>dup2()</code>, <code>fdopen()</code>, and <code>waitpid()</code>. Make sure your implementation handles multiple simultaneously open streams (such as <code>fin</code> and <code>fout</code> both open before either is closed!).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Store a mapping from file descriptor (or <code>FILE *</code>) to child <code>pid_t</code>—for example, a dynamically allocated array indexed by <code>fd</code> (sized via <code>sysconf(_SC_OPEN_MAX)</code>) or a linked list of <code>{ FILE *fp; pid_t pid; int fd; }</code> nodes. Inside <code>mypopen()</code>: (1) validate <code>mode</code> (<code>"r"</code> or <code>"w"</code>); (2) create <code>pipe(pfd)</code> and <code>fork()</code>; (3) in the child, close any previously opened <code>mypopen()</code> pipe descriptors tracked in your list/array (required by POSIX so later children don't hold open write ends of unrelated streams!), wire <code>dup2()</code> to <code>STDOUT_FILENO</code> (for <code>"r"</code>) or <code>STDIN_FILENO</code> (for <code>"w"</code>), close both <code>pfd[]</code> ends, and <code>execl("/bin/sh", "sh", "-c", command, (char *)NULL)</code>; (4) in the parent, close the unused pipe end, call <code>fdopen(parent_fd, mode)</code>, and record <code>pid</code> for that <code>FILE *</code>. Inside <code>mypclose(fp)</code>: look up and remove <code>pid</code>, call <code>fclose(fp)</code>, loop <code>waitpid(pid, &amp;status, 0)</code> while <code>errno == EINTR</code>, and return <code>status</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 13.8</span>
+        <h3>Thread Safety &amp; Close-on-Exec in POSIX.1-2024 <code>popen()</code> (Chapter Ex 2e)</h3>
+        <p>
+          Inspect why a naive static PID array in <code>mypopen()</code> / <code>mypclose()</code> breaks when multiple threads open streams concurrently, and how POSIX.1-2024's reference design uses mutexes, <code>FD_CLOEXEC</code>, and fork-safe descriptor cleanup to eliminate races.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            In a multithreaded process, two races occur: (1) Thread A and Thread B both insert/delete from the global PID list simultaneously, corrupting memory unless protected by a <code>pthread_mutex_t</code>; (2) Thread A calls <code>pipe()</code> without <code>O_CLOEXEC</code> right as Thread B calls <code>fork()</code> + <code>execve()</code>, leaking Thread A's pipe descriptor into Thread B's unrelated child and hanging EOF! Using <code>pipe2(pfd, O_CLOEXEC)</code> (or <code>fcntl(FD_CLOEXEC)</code> under the lock before unlocking/closing inherited descriptors in the child, remembering <code>dup2()</code> clears <code>FD_CLOEXEC</code> on the target stdin/stdout slot!) resolves both leaks cleanly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 13c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 13e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

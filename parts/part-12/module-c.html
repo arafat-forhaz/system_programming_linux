@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>12c: Race Conditions, Binary Semaphores &amp; POSIX Semaphores &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Anatomy of shared-memory race conditions, Dijkstra's atomic wait()/post() semaphore model, System V vs. POSIX semaphores, process-shared unnamed semaphores with sem_init(), and named semaphores with sem_open()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-12-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 12 &middot; 12c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 12 &middot; Module 12c</p>
+        <h1>Race Conditions, Binary Semaphores &amp; POSIX Semaphores</h1>
+        <p>
+          Preventing concurrent data corruption: how interleaved CPU instructions break shared counters, Dijkstra's atomic <code>wait()</code>/<code>post()</code> abstraction, and choosing between POSIX unnamed and named semaphores.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 12 modules">
+          <a href="module-a.html" data-module-id="part-12-a">12a</a>
+          <a href="module-b.html" data-module-id="part-12-b">12b</a>
+          <a href="module-c.html" class="active" data-module-id="part-12-c">12c</a>
+          <a href="module-d.html" data-module-id="part-12-d">12d</a>
+          <a href="module-e.html" data-module-id="part-12-e">12e</a>
+          <a href="module-f.html" data-module-id="part-12-f">12f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Even a one-line C statement like <code>counter = counter + 1;</code> compiles into separate load, add, and store machine instructions. If two processes run those steps interleaved on a shared memory variable, one update silently overwrites the other—unless an atomic <strong>binary semaphore</strong> ensures only one process enters the critical section at a time.
+        </p>
+      </div>
+
+      <h2>Anatomy of a Shared-Memory Race Condition</h2>
+      <p>
+        Purely read-only sharing never causes races, because the data never changes. The moment at least one process modifies memory read or written by another, execution order matters. Suppose <code>counter</code> starts at <code>5</code>, and processes P1 and P2 both increment it:
+      </p>
+
+      <pre><code>t0: P1 loads counter into register1    /* register1 == 5 */
+t1: P1 adds 1 to register1             /* register1 == 6 */
+t2: P2 loads counter into register2    /* register2 == 5 (stale!) */
+t3: P2 adds 1 to register2             /* register2 == 6 */
+t4: P1 stores register1 to counter     /* counter   == 6 */
+t5: P2 stores register2 to counter     /* counter   == 6 (should be 7!) */</code></pre>
+
+      <p>
+        P1's update is lost because nothing forced P2 to wait until P1 finished storing its result. Synchronization primitives—such as mutex locks (covered in later chapters) and <strong>semaphores</strong>—eliminate this interleaving.
+      </p>
+
+      <h2>Dijkstra's Semaphore Model &amp; System V vs. POSIX</h2>
+      <p>
+        Invented by Edsger Dijkstra in 1963 (originally named <code>P</code> and <code>V</code>), a semaphore is a non-negative integer supporting two indivisible, atomic kernel operations:
+      </p>
+      <ul>
+        <li><strong><code>wait(S)</code> (decrement):</strong> If <code>S &gt; 0</code>, decrements <code>S</code> and returns immediately; if <code>S == 0</code>, blocks the caller on a waitlist until another process posts, then decrements and returns.</li>
+        <li><strong><code>post(S)</code> (increment):</strong> Increments <code>S</code> and wakes one blocked waiter if any are waiting (not necessarily in strict FIFO order).</li>
+      </ul>
+      <p>
+        Initializing a semaphore to <code>1</code> and bracketing a critical section with <code>wait(S)</code> and <code>post(S)</code> creates a <strong>binary semaphore</strong> (mutual exclusion lock), whereas initializing it to <code>N &gt; 1</code> creates a <strong>counting semaphore</strong> tracking up to <code>N</code> available resources. While legacy System V semaphores (<code>semget</code>, <code>semctl</code>, <code>semop</code>) operate on semaphore <em>sets</em> and separate creation from initialization (inviting setup races), POSIX semaphores (<code>sem_overview(7)</code>, <code>&lt;semaphore.h&gt;</code>, linked with <code>-lpthread</code>) provide a clean, single-semaphore API in two flavors: <strong>unnamed</strong> and <strong>named</strong>.
+      </p>
+
+      <h2>Unnamed Semaphores in Shared Memory</h2>
+      <p>
+        An unnamed semaphore has no filesystem name—for multi-process synchronization, the <code>sem_t</code> variable itself must reside inside a shared memory region and be initialized with <code>pshared = 1</code> (whereas <code>pshared = 0</code> is for threads within one process):
+      </p>
+
+      <pre><code>typedef struct shmbuf {
+    sem_t  sem;    /* Must live inside mmap(..., MAP_SHARED) */
+    size_t count;
+} sharedmem;
+
+sem_init(&amp;shmp-&gt;sem, 1, 1); /* pshared=1 for processes, initial value=1 */
+/* Critical section in parent and child: */
+sem_wait(&amp;shmp-&gt;sem);
+shmp-&gt;count++;
+sem_post(&amp;shmp-&gt;sem);
+/* After wait(NULL) finishes: */
+sem_destroy(&amp;shmp-&gt;sem);</code></pre>
+
+      <p>
+        In <code>unnamedsem_demo.c</code>, a parent decrements and a child increments <code>shmp-&gt;count</code> one million times each: with initial value <code>1</code>, the final count is deterministically <code>0</code>; changing the initial value to <code>2</code> lets both enter simultaneously and corrupts the final count on every run!
+      </p>
+
+      <h2>Named Semaphores Across Unrelated Processes</h2>
+      <p>
+        When unrelated processes do not already share an <code>mmap()</code> region—for example, when coordinating writes to a shared file—they can open a <strong>named semaphore</strong> by passing a slash-prefixed name (<code>"/DEMOSEM"</code>, up to <code>NAME_MAX - 4</code> characters) to <code>sem_open()</code>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th><code>oflag</code></th>
+            <th>Name Already Exists</th>
+            <th>Name Does Not Exist</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>0</code></td>
+            <td>Opens existing semaphore successfully.</td>
+            <td>Fails, setting <code>errno = ENOENT</code>.</td>
+          </tr>
+          <tr>
+            <td><code>O_CREAT</code></td>
+            <td>Opens existing semaphore (ignores mode/value).</td>
+            <td>Creates new semaphore with <code>mode</code> and <code>value</code>.</td>
+          </tr>
+          <tr>
+            <td><code>O_CREAT | O_EXCL</code></td>
+            <td>Fails, setting <code>errno = EEXIST</code>.</td>
+            <td>Creates new semaphore atomically.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        On failure, <code>sem_open()</code> returns <code>SEM_FAILED</code>. Processes release their connection with <code>sem_close(sem)</code> and mark the kernel object for deletion via <code>sem_unlink(name)</code> (destroyed once all processes close it). In <code>namedsem_demo.c</code>, wrapping 8 KB <code>fprintf()</code> writes and <code>fflush()</code> inside <code>sem_wait()</code> / <code>sem_post()</code> eliminates every interleaved <code>ab</code>/<code>ba</code> line across 2,000 writes.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Note that <code>sem_getvalue()</code> exists in POSIX for inspecting a semaphore's integer value, yet it is rarely reliable for control decisions because another process can change the semaphore immediately after <code>sem_getvalue()</code> returns. Also remember that for coordinating file regions specifically, advisory file locks (<code>fcntl()</code>) are often cleaner than external named semaphores.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.5</span>
+        <h3>Determining the Maximum POSIX Semaphore Value (Chapter Ex 1)</h3>
+        <p>
+          Write a program <code>sem_maxval.c</code> that empirically discovers the maximum integer value a POSIX semaphore can attain on your Linux system, and compare your runtime result against <code>SEM_VALUE_MAX</code> or <code>sysconf(_SC_SEM_VALUE_MAX)</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            First print <code>sysconf(_SC_SEM_VALUE_MAX)</code> (and <code>SEM_VALUE_MAX</code> from <code>&lt;limits.h&gt;</code> if defined). To probe empirically, initialize an unnamed semaphore via <code>sem_init(&amp;sem, 0, SEM_VALUE_MAX)</code> (or binary-search upward starting from powers of 2 via <code>sem_init()</code> until it fails with <code>EINVAL</code>, then call <code>sem_post(&amp;sem)</code> at the boundary to confirm <code>EOVERFLOW</code>). On glibc/Linux, <code>SEM_VALUE_MAX</code> is typically <code>INT_MAX</code> (<code>2147483647</code>). Remember to compile with <code>-pthread</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 12.6</span>
+        <h3>Rewriting <code>sync_io_demo.c</code> Using Named Semaphores (Chapter Ex 2)</h3>
+        <p>
+          Replace the <code>SIGUSR1</code>/<code>SIGUSR2</code> handshake in Chapter 11's <code>sync_io_demo.c</code> with POSIX named semaphores so a producer child and consumer parent alternate reading and writing a shared file cleanly without signals or offset corruption.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Open two named semaphores before <code>fork()</code> (with <code>O_CREAT | O_EXCL</code>, then unlink right after <code>fork()</code> or in the parent at exit): <code>sem_data</code> initialized to <code>0</code> (signaling the parent that new data is ready) and <code>sem_space</code> initialized to <code>1</code> (signaling the child that it may write the next chunk), plus a shared termination flag or checking EOF/count. In each iteration, the child calls <code>sem_wait(sem_space)</code>, seeks to its saved <code>pos</code>, writes data, saves the new end offset, and calls <code>sem_post(sem_data)</code>. Symmetrically, the parent calls <code>sem_wait(sem_data)</code>, seeks to its read <code>pos</code>, drains chunks, updates its read <code>pos</code>, and calls <code>sem_post(sem_space)</code>—removing all signal handlers, <code>pause()</code>, and <code>sig_atomic_t</code> flags.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 12b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 12d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

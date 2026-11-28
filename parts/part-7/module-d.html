@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>7d: Postorder Tree Walks with nftw() &amp; Building spl_du &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Using POSIX nftw() with FTW_DEPTH, FTW_PHYS, and FTW_MOUNT, controlling open descriptor budgets (prlimit -n), maintaining level-indexed block sums in spl_du1, and deduplicating hard links by (st_ino, st_dev) via a hash table in spl_du2."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-7-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 7 &middot; 7d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 7 &middot; Module 7d</p>
+        <h1>Postorder Tree Walks with <code>nftw()</code> &amp; Building <code>spl_du</code></h1>
+        <p>
+          Replacing hand-rolled recursion with POSIX <code>nftw()</code>, managing descriptor limits and postorder callbacks, computing hierarchical 1024-byte block sums with a level invariant in <code>spl_du1</code>, and stopping hard-link double-counting in <code>spl_du2</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 7 modules">
+          <a href="module-a.html" data-module-id="part-7-a">7a</a>
+          <a href="module-b.html" data-module-id="part-7-b">7b</a>
+          <a href="module-c.html" data-module-id="part-7-c">7c</a>
+          <a href="module-d.html" class="active" data-module-id="part-7-d">7d</a>
+          <a href="module-e.html" data-module-id="part-7-e">7e</a>
+          <a href="module-f.html" data-module-id="part-7-f">7f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A utility like <code>du</code> must print every subdirectory's disk total <em>before</em> printing its parent—a <strong>postorder traversal</strong>. POSIX <code>nftw()</code> automates the traversal, symlink-cycle prevention, and mount-point guarding via <code>FTW_DEPTH | FTW_PHYS | FTW_MOUNT</code>, leaving only one puzzle: because <code>nftw()</code> passes no user-data pointer to its callback, we track per-depth running totals in file-scope storage and deduplicate multi-link inodes by <code>(st_ino, st_dev)</code>.
+        </p>
+      </div>
+
+      <h2>Walking Trees with <code>nftw()</code></h2>
+      <p>
+        Defined in <code>&lt;ftw.h&gt;</code> when <code>#define _XOPEN_SOURCE 700</code> (or <code>&gt;= 500</code>) is set, <code>nftw()</code> replaces the deprecated <code>ftw()</code>. It visits every node under <code>dirpath</code> and invokes a caller-supplied callback <code>fn(fpath, sb, typeflag, ftwbuf)</code>:
+      </p>
+
+      <pre><code>#define _XOPEN_SOURCE 700
+#include &lt;ftw.h&gt;
+
+int nftw(const char *dirpath,
+         int (*fn)(const char *fpath, const struct stat *sb,
+                   int typeflag, struct FTW *ftwbuf),
+         int nopenfd, int flags);</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>nftw()</code> Mechanism</th>
+            <th>Key Flags, Constants &amp; Behavior</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>nopenfd</code> &amp; <code>prlimit -n</code></td>
+            <td>Caps simultaneous open directory descriptors (one per ancestor level for speed). Exceeding <code>nopenfd</code> forces closing/reopening parent handles; exceeding the process <code>NOFILE</code> limit (inspectable via <code>prlimit -n</code>) fails with <code>EMFILE</code>.</td>
+          </tr>
+          <tr>
+            <td><code>flags</code> bitmask</td>
+            <td><code>FTW_DEPTH</code> switches from preorder to <strong>postorder</strong>; <code>FTW_PHYS</code> visits symlinks without following targets; <code>FTW_MOUNT</code> stays on the root's filesystem; <code>FTW_CHDIR</code> chdirs into each directory; GNU <code>FTW_ACTIONRETVAL</code> lets <code>fn()</code> return <code>FTW_SKIP_SIBLINGS</code> or <code>FTW_SKIP_SUBTREE</code>.</td>
+          </tr>
+          <tr>
+            <td><code>typeflag</code> values</td>
+            <td><code>FTW_F</code> (file), <code>FTW_D</code> (dir preorder), <code>FTW_DP</code> (dir postorder), <code>FTW_DNR</code> (unreadable dir), <code>FTW_NS</code> (<code>stat</code> failed—<code>sb</code> undefined!), <code>FTW_SL</code> (symlink under <code>FTW_PHYS</code>), <code>FTW_SLN</code> (dangling symlink).</td>
+          </tr>
+          <tr>
+            <td><code>struct FTW *ftwbuf</code></td>
+            <td>Provides <code>base</code> (byte offset of filename inside <code>fpath</code>, so <code>fpath + ftwbuf-&gt;base</code> yields basename) and <code>level</code> (depth below <code>dirpath</code>, where root is <code>0</code>).</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        In our visualization tool <code>nftw_demo.c</code> (which supports <code>-d</code>, <code>-p</code>, and <code>-m</code>), setting <code>4 * ftwbuf-&gt;level</code> spaces via <code>memset()</code> indents each basename proportionally to depth. Notably, running without <code>-p</code> follows symlinks yet automatically avoids infinite cycles because <code>nftw()</code> never reports the same target twice.
+      </p>
+
+      <h2>The Level-Sum Invariant in <code>spl_du1</code></h2>
+      <p>
+        Because <code>nftw()</code> callbacks accept no custom context pointer, <code>spl_du1.c</code> keeps <code>static uintmax_t total_usage[MAXDEPTH]</code> and <code>static int prev_level</code> at file scope (resetting <code>total_usage</code> to zero and <code>prev_level = -1</code> before each walk). In postorder traversal, <code>file_usage()</code> converts 512-byte <code>sb-&gt;st_blocks</code> to 1024-byte units (<code>sb-&gt;st_blocks / 2</code>) and maintains a simple invariant: after visiting any node at <code>cur_level</code>, <code>total_usage[cur_level]</code> equals the sum of all completed left siblings at <code>cur_level</code> plus the current node's subtree:
+      </p>
+      <ul>
+        <li><strong><code>prev_level &lt; cur_level</code> (descended to leftmost leaf, or first node):</strong> Initialize <code>cur_usage = sb-&gt;st_blocks / 2</code> and assign <code>total_usage[cur_level] = cur_usage</code>.</li>
+        <li><strong><code>prev_level == cur_level</code> (visiting a right sibling):</strong> Set <code>cur_usage = sb-&gt;st_blocks / 2</code> and accumulate <code>total_usage[cur_level] += cur_usage</code>.</li>
+        <li><strong><code>prev_level &gt; cur_level</code> (returning up to a parent directory):</strong> Add the completed child level to the directory's own blocks: <code>cur_usage = total_usage[prev_level] + sb-&gt;st_blocks / 2</code>, add <code>cur_usage</code> into <code>total_usage[cur_level]</code>, and crucially reset <code>total_usage[prev_level] = 0</code> so completed cousins never leak into the next subtree!</li>
+      </ul>
+
+      <h2>Preventing Hard-Link Double Counting in <code>spl_du2</code></h2>
+      <p>
+        Testing <code>spl_du1</code> on a directory containing three hard links to a 560-block file (<code>ln d1 d2; ln d1 d3</code>) exposes a major bug: <code>spl_du1</code> counts the same file three times (<code>1684</code> total instead of <code>564</code>)! Standard <code>du</code> prints and counts a multi-link inode only once per invocation.
+      </p>
+      <p>
+        To fix this even when crossing mount points (<code>FTW_MOUNT</code> disabled), we cannot track <code>st_ino</code> alone—two separate mounted filesystems can share identical inode numbers! Instead, <code>spl_du2.c</code> maintains a hash table <code>visited</code> keyed by <code>(st_ino, st_dev)</code> whenever a nondirectory entry has <code>sb-&gt;st_nlink &gt; 1</code>:
+      </p>
+
+      <pre><code>if (prev_level == cur_level) {
+    if (sb-&gt;st_nlink == 1) {
+        cur_usage = sb-&gt;st_blocks / 2;
+        total_usage[cur_level] += cur_usage;
+    } else if (!was_visited(sb-&gt;st_ino, sb-&gt;st_dev)) {
+        cur_usage = sb-&gt;st_blocks / 2;
+        total_usage[cur_level] += cur_usage;
+        if (!mark_visited(sb-&gt;st_ino, sb-&gt;st_dev))
+            fatal_error(-1, "Could not insert inode into hash table");
+    } else {
+        already_visited = TRUE;
+    }
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          For simplicity, the textbook encodes <code>(inode, dev)</code> as <code>inode * dev</code> inside <code>was_visited()</code>; in production code, pairing <code>st_dev</code> and <code>st_ino</code> explicitly in the hash key (e.g., a struct key compared for exact equality) avoids accidental collisions when distinct pairs happen to share the same product! Also check <code>tflag != FTW_NS</code> before reading <code>sb-&gt;st_blocks</code>, since <code>sb</code> is undefined when <code>stat()</code> fails.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.8</span>
+        <h3>Writing a Recursive <code>spl_du</code> Using <code>scandir()</code> (Chapter Ex 6)</h3>
+        <p>
+          Implement <code>spl_du</code> without <code>nftw()</code> or file-scope level arrays by writing a recursive function backed by <code>scandir()</code> that returns each subdirectory's total 1K-block usage directly via its return value (<code>uintmax_t dir_usage(const char *path, ...)</code>). Pass the visited set pointer explicitly as a parameter instead of using globals.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Call <code>lstat(path, &amp;sb)</code> on <code>path</code> first to seed <code>uintmax_t sum = sb.st_blocks / 2</code>. Scan <code>path</code> with <code>scandir(path, &amp;namelist, skipdot, alphasort)</code>. For each entry, build <code>child = path + "/" + d_name</code> and <code>lstat(child, &amp;csb)</code>: if <code>S_ISDIR(csb.st_mode)</code>, recursively add <code>dir_usage(child, visited)</code>; otherwise (if <code>st_nlink == 1</code> or not yet in <code>visited</code>) add <code>csb.st_blocks / 2</code> and print the child line. Finally print <code>sum</code> and <code>path</code> before returning <code>sum</code>—pure postorder with zero global state!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.9</span>
+        <h3>Adding Depth Limiting (<code>-d maxlevel</code>) to <code>spl_du2</code> (Chapter Ex 7)</h3>
+        <p>
+          Add GNU-style <code>-d maxlevel</code> option parsing via <code>getopt(argc, argv, "d:")</code> to <code>spl_du2</code> so that entries deeper than <code>maxlevel</code> are excluded from output (or not printed past <code>maxlevel</code>). Decide carefully whether deeper files should still contribute to their ancestor directory's summarized block total!
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Parse <code>maxlevel</code> with <code>strtol()</code> (rejecting negative numbers). If you still want parent directories at depth &le; <code>maxlevel</code> to show accurate cumulative disk usage (matching <code>du -a -d 1</code>), keep accumulating <code>total_usage[]</code> at every level inside <code>file_usage()</code> and simply gate the <code>printf("%ju\t%s\n", ...)</code> call on <code>cur_level &lt;= maxlevel</code>! If the specification asks to skip deeper entries completely, check <code>if (maxlevel &gt;= 0 &amp;&amp; ftwbuf-&gt;level &gt; maxlevel) return 0;</code> at the top of <code>file_usage()</code> (and test what happens to <code>prev_level</code>).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 7c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 7e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

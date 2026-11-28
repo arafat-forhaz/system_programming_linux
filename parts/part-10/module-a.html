@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>10a: Process Identity, Trees, Groups &amp; Sessions &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="User-visible process concepts: POSIX.1-2024 process definition, the init-rooted process tree, process groups and job control via setpgid()/getpgrp(), sessions and setsid() daemons, and foreground vs. background terminal signals."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-10-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 10 &middot; 10a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 10 &middot; Module 10a</p>
+        <h1>Process Identity, Trees, Groups &amp; Sessions</h1>
+        <p>
+          How Linux organizes running processes from the outside: the <code>init</code>-rooted family tree, job-control process groups, login sessions with controlling terminals, and foreground versus background signal delivery.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 10 modules">
+          <a href="module-a.html" class="active" data-module-id="part-10-a">10a</a>
+          <a href="module-b.html" data-module-id="part-10-b">10b</a>
+          <a href="module-c.html" data-module-id="part-10-c">10c</a>
+          <a href="module-d.html" data-module-id="part-10-d">10d</a>
+          <a href="module-e.html" data-module-id="part-10-e">10e</a>
+          <a href="module-f.html" data-module-id="part-10-f">10f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A process is not permanently bound to a single program—POSIX.1-2024 defines it as an <em>address space with one or more threads executing inside it</em>, plus system resources. Just as a person keeps their identity when switching jobs, a process keeps its PID, parent, group, and session even when it replaces the program it runs.
+        </p>
+      </div>
+
+      <h2>The Process Tree</h2>
+      <p>
+        At boot, the kernel starts a single root process—<code>init</code> (usually <code>systemd</code>) with <strong>PID 1</strong>. Every other live process on the system is created directly or indirectly by an existing parent process, forming a strict family tree inspectable with <code>ps -e</code> or <code>pstree</code>.
+      </p>
+      <p>
+        Unix terminology follows family relationships: the creator is the <strong>parent</strong> (<code>PPID</code>), the created process is the <strong>child</strong>, processes sharing a parent are <strong>siblings</strong>, and <code>init</code> is the universal <strong>ancestor</strong> of all other active processes.
+      </p>
+
+      <h2>Process Groups &amp; Job Control</h2>
+      <p>
+        When you run a shell pipeline such as <code>cat | sort | uniq | wc</code>, pressing <code>CTRL-C</code> must stop every command in the pipeline at once. Modern Unix shells solve this by placing all child processes of a pipeline into one <strong>process group</strong>, where the first process's PID becomes the group's <strong>PGID</strong> (the group leader) and every member inherits that value as its <code>PGRP</code>.
+      </p>
+      <p>
+        You can view PIDs, parent PIDs, and group IDs together with <code>ps -opid,ppid,pgrp,cmd</code>, or signal an entire group by passing its negated PGID to <code>kill</code> (for example, <code>kill -SIGINT -16779</code>).
+      </p>
+
+      <pre><code>#include &lt;sys/types.h&gt;
+#include &lt;unistd.h&gt;
+
+pid_t getpgrp(void);               /* POSIX.1: caller's process group ID */
+pid_t getpgid(pid_t pid);          /* Group ID of pid (0 = caller)       */
+int setpgid(pid_t pid, pid_t pgid);</code></pre>
+
+      <p>
+        Avoid the legacy BSD/System V <code>getpgrp(pid)</code> and <code>setpgrp()</code> variants in new code. With POSIX <code>setpgid()</code>, calling <code>setpgid(0, 0)</code> makes the caller a new group leader (<code>PGRP = PID</code>), while <code>setpgid(pid, pgid)</code> lets a shell move a child into another group within the same session.
+      </p>
+
+      <h2>Sessions &amp; Controlling Terminals</h2>
+      <p>
+        A <strong>session</strong> groups all process groups tied to a single login or terminal window, identified by a <strong>session ID (SID)</strong>. One process—the <strong>session leader</strong> (<code>SID == PID</code>, typically your login shell)—anchors the session to its <strong>controlling terminal</strong> (<code>tty</code>).
+      </p>
+      <p>
+        Any process that is <em>not</em> already a process group leader can call <code>setsid()</code> to create a brand-new session and process group (setting <code>SID = PGRP = PID</code>) with no controlling terminal. Daemon services use this exact step to detach from interactive terminal interrupts, whereas <code>getsid(pid)</code> inspects an existing process's session.
+      </p>
+
+      <h2>Foreground vs. Background Groups</h2>
+      <p>
+        Within a session, any number of process groups may run in the <strong>background</strong> (started with <code>&amp;</code>), while at most one group occupies the <strong>foreground</strong> and owns terminal input:
+      </p>
+      <ul>
+        <li><strong>Terminal I/O control:</strong> Background processes attempting to read from the controlling terminal receive <code>SIGTTIN</code> (stopping them); writing may trigger <code>SIGTTOU</code> depending on shell/terminal settings.</li>
+        <li><strong>Keyboard &amp; hangup signals:</strong> Keystrokes like <code>CTRL-C</code> (<code>SIGINT</code>) hit only the foreground group, whereas closing the terminal sends <code>SIGHUP</code> across the session—unless a background job was launched under <code>nohup</code>.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          In shell output such as <code>ps -opid,ppid,pgrp,sid,tty,cmd</code>, the session leader (e.g., <code>bash</code>) shares identical values across <code>PID</code>, <code>PGRP</code>, and <code>SID</code>, while every child pipeline stage keeps the shell's <code>SID</code> even though it receives a fresh pipeline <code>PGRP</code>.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.1</span>
+        <h3>Building the <code>pgroup</code> Lookup Utility (Chapter Ex 3)</h3>
+        <p>
+          Write a command <code>pgroup &lt;pid&gt;</code> that prints the PIDs of every active process belonging to the same process group as <code>pid</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            First obtain the target's group ID via <code>pid_t target_pgid = getpgid(target_pid);</code> (handling <code>ESRCH</code> if <code>target_pid</code> does not exist). Next, iterate over numeric directories in <code>/proc</code> using <code>opendir("/proc")</code> and <code>readdir()</code> (skipping non-numeric names). For each numeric PID <code>p</code>, call <code>getpgid(p)</code>—and if it equals <code>target_pgid</code>, print <code>p</code>! Notice you do not even need to parse <code>/proc/[pid]/stat</code> when <code>getpgid(p)</code> is exposed directly by the kernel.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.2</span>
+        <h3>Building the <code>psiblings</code> Sibling Finder (Chapter Ex 4)</h3>
+        <p>
+          Write a command <code>psiblings &lt;pid&gt;</code> that prints the PIDs of all processes sharing the exact same parent process ID (<code>PPID</code>) as <code>pid</code> (excluding or clearly distinguishing <code>pid</code> itself).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Unlike <code>getpgid(p)</code>, Linux provides no <code>getppid(pid)</code> system call for arbitrary PIDs (only <code>getppid(void)</code> for the caller). Instead, write a small helper that reads <code>PPid:</code> from <code>/proc/&lt;pid&gt;/status</code> (or field 4 of <code>/proc/&lt;pid&gt;/stat</code>) to discover <code>target_ppid</code>, then scan all numeric directories in <code>/proc</code>, ignoring processes whose <code>/proc/[p]/status</code> disappears mid-scan (<code>ENOENT</code>), and print every <code>p != pid</code> whose <code>PPid</code> equals <code>target_ppid</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-9/module-f.html" data-prev-link>&larr; Prev: 9f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 10b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

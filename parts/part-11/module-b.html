@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>11b: Shared Open Files, Stream Buffering &amp; Synchronization &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="What parent and child actually share across fork(): open file descriptions and file offsets, stdio user-space buffer duplication and isatty()/fflush(), race condition probability, fcntl(O_APPEND) with atomic write(), and signal-based producer-consumer coordination."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-11-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 11 &middot; 11b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 11 &middot; Module 11b</p>
+        <h1>Shared Open Files, Stream Buffering &amp; Synchronization</h1>
+        <p>
+          Avoiding the sharpest <code>fork()</code> pitfalls: shared kernel file offsets, duplicated C library <code>FILE *</code> buffers when redirecting output, race-condition math, atomic appends via <code>fcntl()</code>, and coordinating reads and writes with signals.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 11 modules">
+          <a href="module-a.html" data-module-id="part-11-a">11a</a>
+          <a href="module-b.html" class="active" data-module-id="part-11-b">11b</a>
+          <a href="module-c.html" data-module-id="part-11-c">11c</a>
+          <a href="module-d.html" data-module-id="part-11-d">11d</a>
+          <a href="module-e.html" data-module-id="part-11-e">11e</a>
+          <a href="module-f.html" data-module-id="part-11-f">11f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Although <code>fork()</code> isolates virtual memory, it duplicates the parent's file descriptor table so every inherited descriptor points to the <em>exact same</em> kernel open file description. Parent and child therefore share a single current file offset—while simultaneously holding separate user-space copies of any unflushed <code>stdio</code> buffers.
+        </p>
+      </div>
+
+      <h2>Shared Open File Descriptions Across <code>fork()</code></h2>
+      <p>
+        Recall from Part 4 that a file descriptor is just a small integer index into a per-process table whose slots reference entries in the kernel's system-wide open file table. When a parent opens a file before calling <code>fork()</code>, the child inherits copies of those descriptors pointing to the same kernel entries.
+      </p>
+      <p>
+        Because the file access mode and current file offset live inside the kernel's open file description, any <code>read()</code>, <code>write()</code>, or <code>lseek()</code> performed by one process advances the offset seen by the other. In <code>fork_demo3.c</code>, when a parent writes <code>'p'</code> characters and a child writes <code>'c'</code> characters to a shared descriptor, the file ends up holding interleaved characters like <code>pcpcpcppcpcppcpcpccc</code> rather than overwriting one another.
+      </p>
+
+      <h2>The <code>stdio</code> Buffering Trap Before <code>fork()</code></h2>
+      <p>
+        User-space C stream functions such as <code>printf()</code> operate on <code>FILE</code> objects whose buffers reside inside the process's own heap/data space. By default, streams connected to an interactive terminal are <strong>line-buffered</strong> (flushed on <code>\n</code>), whereas streams redirected to a file or pipe become <strong>fully buffered</strong> (flushed only when the buffer fills, typically 4 KB or at least 256 bytes).
+      </p>
+      <p>
+        Look at what happens in <code>fork_demo4.c</code> if the parent calls <code>printf("About to create many processes...\n");</code> and immediately loops to fork four children:
+      </p>
+      <ul>
+        <li><strong>To a terminal:</strong> The trailing newline flushes the buffer before <code>fork()</code>, so the banner appears once followed by four <code>Process ID = ...</code> lines.</li>
+        <li><strong>Piped (<code>./fork_demo4 | cat</code>):</strong> Full buffering keeps the banner sitting inside the parent's user-space buffer. Every forked child inherits that buffered string and flushes its own copy before exiting—printing the banner multiple times!</li>
+      </ul>
+
+      <pre><code>printf("About to create many processes...\n");
+if (!isatty(fileno(stdout))) {
+    fflush(stdout);
+}</code></pre>
+
+      <p>
+        Calling <code>fflush(stdout)</code> whenever <code>isatty(fileno(stdout))</code> is false (or unconditionally before <code>fork()</code>) drains the buffer once in the parent so children start with empty stream buffers.
+      </p>
+
+      <h2>Race Conditions &amp; Atomic Appends via <code>fcntl()</code></h2>
+      <p>
+        Even with flushed buffers, concurrent writes by <code>N</code> processes using <code>printf()</code> are not atomic and can interleave or drop bytes. Modeling each process as spending fraction <code>p</code> of its time inside <code>printf()</code>, the probability that at least two processes collide simultaneously is <code>1 - ((1 - p)<sup>N</sup> + N &middot; p(1 - p)<sup>N-1</sup>)</code>—rising from <code>0.19</code> at <code>N = 16, p = 0.05</code> to <code>0.84</code> at <code>N = 64</code>.
+      </p>
+      <p>
+        Preventing output races requires two steps: switch from buffered <code>printf()</code> to unbuffered <code>write()</code> (atomic since Linux 3.14), and ensure the <code>O_APPEND</code> status flag is enabled so each write atomically seeks to the end of the file first. Because standard streams are opened before <code>main()</code> starts, use <code>fcntl()</code> to inspect and update <code>STDOUT_FILENO</code>'s status flags:
+      </p>
+
+      <pre><code>#include &lt;unistd.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;stdlib.h&gt;
+
+int flags = fcntl(STDOUT_FILENO, F_GETFL);
+if (flags == -1) {
+    exit(EXIT_FAILURE);
+}
+flags |= O_APPEND;
+if (fcntl(STDOUT_FILENO, F_SETFL, flags) == -1) {
+    exit(EXIT_FAILURE);
+}</code></pre>
+
+      <h2>Producer-Consumer Synchronization with Signals</h2>
+      <p>
+        Setting <code>O_APPEND</code> solves concurrent appends, but fails when one process writes sequentially at the end while another reads from the beginning—because both share the single kernel file offset. Without coordination, each process's <code>lseek()</code> corrupts the other's position.
+      </p>
+      <p>
+        In <code>sync_io_demo.c</code>, a child producer and parent consumer take turns using <code>SIGUSR1</code> (turn handoff) and <code>SIGUSR2</code> (end-of-stream flag via <code>volatile sig_atomic_t done</code>). Each side records its own local <code>pos</code>, seeks with <code>lseek(fd, pos, SEEK_SET)</code>, performs its I/O, saves the new offset, and calls <code>kill()</code> followed by <code>pause()</code>. While instructive, alternating signals is slow and still fragile under races—in Module 11d we will eliminate the shared-offset race entirely with <code>pread()</code>, and later chapters introduce pipes and IPC.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Beware of passing a <code>FILE *</code> pointer like <code>stdout</code> to <code>fcntl()</code>—<code>fcntl()</code> expects an integer file descriptor such as <code>STDOUT_FILENO</code> or <code>fileno(stdout)</code>. Always pair <code>F_GETFL</code> with <code>F_SETFL</code> rather than overwriting flags blindly, so you preserve existing access modes and flags.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.3</span>
+        <h3>Predicting Piped Output in <code>makechildren | wc -l</code> (Chapter Ex 1d)</h3>
+        <p>
+          In Exercise 11.1's <code>makechildren</code> program (<code>N = 8</code>, printing a banner before the <code>fork()</code> loop without calling <code>fflush(stdout)</code>), what number does <code>./makechildren | wc -l</code> print, and why does it differ from running <code>./makechildren</code> directly on a terminal?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Piping to <code>wc -l</code> disconnects <code>stdout</code> from a terminal device, switching C stream buffering from line-buffered to fully buffered. The 34-byte string <code>"About to create many processes...\n"</code> remains inside the user-space buffer when the loop begins, so every single one of the <code>2<sup>8</sup> = 256</code> processes inherits that pending line in its duplicated buffer and writes <em>two</em> lines (the banner plus its <code>PID = ...</code> line) upon exiting. As a result, <code>wc -l</code> counts <strong>512 lines</strong> (<code>2 &times; 256</code>) instead of 257! Adding <code>if (!isatty(fileno(stdout))) fflush(stdout);</code> right after the first <code>printf()</code> restores the expected count of 257 lines.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.4</span>
+        <h3>Atomic Multi-Process Logging with <code>fcntl()</code> and <code>write()</code></h3>
+        <p>
+          Write a program <code>atomic_log.c</code> that opens a log file with <code>O_CREAT | O_WRONLY | O_TRUNC</code> (or uses <code>STDOUT_FILENO</code> with <code>fcntl(F_SETFL)</code> to add <code>O_APPEND</code>), forks 16 child processes, and has each child write 50 formatted lines using <code>snprintf()</code> + <code>write()</code> instead of <code>printf()</code>. Verify with <code>wc -l</code> and <code>grep</code> that no lines are truncated or intermingled.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            After calling <code>open()</code> (without <code>O_APPEND</code> initially if you want to practice <code>fcntl()</code>), read flags via <code>fcntl(fd, F_GETFL)</code>, bitwise-OR <code>O_APPEND</code>, and apply with <code>fcntl(fd, F_SETFL, flags)</code>. Inside each child (<code>pid == 0</code>), format a single line into a stack buffer with <code>int len = snprintf(buf, sizeof(buf), "PID=%d iter=%d\n", getpid(), i);</code> and emit the whole line in one <code>write(fd, buf, len)</code> call, exiting afterward with <code>_exit(0)</code> so children do not continue the fork loop. In the parent, wait for all 16 children before checking <code>wc -l</code> (expecting <code>16 &times; 50 = 800</code> intact lines).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 11a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 11c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

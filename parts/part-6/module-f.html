@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>6f: Filesystem Statistics: statfs(), statvfs() &amp; Building spl_statfs &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Comparing Linux statfs(2) and POSIX statvfs(3), combining both in a hybrid spl_statfs design, decoding f_type magic numbers via fstype2name(), fixing swapped 32-bit halves in f_fsid, and extending the API to build spl_df."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-6-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 6 &middot; 6f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 6 &middot; Module 6f</p>
+        <h1>Filesystem Statistics: <code>statfs()</code>, <code>statvfs()</code> &amp; Building <code>spl_statfs</code></h1>
+        <p>
+          Returning to our original goal—displaying mounted filesystem attributes like <code>stat -f</code>—by weighing Linux <code>statfs(2)</code> against POSIX <code>statvfs(3)</code>, untangling <code>f_fsid</code> byte ordering, decoding kernel magic numbers, and stepping toward <code>df</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 6 modules">
+          <a href="module-a.html" data-module-id="part-6-a">6a</a>
+          <a href="module-b.html" data-module-id="part-6-b">6b</a>
+          <a href="module-c.html" data-module-id="part-6-c">6c</a>
+          <a href="module-d.html" data-module-id="part-6-d">6d</a>
+          <a href="module-e.html" data-module-id="part-6-e">6e</a>
+          <a href="module-f.html" class="active" data-module-id="part-6-f">6f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Unlike file attributes governed cleanly by POSIX, filesystem statistics split across two imperfect APIs: POSIX <code>statvfs(3)</code> gives clean standard types (<code>f_bsize</code>, <code>f_frsize</code>, <code>f_blocks</code>, <code>f_files</code>) but omits the filesystem type, while Linux <code>statfs(2)</code> carries <code>f_type</code> yet relies on internal glibc types and is LSB-deprecated. Calling <code>statvfs()</code> for everything except <code>f_type</code>—fetched solely from <code>statfs()</code>—gives us the cleanest hybrid solution.
+        </p>
+      </div>
+
+      <h2><code>statfs(2)</code> vs. <code>statvfs(3)</code></h2>
+      <p>
+        Any pathname located inside a mounted filesystem can be passed to <code>statfs(const char *path, struct statfs *buf)</code> (from <code>&lt;sys/vfs.h&gt;</code>) or <code>statvfs(const char *path, struct statvfs *buf)</code> (from <code>&lt;sys/statvfs.h&gt;</code>; add <code>#define _GNU_SOURCE</code> so all mount flags populate <code>f_flag</code>). Comparing the two reveals why neither alone suffices:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Dimension</th>
+            <th><code>statfs(2)</code> (<code>&lt;sys/vfs.h&gt;</code>)</th>
+            <th><code>statvfs(3)</code> (<code>&lt;sys/statvfs.h&gt;</code>)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Standard &amp; Portability</td>
+            <td>Linux-specific syscall; deprecated by the Linux Standard Base (LSB)</td>
+            <td>POSIX.1 library function (backed on Linux by <code>statfs()</code>)</td>
+          </tr>
+          <tr>
+            <td>Field Types</td>
+            <td>Uses internal glibc <code>__fsword_t</code> and opaque <code>fsid_t</code> (<code>struct { int val[2]; }</code>)</td>
+            <td>Clean <code>unsigned long</code>, <code>fsblkcnt_t</code>, and <code>fsfilcnt_t</code></td>
+          </tr>
+          <tr>
+            <td>Filesystem Type</td>
+            <td>Includes numeric magic code <code>f_type</code> (e.g., <code>0xef53</code> for Ext2/3/4)</td>
+            <td>No <code>f_type</code> member; cannot identify filesystem type directly</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Mapping <code>stat -f</code> Output &amp; Decoding <code>f_type</code></h2>
+      <p>
+        Comparing <code>stat -f /var/log</code> against <code>struct statvfs</code> identifies every field cleanly: <code>f_fsid</code> is <code>ID</code>, <code>f_namemax</code> is <code>Namelen</code>, <code>f_bsize</code> is <code>Block size</code>, and—by elimination—<code>f_frsize</code> is <code>Fundamental block size</code> (the unit in which <code>f_blocks</code>, <code>f_bfree</code>, and <code>f_bavail</code> are counted, where <code>f_bavail</code> reflects blocks available to unprivileged users).
+      </p>
+      <p>
+        One small layout quirk stands out: <code>ID</code> varies in printed width depending on the filesystem, and <code>Namelen:</code> always begins one space after the end of <code>ID</code> rather than at a fixed column. For <code>Type</code>, <code>statfs(2)</code> documents dozens of integer magic constants (such as <code>EXT2_SUPER_MAGIC 0xef53</code>, <code>TMPFS_MAGIC 0x01021994</code>, <code>MSDOS_SUPER_MAGIC 0x4d44</code>, and <code>ISOFS_SUPER_MAGIC 0x9660</code>); filtering that list with editor substitutions turns them directly into a <code>switch (statfs_buf.f_type)</code> lookup inside <code>char *fstype2name(struct statfs)</code>.
+      </p>
+
+      <h2>The <code>f_fsid</code> Byte-Order Trap (<code>fsidtest.c</code>)</h2>
+      <p>
+        Before writing the full program, a quick probe (<code>fsidtest.c</code>) tests whether printing <code>statvfs_buffer.f_fsid</code> with <code>%lx</code> matches <code>stat -c"%i" -f /var/log</code>. Surprisingly, <code>fsidtest</code> prints <code>7798a2a57e58ac74</code> while <code>stat -f</code> prints <code>7e58ac747798a2a5</code>—the upper and lower 32-bit halves are swapped because glibc packs <code>statfs.f_fsid.val[0..1]</code> into a 64-bit word!
+      </p>
+
+      <pre><code>unsigned int low  = statvfs_buf.f_fsid &amp; 0xFFFFFFFF;
+unsigned int high = (statvfs_buf.f_fsid &gt;&gt; 32) &amp; 0xFFFFFFFF;
+printf("    ID: %08x%08x", low, high);</code></pre>
+
+      <p>
+        Printing the low 32 bits followed immediately by the high 32 bits matches <code>stat -f</code> verbatim across <code>/dev</code> (<code>tmpfs</code>), USB flash drives (<code>msdos</code>, which reports zero inodes because FAT has no inode table), and optical discs (<code>isofs</code>, 2048-byte blocks).
+      </p>
+
+      <h2>Putting It Together: <code>spl_statfs.c</code></h2>
+      <p>
+        Our <code>main()</code> function verifies an argument is given, calls both <code>statvfs(argv[1], &amp;statvfs_buffer)</code> and <code>statfs(argv[1], &amp;statfs_buffer)</code>, and hands the results to <code>print_stat()</code> and <code>fstype2name()</code>:
+      </p>
+
+      <pre><code>#define _GNU_SOURCE
+#include &lt;sys/stat.h&gt;
+#include &lt;sys/vfs.h&gt;
+#include &lt;sys/statvfs.h&gt;
+#include &lt;errno.h&gt;
+#include &lt;libgen.h&gt;
+#include "common_hdrs.h"
+
+char *fstype2name(struct statfs statfs_buf)
+{
+    switch (statfs_buf.f_type) {
+    case 0xef53:     return "ext2/ext3";
+    case 0x01021994: return "tmpfs";
+    case 0x4d44:     return "msdos";
+    case 0x9660:     return "isofs";
+    case 0x9fa0:     return "proc";
+    /* Additional magic constants from statfs(2) */
+    default:         return "unknown type";
+    }
+}
+
+void print_stat(struct statvfs buf, const char *fstype)
+{
+    unsigned int low  = buf.f_fsid &amp; 0xFFFFFFFF;
+    unsigned int high = (buf.f_fsid &gt;&gt; 32) &amp; 0xFFFFFFFF;
+
+    printf("    ID: %08x%08x", low, high);
+    printf(" Namelen: %-8lu", buf.f_namemax);
+    printf("Type: %s\n", fstype);
+    printf("Block size: %-11lu", buf.f_bsize);
+    printf("Fundamental block size: %lu\n", buf.f_frsize);
+    printf("Blocks: Total: %-10lu", (unsigned long) buf.f_blocks);
+    printf("Free: %-11lu", (unsigned long) buf.f_bfree);
+    printf(" Available: %lu\n", (unsigned long) buf.f_bavail);
+    printf("Inodes: Total: %-10lu", (unsigned long) buf.f_files);
+    printf("Free: %lu\n", (unsigned long) buf.f_ffree);
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Passing a device node directly (such as <code>/dev/sda1</code>) to <code>statfs()</code> or <code>statvfs()</code> queries the filesystem mounted at <code>/dev</code> (usually <code>devtmpfs</code>), <strong>not</strong> the filesystem living on that disk partition! Tools like <code>df /dev/sda1</code> therefore inspect <code>/proc/mounts</code> via <code>getmntent(3)</code> to map a device pathname to its mount point first, then call <code>statvfs()</code> on the mount point.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.12</span>
+        <h3>Building <code>spl_df</code> for Device &amp; Directory Arguments (Chapter Ex 8)</h3>
+        <p>
+          Read <code>df(1)</code> and run plain <code>df</code> to observe its columns (<code>Filesystem</code>, <code>1K-blocks</code>, <code>Used</code>, <code>Available</code>, <code>Use%</code>, <code>Mounted on</code>). Design and write <code>spl_df.c</code> so that given a device pathname such as <code>/dev/sda1</code> (or omitting arguments to list all mounts), it prints the same usage statistics using <code>statvfs()</code> and <code>&lt;mntent.h&gt;</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Open <code>/proc/mounts</code> with <code>FILE *fp = setmntent("/proc/mounts", "r");</code> and iterate records with <code>struct mntent *ent = getmntent(fp);</code> (closing with <code>endmntent(fp)</code>). Find the entry whose <code>ent-&gt;mnt_fsname</code> matches <code>argv[1]</code> (resolving symlinks via <code>realpath()</code> if needed), then call <code>statvfs(ent-&gt;mnt_dir, &amp;sv)</code>. Convert fragment counts to 1K blocks via <code>(double)sv.f_frsize / 1024.0</code>: total is <code>f_blocks * scale</code>, used is <code>(f_blocks - f_bfree) * scale</code>, available is <code>f_bavail * scale</code>, and <code>Use%</code> follows GNU <code>df</code>'s convention <code>ceil(100.0 * used / (used + f_bavail))</code> (ignoring root-reserved blocks in the denominator!).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.13</span>
+        <h3>Verifying <code>spl_statfs</code> Across Virtual &amp; Disk Filesystems</h3>
+        <p>
+          Expand <code>fstype2name()</code> with all magic constants listed in your local <code>statfs(2)</code> man page (or <code>/usr/include/linux/magic.h</code>), compile <code>spl_statfs</code> alongside <code>fsidtest</code>, and compare <code>./spl_statfs</code> against <code>stat -f</code> across <code>/</code>, <code>/dev</code>, <code>/tmp</code>, and <code>/proc</code>. Verify why <code>%08x%08x</code> prints zero-padded 16-digit IDs while <code>stat -f</code> omits leading zeros on low-numbered filesystems.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Run <code>grep -E 'MAGIC' /usr/include/linux/magic.h</code> to extract current magic numbers directly on your host. On <code>/proc</code> (<code>PROC_SUPER_MAGIC 0x9fa0</code>), observe that <code>Blocks: Total</code>, <code>Free</code>, and <code>Available</code> are all <code>0</code> because <code>procfs</code> is a kernel-memory pseudofilesystem with no backing storage blocks. Compare <code>./fsidtest /</code> against <code>./spl_statfs /</code> to confirm the 32-bit half swap restores the exact hex ID reported by <code>stat -f -c "%i" /</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 6e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-7/module-a.html" data-next-link>Next: 7a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

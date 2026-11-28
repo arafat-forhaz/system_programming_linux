@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>7e: Stateful Tree Traversals with BSD fts &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Using the 4.4BSD fts API (fts_open, fts_read, fts_children, fts_set, fts_close) in &lt;fts.h&gt;, navigating FTSENT fields and fts_info flags, avoiding global state via fts_number and fts_pointer, and building fts_demo, findmatches, and findlinks."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-7-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 7 &middot; 7e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 7 &middot; Module 7e</p>
+        <h1>Stateful Tree Traversals with BSD <code>fts</code></h1>
+        <p>
+          Overcoming <code>nftw()</code>'s statelessness and fixed traversal order with the 4.4BSD <code>fts</code> stream handle, inspecting <code>FTSENT</code> nodes and cycle flags, and powering utilities like <code>find</code> and <code>findlinks</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 7 modules">
+          <a href="module-a.html" data-module-id="part-7-a">7a</a>
+          <a href="module-b.html" data-module-id="part-7-b">7b</a>
+          <a href="module-c.html" data-module-id="part-7-c">7c</a>
+          <a href="module-d.html" data-module-id="part-7-d">7d</a>
+          <a href="module-e.html" class="active" data-module-id="part-7-e">7e</a>
+          <a href="module-f.html" data-module-id="part-7-f">7f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          While POSIX <code>nftw()</code> locks you into an opaque callback with no custom parameters and no sibling ordering, the 4.4BSD <code>fts</code> family turns the entire directory walk into a <strong>pull-based iterator</strong> (<code>fts_open</code> / <code>fts_read</code> / <code>fts_close</code>). Every visited file arrives as an <code>FTSENT *</code> carrying its pre-fetched <code>stat</code> data, parent pointer, and application hooks (<code>fts_number</code> and <code>fts_pointer</code>)—which is why GNU coreutils (<code>rm</code>, <code>cp</code>, <code>chmod</code>) and BSD <code>find</code> are built on <code>fts</code>.
+        </p>
+      </div>
+
+      <h2>The Five Functions of <code>&lt;fts.h&gt;</code></h2>
+      <p>
+        Originating in 4.4BSD (and therefore non-POSIX, though built into glibc on Linux), <code>&lt;fts.h&gt;</code> mirrors the stream pattern of <code>opendir()</code>/<code>readdir()</code> across whole trees:
+      </p>
+
+      <pre><code>#include &lt;fts.h&gt;
+
+FTS    *fts_open(char * const *path_argv, int options,
+                 int (*compar)(const FTSENT **, const FTSENT **));
+FTSENT *fts_read(FTS *ftsp);
+FTSENT *fts_children(FTS *ftsp, int instr);
+int     fts_set(FTS *ftsp, FTSENT *f, int instr);
+int     fts_close(FTS *ftsp);</code></pre>
+
+      <p>
+        You initialize a walk by passing a <code>NULL</code>-terminated array of root paths (such as <code>char *dir[] = { argv[1], NULL };</code>), option flags (like <code>FTS_PHYSICAL</code> to inspect symlinks without dereferencing, or <code>FTS_XDEV</code> to stay on one device), and an optional sibling comparator—for instance, calling <code>strcoll((*s1)-&gt;fts_name, (*s2)-&gt;fts_name)</code> so entries sort in the active locale. Each <code>fts_read()</code> call returns one <code>FTSENT *</code>; directories appear <strong>twice</strong>, once in preorder (<code>FTS_D</code>) and again in postorder (<code>FTS_DP</code>) after all descendants finish.
+      </p>
+
+      <h2>Inside <code>FTSENT</code> &amp; <code>fts_info</code></h2>
+      <p>
+        Every <code>FTSENT</code> structure bundles path information, metadata, hierarchy links, and scratch fields so your traversal loop needs zero global arrays:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>FTSENT</code> Member</th>
+            <th>Purpose in a Traversal Loop</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>fts_path</code> / <code>fts_accpath</code> / <code>fts_name</code></td>
+            <td>Root-relative path (with <code>fts_open</code> prefix), efficient CWD-relative access path, and bare entry filename (with cached lengths <code>fts_pathlen</code> / <code>fts_namelen</code>)</td>
+          </tr>
+          <tr>
+            <td><code>fts_level</code> &amp; <code>fts_parent</code></td>
+            <td>Depth below the starting root (<code>0</code> for roots, <code>-1</code> for the synthetic parent of roots) and pointer directly up to the parent directory's <code>FTSENT</code></td>
+          </tr>
+          <tr>
+            <td><code>fts_statp</code> &amp; <code>fts_errno</code></td>
+            <td>Pre-populated <code>struct stat *</code> (unless <code>FTS_NOSTAT</code> was requested or status is <code>FTS_NS</code>/<code>FTS_DNR</code>/<code>FTS_ERR</code>, in which case <code>fts_errno</code> holds the error code)</td>
+          </tr>
+          <tr>
+            <td><code>fts_number</code> &amp; <code>fts_pointer</code></td>
+            <td>Initialized to <code>0</code> and <code>NULL</code> per node; untouched by <code>fts</code> so applications can accumulate per-directory block totals right inside <code>file-&gt;fts_parent-&gt;fts_number</code>!</td>
+          </tr>
+          <tr>
+            <td><code>fts_info</code> flags</td>
+            <td><code>FTS_F</code> (regular file), <code>FTS_D</code> / <code>FTS_DP</code> (dir preorder/postorder), <code>FTS_DC</code> (cycle detected via <code>fts_cycle</code>), <code>FTS_SL</code> / <code>FTS_SLNONE</code> (symlink / dangling symlink), <code>FTS_DNR</code> / <code>FTS_NS</code> / <code>FTS_ERR</code> (errors)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Walking &amp; Formatting with <code>fts_demo.c</code></h2>
+      <p>
+        In <code>fts_demo.c</code>, we open a single-root walk with <code>FTS_PHYSICAL</code> and a locale-aware <code>namecmp</code> comparator, skip error states and postorder directory revisits (<code>FTS_DP</code>), track the largest file via <code>file-&gt;fts_statp-&gt;st_size</code>, and indent output dynamically using <code>printf("%12ld\t%*s%s\n", ...)</code> where <code>%*s</code> consumes the runtime field width <code>4 * file-&gt;fts_level</code>:
+      </p>
+
+      <pre><code>char *dir[] = { argv[1], NULL };
+FTS *tree = fts_open(dir, FTS_PHYSICAL, namecmp);
+if (tree == NULL)
+    fatal_error(errno, "fts_open");
+
+errno = 0;
+while ((file = fts_read(tree)) != NULL) {
+    switch (file-&gt;fts_info) {
+    case FTS_DNR:
+    case FTS_ERR:
+    case FTS_NS:
+        fprintf(stderr, "Error on %s: %s\n",
+                file-&gt;fts_path, strerror(file-&gt;fts_errno));
+        continue;
+    case FTS_DP:
+        continue; /* Ignore postorder revisit */
+    }
+    if ((size_t)file-&gt;fts_statp-&gt;st_size &gt; max) {
+        max = (size_t)file-&gt;fts_statp-&gt;st_size;
+        snprintf(largest_file, sizeof(largest_file), "%s", file-&gt;fts_path);
+    }
+    printf("%12lld\t%*s%s\n", (long long)file-&gt;fts_statp-&gt;st_size,
+           4 * file-&gt;fts_level, "", file-&gt;fts_path);
+    errno = 0;
+}
+if (errno != 0)
+    fatal_error(errno, "fts_read");</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Unlike <code>nftw()</code>, <code>fts_read()</code> signals errors inside its returned loop in two ways: per-file errors return an <code>FTSENT</code> with <code>fts_info</code> set to <code>FTS_DNR</code>/<code>FTS_NS</code>/<code>FTS_ERR</code> and <code>fts_errno</code> set, while stream-level failures return <code>NULL</code> with external <code>errno != 0</code>—so reset <code>errno = 0</code> before each <code>fts_read()</code> call!
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.10</span>
+        <h3>Solving <code>findmatches</code> Using <code>fts</code> (Chapter Ex 5)</h3>
+        <p>
+          Reimplement <code>./findmatches fileglob directory_name</code> (from Exercise 7.7) using <code>fts_open()</code>, <code>fts_read()</code>, and <code>fts_close()</code> alongside <code>fnmatch(3)</code> instead of <code>scandir()</code>. Observe how clean the code becomes without global pattern variables or manual recursion!
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Open <code>fts_open(dir, FTS_PHYSICAL | FTS_NOSTAT, namecmp)</code> (adding <code>FTS_NOSTAT</code> skips unnecessary <code>stat()</code> calls when matching filenames only!). Inside the <code>while ((ent = fts_read(tree)) != NULL)</code> loop, skip <code>FTS_DP</code> so directories are tested only once on preorder (<code>FTS_D</code>), check <code>fnmatch(argv[1], ent-&gt;fts_name, 0) == 0</code>, and print <code>ent-&gt;fts_path</code>. Pass <code>""</code> or skip <code>argv[1]</code> padding—just print every matching path cleanly.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.11</span>
+        <h3>Finding Hard Links with <code>findlinks</code> (Chapter Ex 8)</h3>
+        <p>
+          Write a focused version of <code>find -samefile</code> named <code>findlinks</code> invoked as <code>./findlinks dirpath pathname</code>. Using <code>fts</code>, walk the directory tree rooted at <code>dirpath</code> and print every filename that links to the exact same underlying file as <code>pathname</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            First call <code>lstat(pathname, &amp;target_sb)</code> (exit on error) to capture the target's <code>(st_dev, st_ino)</code> pair—comparing both fields is mandatory in case <code>dirpath</code> crosses a mount point! Walk <code>dirpath</code> with <code>fts_open(roots, FTS_PHYSICAL, NULL)</code> (never <code>FTS_NOSTAT</code>, because we need <code>ent-&gt;fts_statp</code>!). Skip error entries (<code>FTS_NS</code>, <code>FTS_ERR</code>, <code>FTS_DNR</code>) and <code>FTS_DP</code>, then print <code>ent-&gt;fts_path</code> whenever <code>ent-&gt;fts_statp-&gt;st_dev == target_sb.st_dev &amp;&amp; ent-&gt;fts_statp-&gt;st_ino == target_sb.st_ino</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 7d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 7f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>5d: Building spl_lastlog: Explicit Seeking vs. API Reading &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing and implementing spl_lastlog by combining getpwent() iteration with explicit lseek() and read() calls, handling UID bounds beyond EOF, converting 32-bit compatibility timestamps safely, and comparing explicit vs. API-based file access."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-5-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 5 &middot; 5d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 5 &middot; Module 5d</p>
+        <h1>Building <code>spl_lastlog</code>: Explicit Seeking vs. API Reading</h1>
+        <p>
+          Synthesizing <code>lseek()</code> random access and <code>getpwent()</code> iteration into a working <code>lastlog</code> clone, guarding against out-of-bounds UIDs, formatting locale-aware timestamps, and contrasting two file-access paradigms.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 5 modules">
+          <a href="module-a.html" data-module-id="part-5-a">5a</a>
+          <a href="module-b.html" data-module-id="part-5-b">5b</a>
+          <a href="module-c.html" data-module-id="part-5-c">5c</a>
+          <a href="module-d.html" class="active" data-module-id="part-5-d">5d</a>
+          <a href="module-e.html" data-module-id="part-5-e">5e</a>
+          <a href="module-f.html" data-module-id="part-5-f">5f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          To print the last login for every real user without wasting work on non-existent UIDs inside sparse file holes, <code>spl_lastlog</code> fuses two distinct access patterns: it walks valid accounts via the <code>passwd</code> iterator API, then seeks straight to <code>uid &times; sizeof(struct lastlog)</code> in <code>/var/log/lastlog</code>—while checking the file's end offset so high-UID accounts that never logged in never trigger out-of-bounds reads.
+        </p>
+      </div>
+
+      <h2>Design Challenges Before Writing Code</h2>
+      <p>
+        A naive loop from <code>lowest_uid</code> to <code>highest_uid</code> fails because user IDs are non-contiguous, landing on nonexistent accounts inside file holes. Iterating with <code>getpwent()</code> fixes that by visiting only existing accounts, yet introduces three subtle edge cases:
+      </p>
+      <ul>
+        <li><strong>Accounts past EOF:</strong> If the highest UID that ever logged in is <code>1000</code>, <code>/var/log/lastlog</code> ends after record <code>1000</code>. An account with UID <code>1200</code> that never logged in lies beyond EOF. Compute <code>highest_uid = (ll_file_size / ll_struct_size) - 1</code> via <code>lseek(ll_fd, 0, SEEK_END)</code> beforehand (treating empty files as having no records) and immediately report <code>**Never logged in**</code> whenever <code>uid &gt; highest_uid</code>.</li>
+        <li><strong>Zeroed records inside holes:</strong> When <code>uid &le; highest_uid</code> sits inside a sparse hole, <code>read()</code> succeeds and returns all-zero bytes, so <code>ll_entry.ll_time == 0</code> signals <code>**Never logged in**</code>.</li>
+        <li><strong>Unsorted UIDs in <code>/etc/passwd</code>:</strong> Directory-backed or edited password files can list UIDs out of numerical order (e.g., <code>14609, 5463, 13933, ...</code>), causing <code>lseek()</code> to bounce back and forth across disk blocks. Sorting collected UIDs trades memory and sort time for sequential disk locality.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Remember the <code>__WORDSIZE_TIME64_COMPAT32</code> rule from Module 5b: assign <code>time_t ll_time = ll_entry.ll_time;</code> and pass <code>&amp;ll_time</code> to <code>localtime()</code> instead of casting <code>(time_t *)&amp;ll_entry.ll_time</code>. Also note that deleted accounts with lingering entries in <code>/var/log/lastlog</code> are skipped when driving the loop from <code>getpwent()</code>.
+        </p>
+      </div>
+
+      <h2>Implementing <code>spl_lastlog.c</code></h2>
+      <p>
+        Combining <code>_PATH_LASTLOG</code>, <code>setlocale(LC_ALL, "")</code>, bounds checking, explicit <code>lseek()</code>/<code>read()</code> transfers, and <code>strftime()</code> yields a clean clone of <code>lastlog</code>:
+      </p>
+
+      <pre><code>/* spl_lastlog.c — Report last login time for every user in /etc/passwd */
+#define _GNU_SOURCE
+#include "common_hdrs.h"
+#include &lt;lastlog.h&gt;
+#include &lt;paths.h&gt;
+#include &lt;pwd.h&gt;
+
+#define FORMAT "%c"
+
+static void print_never_logged_in(const char *uname)
+{
+    printf("%-16s %-8.8s %-16s **Never logged in**\n", uname, " ", " ");
+}
+
+int main(void)
+{
+    struct lastlog ll_entry;
+    struct passwd *pwd;
+    int ll_fd;
+    off_t ll_file_size;
+    size_t ll_struct_size = sizeof(struct lastlog);
+    ssize_t num_bytes;
+    uid_t highest_uid;
+    int has_records;
+    char lastlog_time[64];
+    struct tm *bdtime;
+
+    if ((ll_fd = open(_PATH_LASTLOG, O_RDONLY)) == -1)
+        fatal_error(errno, "while opening " _PATH_LASTLOG);
+
+    if ((ll_file_size = lseek(ll_fd, 0, SEEK_END)) == -1)
+        fatal_error(errno, "lseek");
+
+    has_records = (ll_file_size &gt;= (off_t)ll_struct_size);
+    highest_uid = has_records ? (uid_t)((ll_file_size / (off_t)ll_struct_size) - 1) : 0;
+
+    if (setlocale(LC_ALL, "") == NULL)
+        fatal_error(LOCALE_ERROR, "setlocale() could not set locale");
+
+    setpwent();
+    printf("Username         Port     From             Last Login\n");
+
+    errno = 0;
+    while ((pwd = getpwent()) != NULL) {
+        uid_t uid = pwd-&gt;pw_uid;
+        const char *username = pwd-&gt;pw_name;
+
+        if (!has_records || uid &gt; highest_uid) {
+            print_never_logged_in(username);
+        } else {
+            if (lseek(ll_fd, (off_t)uid * (off_t)ll_struct_size, SEEK_SET) == -1)
+                fatal_error(errno, "lseek");
+
+            errno = 0;
+            num_bytes = read(ll_fd, &amp;ll_entry, ll_struct_size);
+            if (num_bytes == -1)
+                fatal_error(errno, "read");
+            else if (num_bytes == 0) {
+                print_never_logged_in(username);
+            } else if ((size_t)num_bytes != ll_struct_size) {
+                fatal_error(READ_ERROR, "incomplete read of lastlog struct");
+            } else if (ll_entry.ll_time == 0) {
+                print_never_logged_in(username);
+            } else {
+#if __WORDSIZE_TIME64_COMPAT32
+                time_t ll_time = ll_entry.ll_time;
+                bdtime = localtime(&amp;ll_time);
+#else
+                bdtime = localtime(&amp;(ll_entry.ll_time));
+#endif
+                if (bdtime == NULL)
+                    fatal_error(EOVERFLOW, "localtime");
+
+                if (strftime(lastlog_time, sizeof(lastlog_time), FORMAT, bdtime) == 0)
+                    fatal_error(-1, "strftime produced an empty string");
+
+                printf("%-16s %-8.8s %-16s %s\n",
+                       username, ll_entry.ll_line, ll_entry.ll_host, lastlog_time);
+            }
+        }
+        errno = 0;
+    }
+
+    if (errno != 0 &amp;&amp; errno != ENOENT)
+        fatal_error(errno, "getpwent");
+
+    endpwent();
+    close(ll_fd);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <h2>Comparing Output with <code>diff</code> &amp; Process Substitution</h2>
+      <p>
+        Using Bash process substitution <code>&lt;(./spl_lastlog)</code> treats the program's output as a temporary file so <code>diff</code> can compare system <code>lastlog</code> against our binary line by line:
+      </p>
+
+      <pre><code>$ lastlog | diff - &lt;(./spl_lastlog)
+$ LC_TIME=es_ES.utf8 ./spl_lastlog</code></pre>
+
+      <p>
+        The only discrepancy is date formatting: <code>%c</code> delegates to the active locale (producing Spanish weekdays/months under <code>LC_TIME=es_ES.utf8</code>), whereas upstream <code>shadow-utils</code> <code>lastlog.c</code> specifies <code>"%a %b %e %H:%M:%S %z %Y"</code>.
+      </p>
+
+      <h2>Explicit Seeking &amp; Reading vs. API-Based Reading</h2>
+      <p>
+        <code>spl_lastlog</code> demonstrates a hybrid of two file-access paradigms: <strong>explicit seeking and reading</strong> (<code>lseek()</code> + <code>read()</code> on <code>lastlog</code>) alongside <strong>API-based reading</strong> (<code>setpwent()</code>/<code>getpwent()</code>/<code>endpwent()</code> on <code>passwd</code>).
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Dimension</th>
+            <th>Explicit Seeking &amp; Reading</th>
+            <th>API-Based Reading</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Transfer control</strong></td>
+            <td>Full control over exact offsets and buffer sizes</td>
+            <td>Hidden inside library implementation</td>
+          </tr>
+          <tr>
+            <td><strong>Implementation burden</strong></td>
+            <td>High: you handle alignment, EOF, and performance</td>
+            <td>Low: iterator functions handle parsing and buffering</td>
+          </tr>
+          <tr>
+            <td><strong>Stability</strong></td>
+            <td>Insulated from library API deprecations (tied to file format)</td>
+            <td>Protected from file format shifts, but coupled to API signatures</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.7</span>
+        <h3>Selecting Specific Accounts with <code>-u user1 user2 ...</code></h3>
+        <p>
+          Modify <code>spl_lastlog.c</code> to accept a <code>-u</code> flag followed by up to 16 usernames on the command line (so instead of scanning all users with <code>getpwent()</code>, it prints only the requested accounts). Hint: use <code>getpwnam()</code> to resolve each username to its <code>uid_t</code>, and handle unknown usernames gracefully.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Parse <code>-u</code> via <code>getopt(argc, argv, ":u")</code>. Once <code>-u</code> is detected, iterate over remaining non-option arguments <code>argv[optind]</code> through <code>argv[argc - 1]</code> (capping at 16). For each name, call <code>getpwnam(name)</code>; if it returns <code>NULL</code>, print a clear diagnostic to <code>stderr</code> and continue; otherwise seek directly to <code>pwd-&gt;pw_uid * ll_struct_size</code> in <code>ll_fd</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.8</span>
+        <h3>Adding Terse Output (<code>-t</code>) to Suppress Never-Logged-In Users</h3>
+        <p>
+          Add a <code>-t</code> option ("terse") to <code>spl_lastlog.c</code> that suppresses every <code>**Never logged in**</code> line and prints only users who have an actual login timestamp (<code>ll_entry.ll_time != 0</code>).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Add a boolean flag <code>int terse = 0;</code> toggled when <code>getopt()</code> sees <code>'t'</code>. Whenever the code reaches a never-logged-in branch (<code>!has_records || uid &gt; highest_uid</code>, <code>num_bytes == 0</code>, or <code>ll_entry.ll_time == 0</code>), skip calling <code>print_never_logged_in(username)</code> whenever <code>terse</code> is true.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.9</span>
+        <h3>Presorting User IDs vs. Unsorted Seeking</h3>
+        <p>
+          Write a variant of <code>spl_lastlog.c</code> that collects every <code>struct passwd</code> username and <code>pw_uid</code> from <code>getpwent()</code> into a dynamically growing array, sorts the array in ascending <code>uid</code> order with <code>qsort()</code>, and then scans <code>/var/log/lastlog</code> strictly left-to-right. Compare wall and system times of both versions using <code>/usr/bin/time -p</code> across repeated runs.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define a small struct <code>typedef struct { uid_t uid; char *name; } user_rec;</code>, grow it with <code>realloc()</code> as <code>getpwent()</code> runs (using <code>strdup(pwd-&gt;pw_name)</code>), and sort with <code>qsort()</code> comparing <code>a-&gt;uid</code> and <code>b-&gt;uid</code>. On hosts with small <code>/etc/passwd</code> files cached in RAM, timings will look nearly identical; on large LDAP/NIS systems spanning thousands of out-of-order UIDs, presorting eliminates backward seeks and improves page-cache hit rates.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 5c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 5e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

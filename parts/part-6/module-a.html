@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>6a: Disk Geometry, Drivers, Partitions &amp; Linux Filesystems &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Understanding physical disk geometry (platters, tracks, cylinders, sectors, blocks), layered disk drivers and device independence, MBR/GPT partitioning, and Linux disk, network, and pseudo-filesystems."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-6-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 6 &middot; 6a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 6 &middot; Module 6a</p>
+        <h1>Disk Geometry, Drivers, Partitions &amp; Linux Filesystems</h1>
+        <p>
+          Moving down the storage stack from files and system calls to spinning platters, hardware device drivers, logical disk partitions, and the spectrum of native, network, and memory-backed filesystems supported by Linux.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 6 modules">
+          <a href="module-a.html" class="active" data-module-id="part-6-a">6a</a>
+          <a href="module-b.html" data-module-id="part-6-b">6b</a>
+          <a href="module-c.html" data-module-id="part-6-c">6c</a>
+          <a href="module-d.html" data-module-id="part-6-d">6d</a>
+          <a href="module-e.html" data-module-id="part-6-e">6e</a>
+          <a href="module-f.html" data-module-id="part-6-f">6f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A Unix filesystem turns raw sequences of hardware blocks into structured directories, permissions, and byte streams. Yet your C programs never speak to disk controllers directly: device drivers encapsulate hardware quirks behind a uniform kernel interface, partitions carve one physical drive into isolated logical volumes, and Linux mounts everything from Ext4 disks to RAM-only <code>tmpfs</code> and kernel-state <code>/proc</code> trees into a single namespace.
+        </p>
+      </div>
+
+      <h2>Physical Disk Geometry &amp; Latency</h2>
+      <p>
+        Most persistent filesystems live on block storage devices. Inside a traditional magnetic hard disk, multiple rigid <strong>platters</strong> coated on both surfaces spin together at a fixed RPM around a central spindle.
+      </p>
+      <p>
+        Each surface encodes data in concentric circles called <strong>tracks</strong>, and the vertically aligned ring of tracks at a common radius across all surfaces forms a <strong>cylinder</strong>. Tracks are split into equal-length <strong>sectors</strong>, and one or more adjacent sectors compose a physical <strong>block</strong> (commonly 512, 1024, or 4096 bytes)—the smallest unit transferred to or from disk (sometimes grouped into larger <em>clusters</em>).
+      </p>
+      <p>
+        Because a mechanical read/write head per surface must physically move to the target track (<strong>seek time</strong>) and wait for the platter to spin the sector underneath it (<strong>rotational delay</strong>), disk transfers are orders of magnitude slower than RAM accesses—with seek time dominating startup overhead.
+      </p>
+
+      <h2>Disk Device Drivers &amp; Kernel Layering</h2>
+      <p>
+        Every hardware controller speaks its own command protocol, so the kernel isolates hardware specifics inside <strong>device drivers</strong>—kernel modules implementing standard operations that answer <code>read()</code>, <code>write()</code>, and <code>lseek()</code>.
+      </p>
+
+      <pre><code>User Space      :  System programs &amp; libraries (open, read, write, lseek)
+                       &updownarrow;  Device-independent syscall interface
+Kernel Layer    :  VFS &amp; filesystem logic (generic driver specs)
+                       &updownarrow;  Hardware-dependent kernel driver interface
+Device Drivers  :  Terminal drivers  |  Disk drivers  |  Network drivers
+                       &updownarrow;
+Hardware        :  Physical disk controllers, SSDs, NICs, TTYs</code></pre>
+
+      <p>
+        Even though each disk model requires its own controller-specific driver, every disk driver must conform to the kernel's uniform block-driver interface. That contract preserves Unix's <strong>device independence</strong>: higher kernel layers and user programs never care which vendor's drive holds their bytes.
+      </p>
+
+      <h2>Disk Partitioning: MBR, GPT &amp; Trade-offs</h2>
+      <p>
+        Rather than formatting an entire drive as one giant filesystem, drives are subdivided into non-overlapping logical disks called <strong>partitions</strong>. Sector 0 records the layout in a <strong>Master Boot Record (MBR)</strong> or, on modern systems, a <strong>GUID Partition Table (GPT)</strong>.
+      </p>
+      <p>
+        Not every partition holds a filesystem: Linux uses <strong>swap partitions</strong> to page memory out under pressure, and some databases operate on <strong>raw partitions</strong> directly to bypass filesystem caching. Partitioning brings major operational advantages—at one notable cost:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Benefit / Trade-off</th>
+            <th>Operational Impact</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Security &amp; mount options</strong></td>
+            <td>Isolate user groups onto partitions mounted <code>ro</code>, <code>noexec</code>, or <code>nosuid</code></td>
+          </tr>
+          <tr>
+            <td><strong>Tuned block sizes</strong></td>
+            <td>Match smaller blocks to root/config files and larger blocks to media stores</td>
+          </tr>
+          <tr>
+            <td><strong>Shorter head travel</strong></td>
+            <td>Confining a filesystem to fewer cylinders narrows mechanical seek distances</td>
+          </tr>
+          <tr>
+            <td><strong>Selective backups &amp; recovery</strong></td>
+            <td>Back up partitions on separate schedules and limit corruption/fsck scope</td>
+          </tr>
+          <tr>
+            <td><strong>Redundancy</strong></td>
+            <td>Maintain independent copies across partitions to survive partial disk loss</td>
+          </tr>
+          <tr>
+            <td><strong>Fixed sizing (downside)</strong></td>
+            <td>A full partition cannot grow easily without repartitioning or volume managers</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>The Zoo of Linux Filesystems</h2>
+      <p>
+        Neither POSIX nor C standardizes on-disk filesystem layouts, so Unix variants spawned dozens of designs—from Tanenbaum's <em>Minix File System</em> and BSD's <em>Berkeley Fast File System (FFS)</em> (basis for <em>UFS</em>) to Linux's native <strong>Ext</strong> lineage. Running <code>apropos filesystems</code> points to <code>filesystems(5)</code>, cataloging what your kernel supports:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Filesystem</th>
+            <th>Backing Store</th>
+            <th>Role on Linux</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>Ext2</code> / <code>Ext3</code> / <code>Ext4</code></td>
+            <td>Disk</td>
+            <td>Linux's native high-performance disk family (<code>Ext3</code> added journaling; <code>Ext4</code> boosted speed &amp; timestamps)</td>
+          </tr>
+          <tr>
+            <td><code>Minix</code> / <code>ISO9660</code></td>
+            <td>Disk / Optical</td>
+            <td>Early Linux bootstrap filesystem (Minix) and standard CD-ROM format (ISO 9660)</td>
+          </tr>
+          <tr>
+            <td><code>NFS</code></td>
+            <td>Network</td>
+            <td>Sun's Network File System accessing remote hosts over the network</td>
+          </tr>
+          <tr>
+            <td><code>tmpfs</code></td>
+            <td>Memory</td>
+            <td>Volatile RAM/swap-backed filesystem (commonly mounted on <code>/dev/shm</code> or <code>/tmp</code>)</td>
+          </tr>
+          <tr>
+            <td><code>proc</code></td>
+            <td>None (pseudo)</td>
+            <td>File-like interface exposing live kernel process and hardware structures at <code>/proc</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <code>Ext2</code> (1994), <code>Ext3</code>, and <code>Ext4</code> (2008) share a common ancestor. Because <code>Ext3</code> differs from <code>Ext2</code> primarily by adding a <strong>journal</strong>—an intent log of metadata/data changes enabling fast crash recovery without scanning every disk block—an <code>Ext2</code> volume can even be converted to <code>Ext3</code> live.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.1</span>
+        <h3>Auditing Live Partitions &amp; Mounted Filesystems</h3>
+        <p>
+          Run <code>lsblk -f</code>, <code>df -Th</code>, and <code>cat /proc/filesystems</code> on a Linux shell. Identify which mounted paths use disk-backed filesystems (such as <code>ext4</code> or <code>vfat</code>), which use <code>tmpfs</code>, and which entries in <code>/proc/filesystems</code> carry the <code>nodev</code> tag.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Entries marked <code>nodev</code> in <code>/proc/filesystems</code> (such as <code>proc</code>, <code>sysfs</code>, and <code>tmpfs</code>) require no underlying block device—they exist purely in kernel memory or across a network. Entries without <code>nodev</code> (such as <code>ext4</code>, <code>xfs</code>, or <code>iso9660</code>) correspond to block-device filesystems visible in <code>lsblk -f</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.2</span>
+        <h3>Comparing Partitioning &amp; Block-Size Policies</h3>
+        <p>
+          Suppose you are configuring a Linux workstation with one 512 GiB SSD: one partition will hold <code>/</code> (tens of thousands of small configuration files, headers, and scripts) and another will hold <code>/srv/video</code> (multi-gigabyte media assets). How should mount options and block sizes differ between the two partitions, and what hazard arises if you underestimate <code>/</code>'s size?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>/</code> benefits from a smaller block size (minimizing wasted space in partially filled final blocks across thousands of tiny files), whereas <code>/srv/video</code> benefits from larger blocks or extents to maximize sequential throughput. Furthermore, <code>/srv/video</code> can be mounted with <code>noexec,nosuid,nodev</code> for stronger security isolation. Underestimating a fixed partition's size risks running out of space—requiring backups and repartitioning unless LVM or flexible volume management is layered underneath.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-5/module-f.html" data-prev-link>&larr; Prev: 5f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 6b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

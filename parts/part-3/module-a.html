@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3a: The System Programming Workflow &amp; Common Project Library &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Learning Linux APIs through incremental utility clones, organizing shared headers with include guards, building get_long()/get_int() numeric wrappers, and archiving common code into libspl.a."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-3-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 3 &middot; 3a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 3 &middot; Module 3a</p>
+        <h1>The System Programming Workflow &amp; Common Project Library</h1>
+        <p>
+          How to master the Linux kernel API iteratively by cloning real utilities, structuring shared headers with include guards, wrapping <code>strtol()</code> and error exits, and linking against a static common library.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 3 modules">
+          <a href="module-a.html" class="active" data-module-id="part-3-a">3a</a>
+          <a href="module-b.html" data-module-id="part-3-b">3b</a>
+          <a href="module-c.html" data-module-id="part-3-c">3c</a>
+          <a href="module-d.html" data-module-id="part-3-d">3d</a>
+          <a href="module-e.html" data-module-id="part-3-e">3e</a>
+          <a href="module-f.html" data-module-id="part-3-f">3f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Attempting to memorize hundreds of system calls by reading reference manuals cover-to-cover is slow and ineffective. You retain kernel interfaces far faster by picking a familiar command-line tool, tracing which system resources it touches, building a simplified version yourself, and factoring shared boilerplate—like numeric parsing and error exits—into one reusable library.
+        </p>
+      </div>
+
+      <h2>The Five-Step Empirical Workflow</h2>
+      <p>
+        Inspired by Bruce Molay's method in <em>Understanding Unix/Linux Programming</em>, every project from here onward follows a five-step investigation loop rather than rote API memorization:
+      </p>
+      <ol>
+        <li><strong>Pick an existing utility:</strong> Choose a standard Linux command (such as <code>date</code>, <code>ls</code>, or <code>locale</code>) that interacts with kernel services.</li>
+        <li><strong>Read its Section 1 man page:</strong> Verify its user-facing options, defaults, and side effects—comparing GNU behavior (Sections 1 and 8) against the <code>1posix</code> specification when portability matters.</li>
+        <li><strong>Trace syscalls and data structures:</strong> Follow cross-references into Sections 2, 3, 5, and 7 to uncover the exact functions and kernel structures involved.</li>
+        <li><strong>Implement a focused clone:</strong> Write a simplified or customized version using those same interfaces, starting minimal and adding capabilities step by step.</li>
+        <li><strong>Evaluate and refine:</strong> Audit edge cases, error paths, and buffer limits, then fold general-purpose helpers back into shared code.</li>
+      </ol>
+      <p>
+        Because Linux and its userland utilities are open source, you can inspect real implementations whenever manual pages leave behavior ambiguous—and verify your programs against the exact man pages installed on your target distribution.
+      </p>
+
+      <h2>Project Layout, Common Headers &amp; Header Guards</h2>
+      <p>
+        Almost every system utility needs numeric argument validation, standardized error termination, and shared limit constants. Rather than duplicating that plumbing into every chapter directory, we organize the codebase around four top-level directories:
+      </p>
+      <ul>
+        <li><code>include/</code>: Holds <code>sys_hdrs.h</code> (standard OS headers such as <code>&lt;stdio.h&gt;</code>, <code>&lt;stdlib.h&gt;</code>, <code>&lt;unistd.h&gt;</code>, and <code>&lt;errno.h&gt;</code>) and <code>common_hdrs.h</code> (which pulls in <code>sys_hdrs.h</code> plus local project headers).</li>
+        <li><code>common/</code>: Source files implementing shared numeric parsing and error-handling functions.</li>
+        <li><code>lib/</code>: Compiled archive <code>libspl.a</code> created with GNU <code>ar</code>, linked into every chapter binary.</li>
+        <li><code>chapter01/</code> &hellip; <code>chapter19/</code>: Program sources specific to each chapter.</li>
+      </ul>
+
+      <pre><code>#ifndef COMMON_HDRS_H
+#define COMMON_HDRS_H
+
+#include "sys_hdrs.h"
+#include "get_nums.h"
+#include "error_exits.h"
+
+#define STRING_MAX 1024
+#define MAXLEN STRING_MAX
+
+typedef enum { FALSE, TRUE } BOOL;
+
+/* Project-defined negative error codes (distinct from positive errno values) */
+#define BAD_FORMAT_ERROR   -1
+#define TIME_ADJUST_ERROR  -2
+#define LOCALE_ERROR       -3
+#define READ_ERROR         -4
+#define MEM_ERROR          -5
+
+#endif /* COMMON_HDRS_H */</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          When the C preprocessor (<code>cpp</code>) encounters <code>#include</code>, it pastes the entire contents of the header into a temporary copy of the translation unit. If <code>main.c</code> includes both <code>common.h</code> and <code>mylist.h</code>—and <code>mylist.h</code> also includes <code>common.h</code>—types and declarations appear twice unless wrapped in a <strong>header guard</strong> (<code>#ifndef HEADER_H</code> / <code>#define HEADER_H</code> / <code>#endif</code>).
+        </p>
+      </div>
+
+      <h2>Reusable Numeric Parsing: <code>get_long()</code> and <code>get_int()</code></h2>
+      <p>
+        Checking <code>errno</code>, <code>endptr</code>, and integer bounds around every <code>strtol()</code> call clutters application code. Wrapping that logic in <code>get_long()</code> and <code>get_int()</code> (declared in <code>get_nums.h</code>) lets callers enforce strictness via bitwise-ORed flags while receiving a clear status code and formatted diagnostic string:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Flag / Return Code</th>
+            <th>Value</th>
+            <th>Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>NO_TRAILING</code></td>
+            <td><code>1</code></td>
+            <td>Reject non-numeric trailing characters (<code>*endptr != '\0'</code>)</td>
+          </tr>
+          <tr>
+            <td><code>NON_NEG_ONLY</code></td>
+            <td><code>2</code></td>
+            <td>Reject negative numbers (<code>&lt; 0</code>)</td>
+          </tr>
+          <tr>
+            <td><code>ONLY_DIGITS</code></td>
+            <td><code>4</code></td>
+            <td>Reject strings with zero digits (<code>endptr == arg</code>)</td>
+          </tr>
+          <tr>
+            <td><code>POS_ONLY</code></td>
+            <td><code>8</code></td>
+            <td>Reject zero and negative numbers (<code>&lt;= 0</code>)</td>
+          </tr>
+          <tr>
+            <td><code>PURE</code></td>
+            <td><code>NO_TRAILING | ONLY_DIGITS</code></td>
+            <td>Require an exact, non-empty integer token</td>
+          </tr>
+          <tr>
+            <td><code>VALID_NUMBER</code></td>
+            <td><code>0</code></td>
+            <td>Conversion succeeded; result written to <code>*value</code></td>
+          </tr>
+          <tr>
+            <td><code>FATAL_ERROR</code> / <code>OUT_OF_RANGE</code></td>
+            <td><code>-1</code> / <code>-3</code></td>
+            <td><code>strtol()</code> set <code>ERANGE</code>/<code>EINVAL</code>, or outside <code>INT_MIN..INT_MAX</code></td>
+          </tr>
+          <tr>
+            <td><code>TRAILING_CHARS_FOUND</code> / <code>NO_DIGITS_FOUND</code> / <code>NEG_NUM_FOUND</code></td>
+            <td><code>-2</code> / <code>-4</code> / <code>-5</code></td>
+            <td>Input violated caller's bitwise flag policy</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Inside <code>get_long()</code>, passing <code>base = 0</code> to <code>strtol(arg, &amp;endptr, 0)</code> supports decimal, <code>0x</code> hex, and octal prefixes. Notice how <code>get_int()</code> simply delegates parsing to <code>get_long()</code> and then verifies <code>val &gt;= INT_MIN &amp;&amp; val &lt;= INT_MAX</code>—forwarding any earlier error code and message unchanged:
+      </p>
+
+      <pre><code>int get_int(char *arg, int flags, int *value, char *msg) {
+    long val;
+    int res = get_long(arg, flags, &amp;val, msg);
+
+    if (res == VALID_NUMBER) {
+        if (val &gt; INT_MAX || val &lt; INT_MIN) {
+            if (msg != NULL)
+                snprintf(msg, STRING_MAX, "%ld is out of range\n", val);
+            return OUT_OF_RANGE;
+        }
+        *value = (int)val;
+        return VALID_NUMBER;
+    }
+    return res;
+}</code></pre>
+
+      <h2>Common Error-Handling Functions</h2>
+      <p>
+        To keep diagnostic output consistent across utilities, <code>error_exits.h</code> defines three lightweight routines compiled into <code>libspl.a</code>:
+      </p>
+      <ul>
+        <li><strong><code>error_mssge(int errornum, const char *msg)</code>:</strong> Prints <code>strerror(errornum)</code> to <code>stderr</code> when <code>errornum &gt; 0</code> (indicating a system <code>errno</code> value), or prints <code>msg</code> directly when <code>errornum &lt;= 0</code> (project-defined errors). Returns to allow recovery.</li>
+        <li><strong><code>fatal_error(int errornum, const char *msg)</code>:</strong> Calls <code>error_mssge()</code> and immediately terminates via <code>exit(EXIT_FAILURE)</code>.</li>
+        <li><strong><code>usage_error(const char *msg)</code>:</strong> Formats <code>usage: &lt;msg&gt;</code> on <code>stderr</code> and exits with <code>EXIT_FAILURE</code> when command-line syntax is invalid.</li>
+      </ul>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.1</span>
+        <h3>Designing <code>get_longdbl()</code> Around <code>strtold()</code></h3>
+        <p>
+          Read <code>man 3 strtod</code> (which documents <code>strtod()</code>, <code>strtof()</code>, and <code>strtold()</code>). Design and implement a reusable wrapper with the prototype:
+          <br /><code>int get_longdbl(char *arg, int flags, long double *value, char *msg);</code>
+          <br />Define bitwise flags to control whether trailing text, negative values, or strings without digits should trigger errors, and handle <code>ERANGE</code> (overflow to <code>HUGE_VALL</code> or underflow to subnormal/zero) cleanly.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Mirror the structure of <code>get_long()</code>: clear <code>errno = 0</code> before calling <code>long double val = strtold(arg, &amp;endptr);</code>. Check <code>errno == ERANGE</code> first (reporting overflow/underflow via <code>strerror(errno)</code>), then test <code>endptr == arg</code> against <code>ONLY_DIGITS | NO_TRAILING</code>, <code>*endptr != '\0'</code> against <code>NO_TRAILING</code>, and <code>val &lt; 0</code> / <code>val &lt;= 0</code> against <code>NON_NEG_ONLY</code> and <code>POS_ONLY</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.2</span>
+        <h3>Building a Validated <code>hex2int</code> CLI Converter</h3>
+        <p>
+          Write a program <code>hex2int</code> that expects one or more hexadecimal arguments on the command line (accepting an optional <code>0x</code> or <code>0X</code> prefix) and prints each decimal value on its own line—for instance, <code>./hex2int 0xa b 0xf00 foo abe</code> should print <code>a = 10</code>, <code>b = 11</code>, <code>f00 = 3840</code>, <code>foo: not a valid number</code>, and <code>abe = 2750</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Pass base <code>16</code> explicitly to <code>strtol(argv[i], &amp;endptr, 16)</code>—unlike base <code>0</code>, base <code>16</code> parses bare hex digits such as <code>b</code> and <code>abe</code> while still allowing an optional <code>0x</code>/<code>0X</code> prefix. Strip any leading <code>0x</code>/<code>0X</code> for display if you want <code>0xa</code> to print as <code>a = 10</code>, and treat <code>errno == ERANGE || endptr == argv[i] || *endptr != '\0'</code> as <code>not a valid number</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-2/module-f.html" data-prev-link>&larr; Prev: 2f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 3b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

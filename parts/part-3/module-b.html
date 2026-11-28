@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3b: Unix Time Representations, Clocks &amp; Conversion Functions &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How Unix tracks calendar time since the 1970 UTC Epoch, broken-down struct tm fields, choosing between time(), clock_gettime(), and deprecated gettimeofday(), and formatting dates with strftime()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-3-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 3 &middot; 3b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 3 &middot; Module 3b</p>
+        <h1>Unix Time Representations, Clocks &amp; Conversion Functions</h1>
+        <p>
+          How Linux models calendar time from the 1970 UTC Epoch, how <code>struct tm</code> captures human calendar components, and why modern C programs pair <code>time()</code> or <code>clock_gettime()</code> with <code>localtime()</code> and <code>strftime()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 3 modules">
+          <a href="module-a.html" data-module-id="part-3-a">3a</a>
+          <a href="module-b.html" class="active" data-module-id="part-3-b">3b</a>
+          <a href="module-c.html" data-module-id="part-3-c">3c</a>
+          <a href="module-d.html" data-module-id="part-3-d">3d</a>
+          <a href="module-e.html" data-module-id="part-3-e">3e</a>
+          <a href="module-f.html" data-module-id="part-3-f">3f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Human calendars are asymmetrical and messy—months vary from 28 to 31 days, leap years shift February, and daylight saving time jumps an hour twice a year. Rather than baking calendar rules into the kernel, Linux keeps time inside the kernel as a simple count of seconds since <strong>January 1, 1970 UTC</strong> and leaves human formatting to user-space C library routines.
+        </p>
+      </div>
+
+      <h2>Investigating <code>date</code> and <code>time(7)</code></h2>
+      <p>
+        To build a custom clone of <code>date</code>, start with exact manual-page discovery. Running <code>apropos -s1 -e date</code> locates both <code>date(1)</code> (the GNU Coreutils command supporting extensions like <code>-d 'next Thu'</code> and <code>+"FORMAT"</code>) and <code>date(1posix)</code> (the minimal POSIX specification).
+      </p>
+      <p>
+        Next, querying <code>apropos -s7 -e time</code> leads straight to <code>time(7)</code>, the kernel overview page distinguishing Linux's fundamental notions of time:
+      </p>
+      <ul>
+        <li><strong>Process time:</strong> CPU execution time consumed by a process (covered in later chapters).</li>
+        <li><strong>Elapsed time &amp; timers:</strong> Real-time intervals measured from a non-fixed reference point.</li>
+        <li><strong>Calendar time:</strong> Real wall-clock time measured in seconds elapsed since the <strong>Unix Epoch</strong>—<code>1970-01-01 00:00:00 UTC</code> (Coordinated Universal Time).</li>
+      </ul>
+
+      <h2>Broken-Down Time: <code>struct tm</code></h2>
+      <p>
+        A raw epoch second count (<code>time_t</code>, a signed integer of at least 32 bits) is convenient for storage and subtraction, but useless for printing "Wednesday, March 26." To bridge that gap, <code>&lt;time.h&gt;</code> defines <code>struct tm</code>—a <strong>broken-down time</strong> holding nine calendar fields:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Member</th>
+            <th>Type</th>
+            <th>Range / Convention</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>tm_sec</code></td>
+            <td><code>int</code></td>
+            <td>Seconds after the minute (<code>0</code>&ndash;<code>60</code>; allows leap second)</td>
+          </tr>
+          <tr>
+            <td><code>tm_min</code></td>
+            <td><code>int</code></td>
+            <td>Minutes after the hour (<code>0</code>&ndash;<code>59</code>)</td>
+          </tr>
+          <tr>
+            <td><code>tm_hour</code></td>
+            <td><code>int</code></td>
+            <td>Hours since midnight (<code>0</code>&ndash;<code>23</code>)</td>
+          </tr>
+          <tr>
+            <td><code>tm_mday</code></td>
+            <td><code>int</code></td>
+            <td>Day of the month (<code>1</code>&ndash;<code>31</code>)</td>
+          </tr>
+          <tr>
+            <td><code>tm_mon</code></td>
+            <td><code>int</code></td>
+            <td>Months since January (<code>0</code>&ndash;<code>11</code>, so January is <code>0</code>)</td>
+          </tr>
+          <tr>
+            <td><code>tm_year</code></td>
+            <td><code>int</code></td>
+            <td>Years since <code>1900</code> (so <code>2025</code> is stored as <code>125</code>)</td>
+          </tr>
+          <tr>
+            <td><code>tm_wday</code></td>
+            <td><code>int</code></td>
+            <td>Days since Sunday (<code>0</code>&ndash;<code>6</code>, Sunday is <code>0</code>)</td>
+          </tr>
+          <tr>
+            <td><code>tm_yday</code></td>
+            <td><code>int</code></td>
+            <td>Days since January 1 (<code>0</code>&ndash;<code>365</code>, Jan 1 is <code>0</code>)</td>
+          </tr>
+          <tr>
+            <td><code>tm_isdst</code></td>
+            <td><code>int</code></td>
+            <td>Daylight saving flag: <code>&gt; 0</code> active, <code>0</code> inactive, <code>&lt; 0</code> unknown</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Calendar Time System Calls</h2>
+      <p>
+        Manual pages point to three historical interfaces for reading calendar time from the kernel, each with distinct resolution, portability, and performance trade-offs:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Function</th>
+            <th>Resolution</th>
+            <th>Status &amp; Use Case</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>time(time_t *tloc)</code></td>
+            <td>1 second</td>
+            <td>Simple, cannot fail when passed <code>NULL</code>; very fast (~5&times; faster than <code>clock_gettime()</code> in tight loops)</td>
+          </tr>
+          <tr>
+            <td><code>clock_gettime(CLOCK_REALTIME, &amp;ts)</code></td>
+            <td>Nanoseconds (<code>struct timespec</code>)</td>
+            <td>Modern POSIX standard for sub-second precision; requires <code>_POSIX_C_SOURCE &gt;= 199309L</code></td>
+          </tr>
+          <tr>
+            <td><code>gettimeofday(tv, tz)</code></td>
+            <td>Microseconds (<code>struct timeval</code>)</td>
+            <td><strong>Obsolete</strong> since POSIX.1-2008 (<code>struct timezone</code> deprecated); avoid in new code</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Never use an API marked <em>deprecated</em> or <em>obsolete</em> in Linux man pages—future standards may drop support entirely. When sub-second timing is genuinely required, guard <code>clock_gettime()</code> with <code>#define _POSIX_C_SOURCE 199309L</code> and check <code>#if _POSIX_TIMERS &gt; 0</code>; when 1-second calendar granularity suffices, <code>time(NULL)</code> is simpler and faster.
+        </p>
+      </div>
+
+      <h2>Time Conversion Functions &amp; <code>strftime()</code></h2>
+      <p>
+        Reading <code>man 3 ctime</code> reveals five conversion routines—<code>asctime()</code>, <code>ctime()</code>, <code>gmtime()</code>, <code>localtime()</code>, and <code>mktime()</code>—plus thread-safe <code>_r</code> variants. Like <code>gettimeofday()</code>, both <code>asctime()</code> and <code>ctime()</code> are marked obsolete because they rely on fixed static buffers and non-localized English formatting.
+      </p>
+      <p>
+        That leaves two essential conversions from <code>time_t</code> to <code>struct tm *</code>, paired with <code>strftime()</code> for formatting:
+      </p>
+      <ul>
+        <li><strong><code>gmtime(&amp;t)</code>:</strong> Converts calendar seconds into broken-down <strong>UTC</strong> time, ignoring local time zone rules.</li>
+        <li><strong><code>localtime(&amp;t)</code>:</strong> Converts calendar seconds into broken-down time adjusted for the user's configured time zone and daylight saving rules.</li>
+        <li><strong><code>strftime(buf, max, fmt, tm)</code>:</strong> Formats <code>tm</code> into <code>buf</code> using literal text and <code>%</code> specifiers (such as <code>%a</code> weekday, <code>%b</code> month, <code>%D</code> <code>mm/dd/yy</code>, <code>%R</code> 24-hour <code>HH:MM</code>, and <code>%c</code> locale date-time), returning the byte count written or <code>0</code> on buffer overflow or empty output.</li>
+      </ul>
+
+      <pre><code>#include &lt;stdio.h&gt;
+#include &lt;time.h&gt;
+
+int main(void) {
+    time_t now = time(NULL);
+    struct tm *local_tm = localtime(&amp;now);
+    char out[128];
+
+    if (local_tm == NULL) {
+        perror("localtime");
+        return 1;
+    }
+    if (strftime(out, sizeof(out), "%A, %B %e, %Y at %R %Z", local_tm) == 0) {
+        fprintf(stderr, "strftime failed or buffer too small\n");
+        return 1;
+    }
+    printf("%s\n", out);
+    return 0;
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.3</span>
+        <h3>Benchmarking <code>time()</code> vs. <code>clock_gettime()</code></h3>
+        <p>
+          Write two short C programs—one calling <code>time(NULL)</code> 10 million times in a loop and another calling <code>clock_gettime(CLOCK_REALTIME, &amp;ts)</code> 10 million times. Time both executables with the shell's <code>time</code> command (compiling with <code>-O2</code>, while storing or accumulating the result in a <code>volatile</code> variable so the optimizer does not eliminate the calls). How do their user/sys timings compare?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define <code>#define _POSIX_C_SOURCE 199309L</code> before <code>#include &lt;time.h&gt;</code> for <code>clock_gettime()</code>. Declare <code>volatile time_t sink = 0;</code> inside your loop so GCC preserves every call. On x86-64 Linux, both functions typically execute through the kernel's fast <code>vDSO</code> page without a full context switch, yet <code>time()</code> still completes noticeably faster because it skips nanosecond resolution math.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 3.4</span>
+        <h3>Comparing <code>gmtime()</code> and <code>localtime()</code> Fields</h3>
+        <p>
+          Write a program that captures <code>time_t now = time(NULL);</code>, converts it first with <code>gmtime(&amp;now)</code> and then with <code>localtime(&amp;now)</code>, and prints all nine <code>struct tm</code> fields alongside a <code>strftime()</code> string for each. Why must you copy the first returned <code>struct tm</code> before calling the second conversion function?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Both <code>gmtime()</code> and <code>localtime()</code> may share a single statically allocated <code>struct tm</code> buffer inside <code>glibc</code>, so calling <code>localtime()</code> can overwrite the fields returned by <code>gmtime()</code>! Copy the first struct by value (<code>struct tm utc_tm = *gmtime(&amp;now);</code>) or use the reentrant variants <code>gmtime_r(&amp;now, &amp;utc_tm)</code> and <code>localtime_r(&amp;now, &amp;loc_tm)</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 3a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 3c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

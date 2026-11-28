@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>11f: Putting It All Together: Building spl_sh &amp; system() &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Combining fork(), execvp(), waitpid(), and exit() into a working interactive shell (spl_sh.c): command parsing with getline() and strtok(), built-in vs. external commands, backgrounding (&) and sequencing (;), and why system() is inefficient and unsafe in privileged code."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-11-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 11 &middot; 11f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 11 &middot; Module 11f</p>
+        <h1>Putting It All Together: Building <code>spl_sh</code> &amp; <code>system()</code></h1>
+        <p>
+          Synthesizing the four process-control pillars into an interactive Unix shell: tokenizing input into an <code>argv</code> vector, distinguishing built-ins from forked commands, extending the loop with <code>&amp;</code> and <code>;</code>, and evaluating <code>system()</code>'s trade-offs.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 11 modules">
+          <a href="module-a.html" data-module-id="part-11-a">11a</a>
+          <a href="module-b.html" data-module-id="part-11-b">11b</a>
+          <a href="module-c.html" data-module-id="part-11-c">11c</a>
+          <a href="module-d.html" data-module-id="part-11-d">11d</a>
+          <a href="module-e.html" data-module-id="part-11-e">11e</a>
+          <a href="module-f.html" class="active" data-module-id="part-11-f">11f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          At its core, a Unix shell like <code>bash</code> is simply a read-eval-print loop built directly on the four process primitives: it reads a command line, runs shell built-ins inside its own process, and executes external utilities by calling <code>fork()</code>, <code>execvp()</code> in the child, and <code>waitpid()</code> in the parent.
+        </p>
+      </div>
+
+      <h2>Architecture of a Simple Shell (<code>spl_sh</code>)</h2>
+      <p>
+        Every iteration of <code>spl_sh</code> prints the <code>spl_sh$ </code> prompt, reads a dynamically sized line with <code>getline(&amp;line, &amp;len, stdin)</code>, strips the trailing newline, and splits whitespace-separated words with <code>strtok(line, " \t")</code> into a <code>NULL</code>-terminated array <code>argvec[128]</code>.
+      </p>
+      <p>
+        Choosing <code>execvp(argvec[0], argvec)</code> instead of <code>execve()</code> or <code>execl()</code> solves two constraints at once: users can type bare command names like <code>date</code> or <code>echo</code> resolved via <code>PATH</code>, and the shell can forward an arbitrary number of arguments unknown at compile time.
+      </p>
+
+      <pre><code>if (strcmp(argvec[0], "exit") == 0) {
+    free(line);
+    exit(EXIT_SUCCESS);
+} else if (strcmp(argvec[0], "help") == 0) {
+    printf("command arg arg ...\n");
+} else if ((pid = fork()) == 0) {
+    execvp(argvec[0], argvec);
+    perror("execvp");
+    _exit(EXIT_FAILURE); /* Always bail out if execvp fails */
+} else if (pid == -1) {
+    perror("fork");
+} else {
+    if (waitpid(pid, NULL, 0) == -1)
+        perror("waitpid");
+}</code></pre>
+
+      <h2>Built-In Commands vs. Spawned Processes</h2>
+      <p>
+        Why must <code>exit</code> and <code>help</code> (and in real shells, <code>cd</code>) be handled directly inside the shell rather than forked into a child process? Because a child inherits a <em>copy</em> of the shell's process descriptor and memory: if <code>exit</code> or <code>cd</code> ran inside a child, only that temporary child would exit or change directories, leaving the interactive shell untouched!
+      </p>
+      <p>
+        This baseline <code>spl_sh</code> intentionally omits I/O redirection (<code>&lt;</code>, <code>&gt;</code>), pipes (<code>|</code>), and job control—we will add file descriptor redirection and pipelines in later chapters, and backgrounding/sequencing in the exercises below. Notice also the defensive <code>_exit(EXIT_FAILURE)</code> after <code>execvp()</code>: if a user mistypes a command name, the child must terminate immediately instead of falling back into the parent's REPL loop!
+      </p>
+
+      <h2>The <code>system()</code> Library Function</h2>
+      <p>
+        When a program simply wants to run a shell pipeline such as <code>hostnamectl | grep Kernel</code> and return afterward, the standard C library offers <code>int system(const char *command)</code> (<code>&lt;stdlib.h&gt;</code>). Behind the scenes, <code>system()</code> forks a child, runs <code>/bin/sh -c command</code> via <code>execl()</code>, ignores/blocks signals appropriately, and waits for the shell to finish.
+      </p>
+
+      <pre><code>#include &lt;stdlib.h&gt;
+#include &lt;stdio.h&gt;
+
+int main(int argc, char *argv[])
+{
+    if (argc &lt; 2) {
+        fprintf(stderr, "Usage: %s &lt;command&gt;\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    int ret = system(argv[1]);
+    if (ret == -1) {
+        perror("system");
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Although convenient for quick prototypes, <code>system()</code> carries two serious drawbacks in production software:
+      </p>
+      <ul>
+        <li><strong>Overhead:</strong> It always spawns an intermediate <code>/bin/sh</code> process, which in turn forks additional processes to evaluate pipelines and commands.</li>
+        <li><strong>Security risk:</strong> Passing unsanitized user input—or trusting inherited environment variables like <code>PATH</code> or <code>IFS</code>—lets attackers execute arbitrary commands. Never call <code>system()</code> inside <code>setuid</code> binaries or programs running with elevated privileges; use <code>fork()</code> plus an explicit <code>exec*()</code> call instead.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Check <code>spl_sh.c</code>'s memory management carefully: in the original listing, executing <code>help</code> hits <code>continue</code> and skips <code>free(line)</code>, though <code>getline()</code> reuses <code>line</code> when <code>len</code> is non-zero. Keeping one <code>free(line)</code> right before <code>exit()</code> (and letting <code>getline()</code> reuse the same buffer across iterations) avoids extra allocations and leaks alike.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.11</span>
+        <h3>Adding Background Execution (<code>&amp;</code>) to <code>spl_sh</code> (Chapter Ex 2)</h3>
+        <p>
+          Modify <code>spl_sh.c</code> so that when a command ends with <code>&amp;</code> (for example, <code>spl_sh$ sleep 3 &amp;</code>), the shell strips the trailing <code>&amp;</code> token, launches the command in a child process, returns the prompt immediately without blocking, and reaps the background child asynchronously inside a <code>SIGCHLD</code> handler.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Before <code>fork()</code>, check if <code>i &gt; 0 &amp;&amp; strcmp(argvec[i - 1], "&amp;") == 0</code>; if so, set <code>bg = 1</code> and replace <code>argvec[--i] = NULL</code> (also handle attached <code>cmd&amp;</code> if desired). Install a <code>SIGCHLD</code> handler with <code>sigaction()</code> and <code>SA_RESTART</code> (so <code>getline()</code> does not fail with <code>EINTR</code> when a background child exits while waiting for input!). Inside the handler, loop <code>while ((wpid = waitpid(-1, &amp;status, WNOHANG)) &gt; 0)</code> while saving/restoring <code>errno</code>. For foreground jobs (<code>!bg</code>), temporarily block <code>SIGCHLD</code> or ignore <code>ECHILD</code> from synchronous <code>waitpid(pid, &amp;status, 0)</code> if the handler already reaped it.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 11.12</span>
+        <h3>Adding Sequential Command Execution (<code>;</code>) to <code>spl_sh</code> (Chapter Ex 3)</h3>
+        <p>
+          Extend <code>spl_sh.c</code> to support the sequence operator <code>;</code> (for example, <code>spl_sh$ echo hello ; date ; who</code>) so each sub-command executes in its own child process and starts only after the preceding command has terminated (whether normally or abnormally).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            First split the input line on <code>";"</code> using an outer <code>strtok_r(line, ";", &amp;outer_save)</code> loop. For each semicolon-delimited segment, run an inner <code>strtok_r(segment, " \t", &amp;inner_save)</code> to build its <code>argvec[]</code>—using reentrant <code>strtok_r()</code> is mandatory here because nested <code>strtok()</code> calls overwrite the same hidden static pointer! Skip empty segments, handle <code>exit</code>/<code>help</code> built-ins, and for external commands run <code>fork()</code> + <code>execvp()</code> + blocking <code>waitpid(pid, &amp;status, 0)</code> before advancing to the next segment.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 11e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-12/module-a.html" data-next-link>Next: 12a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>6c: Kernel Filesystem Operations, VFS &amp; stat() / inode(7) &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Tracing file creation and write() block allocation inside the kernel, how the Linux Virtual Filesystem (VFS) uses runtime dispatch tables across Ext4, FAT32, and NTFS, and querying file metadata with stat(), lstat(), fstat(), and system_data_types(7)."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-6-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 6 &middot; 6c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 6 &middot; Module 6c</p>
+        <h1>Kernel Filesystem Operations, VFS &amp; <code>stat()</code> / <code>inode(7)</code></h1>
+        <p>
+          Inside the kernel when a file is created and written, how the Virtual Filesystem (VFS) binds <code>read()</code> and <code>write()</code> dynamically across heterogeneous mounts, and how <code>stat()</code>, <code>lstat()</code>, and <code>fstat()</code> expose portable inode metadata.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 6 modules">
+          <a href="module-a.html" data-module-id="part-6-a">6a</a>
+          <a href="module-b.html" data-module-id="part-6-b">6b</a>
+          <a href="module-c.html" class="active" data-module-id="part-6-c">6c</a>
+          <a href="module-d.html" data-module-id="part-6-d">6d</a>
+          <a href="module-e.html" data-module-id="part-6-e">6e</a>
+          <a href="module-f.html" data-module-id="part-6-f">6f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Your <code>spl_cp1</code> binary can copy a file seamlessly from a FAT32 USB stick into an Ext4 home directory without a single branch checking filesystem type. That magic comes from the <strong>Virtual Filesystem (VFS)</strong>—an object-oriented dispatch layer inside the Linux kernel that attaches a filesystem-specific function table (<code>f_op</code>) to every open file at mount/open time.
+        </p>
+      </div>
+
+      <h2>Creating &amp; Writing a File Inside the Kernel</h2>
+      <p>
+        When a compiler creates an executable via <code>open("myprog", O_WRONLY | O_CREAT | O_TRUNC, 0777)</code>, the kernel invokes lower-level filesystem methods through five steps:
+      </p>
+      <ol>
+        <li><strong>Validate name:</strong> Verify the filename length/characters and confirm <code>myprog</code> does not already exist in the directory.</li>
+        <li><strong>Check permissions:</strong> Verify the process holds write and search (<code>w+x</code>) rights on the parent directory.</li>
+        <li><strong>Acquire an inode:</strong> Scan the in-memory inode bitmap for a free slot (failing with out-of-space/inodes if none remain).</li>
+        <li><strong>Populate metadata:</strong> Write owner, mode, and timestamps into the in-memory copy of the inode (flushed lazily to disk).</li>
+        <li><strong>Link directory entry:</strong> Append the pair <code>(inode_num, "myprog")</code> into the parent directory's entries.</li>
+      </ol>
+      <p>
+        Subsequent <code>write()</code> calls buffer output bytes in kernel RAM, claim free blocks from the data block bitmap (filling direct slots before single-, double-, and triple-indirect blocks as size grows), and record those block numbers inside the inode.
+      </p>
+
+      <h2>The Virtual Filesystem (VFS) &amp; Delayed Binding</h2>
+      <p>
+        Linux routinely mounts wildly different filesystems—native <code>Ext4</code>, Microsoft <code>FAT32</code>/<code>NTFS</code> (whose directories do not even look like Unix inode lists), <code>tmpfs</code>, and <code>/proc</code>—onto a single directory tree. A hardcoded kernel <code>read()</code> function cannot know every format's block layout at compile time.
+      </p>
+      <p>
+        Instead, just like C++ virtual dispatch tables bind methods at runtime, the <strong>Virtual Filesystem (VFS)</strong> defines standard operations across three abstractions—<em>filesystems</em>, <em>inodes</em>, and <em>open files</em> (BSD/Solaris call virtual inodes <em>vnodes</em>/<em>vnumbers</em>). Each open file description carries an <code>f_op</code> pointer populated when the filesystem mounts, so <code>read()</code> simply calls <code>f_op-&gt;read(...)</code>, dispatching automatically to Ext4, FAT32, or procfs code.
+      </p>
+
+      <h2>Querying File Metadata: <code>stat()</code>, <code>lstat()</code> &amp; <code>fstat()</code></h2>
+      <p>
+        Searching Section 1 with <code>apropos -s1 "filesystem" "file system"</code> reveals <code>stat(1)</code>, which displays file status by default or filesystem status with <code>-f</code>. Its underlying Section 2 syscalls (<code>man -s2 stat</code>) return inode metadata into a caller-provided <code>struct stat</code>:
+      </p>
+
+      <pre><code>#include &lt;sys/types.h&gt;
+#include &lt;sys/stat.h&gt;
+#include &lt;unistd.h&gt;
+
+int stat(const char *pathname, struct stat *statbuf);   /* Follows symlinks */
+int lstat(const char *pathname, struct stat *statbuf);  /* Reports on symlink itself */
+int fstat(int fd, struct stat *statbuf);                /* Operates on open fd */</code></pre>
+
+      <p>
+        <code>stat()</code> and <code>lstat()</code> require search (<code>x</code>) permission along all leading directories (never read permission on the target file itself), whereas <code>fstat()</code> inspects an already-open descriptor. When handed a symbolic link, <code>stat()</code> dereferences it and reports the <em>target</em>, whereas <code>lstat()</code> reports the <em>link's own</em> inode.
+      </p>
+
+      <h2>Inside <code>struct stat</code> &amp; <code>system_data_types(7)</code></h2>
+      <p>
+        Note the overloaded name <code>stat</code>: a shell command, a syscall, and a C struct all share it. Every member of <code>struct stat</code> uses portable <strong>system data types</strong> (documented in <code>system_data_types(7)</code> and <code>inode(7)</code>) rather than raw <code>int</code> or <code>long</code> whose widths vary across platforms:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Member</th>
+            <th>Type</th>
+            <th>Inode Attribute</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>st_dev</code> / <code>st_ino</code></td>
+            <td><code>dev_t</code> / <code>ino_t</code></td>
+            <td>Containing device ID (split with <code>major()</code>/<code>minor()</code>) &amp; inode number</td>
+          </tr>
+          <tr>
+            <td><code>st_mode</code> / <code>st_nlink</code></td>
+            <td><code>mode_t</code> / <code>nlink_t</code></td>
+            <td>16-bit file type + permissions, and hard-link count</td>
+          </tr>
+          <tr>
+            <td><code>st_uid</code> / <code>st_gid</code></td>
+            <td><code>uid_t</code> / <code>gid_t</code></td>
+            <td>Numeric owner user ID and group ID</td>
+          </tr>
+          <tr>
+            <td><code>st_size</code> / <code>st_blksize</code> / <code>st_blocks</code></td>
+            <td><code>off_t</code> / <code>blksize_t</code> / <code>blkcnt_t</code></td>
+            <td>Logical byte size, preferred I/O size, and 512B blocks allocated</td>
+          </tr>
+          <tr>
+            <td><code>st_atim</code> / <code>st_mtim</code> / <code>st_ctim</code></td>
+            <td><code>struct timespec</code></td>
+            <td>Nanosecond last access, modification, and status-change times (legacy <code>st_atime</code> aliases <code>.tv_sec</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Two paths refer to the exact same underlying file (hard links) if and only if <strong>both</strong> <code>st_dev</code> and <code>st_ino</code> match! Comparing <code>st_ino</code> alone breaks across mount points, because two separate partitions independently assign inode numbers starting from <code>2</code>.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.6</span>
+        <h3>Detecting Hard Links with <code>samefile()</code></h3>
+        <p>
+          Implement <code>int samefile(const char *pathname1, const char *pathname2);</code> returning <code>1</code> if both paths refer to the exact same file, <code>0</code> if not, and <code>-1</code> on error (such as a nonexistent file). Inspect symbolic links themselves rather than their targets. Wrap it in a CLI program taking two arguments and printing <code>1</code>, <code>0</code>, or exiting with an error.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Call <code>lstat(pathname1, &amp;sb1)</code> and <code>lstat(pathname2, &amp;sb2)</code> (not <code>stat()</code>, because symbolic links must not be dereferenced). If either returns <code>-1</code>, return <code>-1</code>. Otherwise return <code>(sb1.st_dev == sb2.st_dev &amp;&amp; sb1.st_ino == sb2.st_ino) ? 1 : 0;</code>. Test with a hard link (<code>ln a b</code> &rarr; <code>1</code>) versus a symlink (<code>ln -s a c</code> &rarr; <code>0</code>).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 6.7</span>
+        <h3>Comparing File Ownership with <code>sameowner()</code></h3>
+        <p>
+          Implement <code>int sameowner(const char *pathname1, const char *pathname2);</code> returning <code>1</code> if both paths share the same owner UID, <code>0</code> if different, and <code>-1</code> on error (reporting on symbolic links themselves, not their targets). Test it from a driver program accepting two pathname arguments.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Just like <code>samefile()</code>, invoke <code>lstat()</code> on both paths so symlinks report their own <code>st_uid</code> rather than the target's owner. Return <code>-1</code> if either <code>lstat()</code> fails, and otherwise compare <code>sb1.st_uid == sb2.st_uid</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 6b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 6d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

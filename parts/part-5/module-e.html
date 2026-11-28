@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>5e: utmp, wtmp, the POSIX utmpx API &amp; spl_utmpdump &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Understanding last, lastb, and who output; comparing utmp, wtmp, and the portable POSIX utmpx API; tracing login and logout record creation from init/getty/sshd; and writing spl_utmpdump to dump raw utmpx records."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-5-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 5 &middot; 5e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 5 &middot; Module 5e</p>
+        <h1><code>utmp</code>, <code>wtmp</code>, the POSIX <code>utmpx</code> API &amp; <code>spl_utmpdump</code></h1>
+        <p>
+          How <code>who</code> and <code>last</code> read active and historical sessions, why POSIX standardized <code>&lt;utmpx.h&gt;</code> over legacy <code>utmp</code>, how login/logout lifecycles differ between <code>utmp</code> and <code>wtmp</code>, and building <code>spl_utmpdump</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 5 modules">
+          <a href="module-a.html" data-module-id="part-5-a">5a</a>
+          <a href="module-b.html" data-module-id="part-5-b">5b</a>
+          <a href="module-c.html" data-module-id="part-5-c">5c</a>
+          <a href="module-d.html" data-module-id="part-5-d">5d</a>
+          <a href="module-e.html" class="active" data-module-id="part-5-e">5e</a>
+          <a href="module-f.html" data-module-id="part-5-f">5f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          While <code>lastlog</code> keeps only one timestamp per user, <code>utmp</code> and <code>wtmp</code> record live sessions and complete audit history using identical record structures. The crucial difference appears on logout: <code>utmp</code> overwrites (erases) the active slot because a user is no longer logged in, whereas <code>wtmp</code> is strictly append-only—writing a brand-new <code>DEAD_PROCESS</code> record at the end of the file to mark when that terminal closed.
+        </p>
+      </div>
+
+      <h2>Decoding <code>last</code> and <code>who</code> Output</h2>
+      <p>
+        Unlike <code>lastlog</code>, <code>who</code> displays only currently active sessions, whereas <code>last</code> scans backward through <code>/var/log/wtmp</code> to print recent logins, logouts, and reboots first (adding <code>-x</code> reveals shutdowns and runlevel transitions):
+      </p>
+
+      <pre><code>l.fishburne  pts/1        69.114.124.124   Fri Feb 28 19:19   still logged in
+m.sheen      pts/14       172.58.231.252   Fri Feb 28 18:29 - 02:53  (08:24)
+m.farrow     pts/9        151.202.41.80    Fri Feb 28 18:11 - 19:40 (1+01:29)
+reboot       system boot  5.15.0-57-generi Thu Feb 27 13:56   still running
+wtmp begins Wed Jan  1 08:11:55 2025</code></pre>
+
+      <p>
+        Each row prints the user or system event, terminal line (such as <code>pts/14</code> or <code>tty3</code>) or event label (<code>system boot</code>), remote host or kernel version, start/end clock times, and elapsed duration. Because end times omit the date, multi-day sessions show day counts like <code>(1+01:29)</code> (1 day, 1 hour, 29 minutes); active logins show <code>still logged in</code>, while unclosed sessions cut short by a reboot or crash print <code>gone - no logout</code>.
+      </p>
+
+      <h2>From Traditional <code>utmp</code> to the Portable POSIX <code>utmpx</code> API</h2>
+      <p>
+        Historically, BSD-style <code>utmp</code> and System V <code>utmpx</code> diverged across Unix platforms. POSIX.1 standardized the <code>utmpx</code> interface in <code>&lt;utmpx.h&gt;</code>; on Linux, glibc aliases <code>struct utmpx</code> to the same 10-field layout as <code>struct utmp</code> (whereas POSIX.1 guarantees only 6 core fields: <code>ut_user</code>, <code>ut_id</code>, <code>ut_line</code>, <code>ut_pid</code>, <code>ut_type</code>, and <code>ut_tv</code>).
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Two critical warnings appear in <code>utmp(5)</code>: first, never make <code>utmp</code> writable by <code>other</code>, as system tools trust its records; second, the binary layout is <strong>machine-dependent</strong> (process <code>wtmp</code> files only on the architecture that wrote them). Using <code>&lt;utmpx.h&gt;</code> functions (<code>setutxent</code>, <code>getutxent</code>, <code>endutxent</code>, and GNU <code>utmpxname</code>) keeps code POSIX-portable.
+        </p>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>ut_type</code> Constant</th>
+            <th>Value</th>
+            <th>Meaning in <code>utmp</code> / <code>wtmp</code></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>RUN_LVL</code></td>
+            <td><code>1</code></td>
+            <td>Runlevel transition (including <code>shutdown</code> on line <code>~</code>)</td>
+          </tr>
+          <tr>
+            <td><code>BOOT_TIME</code></td>
+            <td><code>2</code></td>
+            <td>System boot / reboot timestamp</td>
+          </tr>
+          <tr>
+            <td><code>INIT_PROCESS</code> / <code>LOGIN_PROCESS</code></td>
+            <td><code>5</code> / <code>6</code></td>
+            <td>Process spawned by <code>init</code>/<code>systemd</code> or <code>getty</code> awaiting login</td>
+          </tr>
+          <tr>
+            <td><code>USER_PROCESS</code></td>
+            <td><code>7</code></td>
+            <td>Authenticated user login session</td>
+          </tr>
+          <tr>
+            <td><code>DEAD_PROCESS</code></td>
+            <td><code>8</code></td>
+            <td>Terminated process / user logout record</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>How Logins and Logouts Enter <code>utmp</code> and <code>wtmp</code></h2>
+      <p>
+        When the kernel boots, PID 1 (<code>init</code> / <code>systemd</code>) spawns terminal listeners such as <code>getty</code> (short for "get teletype") for console <code>tty</code> lines, or network daemons such as <code>sshd</code> that allocate pseudoterminals (<code>pts/N</code>) per connection. Regardless of whether PAM, a display manager (GDM on <code>tty7</code>), or SSH authenticates the user, every successful login writes a <code>USER_PROCESS</code> entry with <code>ut_user</code> set to the username.
+      </p>
+      <p>
+        On logout, <code>utmp</code> clears the slot, while <code>wtmp</code> appends a <code>DEAD_PROCESS</code> entry. Crucially, display managers and some terminals leave <code>ut_user</code> populated in the <code>DEAD_PROCESS</code> record, whereas SSH/pseudoterminal logouts often zero out <code>ut_user</code>—so a logout record is reliably identified by <code>ut_type == DEAD_PROCESS</code> and matching <code>ut_line</code>, not by an empty username!
+      </p>
+
+      <h2>Dumping Raw Records: <code>spl_utmpdump.c</code></h2>
+      <p>
+        Before writing <code>last</code>, building a raw dumper lets us inspect every <code>ut_type</code>, PID, terminal ID, line, host, and timestamp inside <code>utmp</code> or <code>wtmp</code> using <code>utmpxname()</code> (with <code>UTMPX_FILE</code> or <code>WTMPX_FILE</code>) and <code>getutxent()</code>:
+      </p>
+
+      <pre><code>/* spl_utmpdump.c — Dump human-readable utmp or wtmp records via utmpx API */
+#define _GNU_SOURCE
+#include "common_hdrs.h"
+#include &lt;utmpx.h&gt;
+
+static void print_rec_type(int t)
+{
+    switch (t) {
+    case EMPTY:         printf("%-14s", "EMPTY");         break;
+    case RUN_LVL:       printf("%-14s", "RUN_LVL");       break;
+    case BOOT_TIME:     printf("%-14s", "BOOT_TIME");     break;
+    case NEW_TIME:      printf("%-14s", "NEW_TIME");      break;
+    case OLD_TIME:      printf("%-14s", "OLD_TIME");      break;
+    case INIT_PROCESS:  printf("%-14s", "INIT_PROCESS");  break;
+    case LOGIN_PROCESS: printf("%-14s", "LOGIN_PROCESS"); break;
+    case USER_PROCESS:  printf("%-14s", "USER_PROCESS");  break;
+    case DEAD_PROCESS:  printf("%-14s", "DEAD_PROCESS");  break;
+    case ACCOUNTING:    printf("%-14s", "ACCOUNTING");    break;
+    default:            printf("%-14d", t);               break;
+    }
+}
+
+static void print_header_row(void)
+{
+    printf("%-14s%-7s%-9s%-9s%-9s", "TYPE", "PID", "USER", "ID", "LINE");
+#ifdef SHOW_EXIT
+    printf("%-9s", "STATUS");
+#else
+    printf(" ");
+#endif
+    printf("%-19s%-16s\n", "HOST", "TIME");
+}
+
+static void print_one_rec(const struct utmpx *utbufp)
+{
+    struct tm *bdtime;
+    char timestring[64];
+
+    print_rec_type(utbufp-&gt;ut_type);
+    printf("%-6d ", utbufp-&gt;ut_pid);
+    printf("%-8.8s ", utbufp-&gt;ut_user);
+    printf("%-8.8s ", utbufp-&gt;ut_id);
+    printf("%-8.8s ", utbufp-&gt;ut_line);
+#ifdef SHOW_EXIT
+    printf("%-3d ", utbufp-&gt;ut_exit.e_exit);
+    printf("%-3d ", utbufp-&gt;ut_exit.e_termination);
+#endif
+    printf(" %-18s", (utbufp-&gt;ut_host[0] != '\0') ? utbufp-&gt;ut_host : " ");
+
+#if __WORDSIZE_TIME64_COMPAT32
+    time_t utmp_time = utbufp-&gt;ut_tv.tv_sec;
+    bdtime = localtime(&amp;utmp_time);
+#else
+    bdtime = localtime(&amp;(utbufp-&gt;ut_tv.tv_sec));
+#endif
+    if (bdtime == NULL)
+        fatal_error(EOVERFLOW, "localtime");
+
+    if (strftime(timestring, sizeof(timestring), "%c", bdtime) == 0)
+        fatal_error(-1, "strftime failed");
+
+    printf("%s\n", timestring);
+}
+
+int main(int argc, char *argv[])
+{
+    struct utmpx *utmp_entry;
+    const char *target = (argc &gt; 1 &amp;&amp; strcmp(argv[1], "wtmp") == 0)
+                         ? WTMPX_FILE : UTMPX_FILE;
+
+    if (setlocale(LC_ALL, "") == NULL)
+        fatal_error(LOCALE_ERROR, "setlocale() failed");
+
+    if (utmpxname(target) == -1)
+        fatal_error(errno, "utmpxname");
+
+    print_header_row();
+    setutxent();
+    errno = 0;
+    while ((utmp_entry = getutxent()) != NULL) {
+        print_one_rec(utmp_entry);
+        errno = 0;
+    }
+    if (errno != 0)
+        fatal_error(errno, "getutxent");
+
+    endutxent();
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.10</span>
+        <h3>Rewriting <code>spl_utmpdump.c</code> Using Direct <code>read()</code> System Calls</h3>
+        <p>
+          Rewrite <code>spl_utmpdump.c</code> so that instead of calling <code>utmpxname()</code>, <code>setutxent()</code>, <code>getutxent()</code>, and <code>endutxent()</code>, it opens <code>_PATH_UTMP</code> or <code>_PATH_WTMP</code> (or a custom file path passed on the command line) with <code>open()</code> and loops with <code>read(fd, &amp;rec, sizeof(struct utmpx))</code> until EOF.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Include <code>&lt;paths.h&gt;</code> and <code>&lt;utmpx.h&gt;</code>. Open the target path with <code>O_RDONLY</code>, then loop <code>while ((n = read(fd, &amp;rec, sizeof(rec))) == (ssize_t)sizeof(rec))</code> calling <code>print_one_rec(&amp;rec)</code>. After the loop, check <code>if (n == -1)</code> for read errors and <code>else if (n &gt; 0)</code> for a truncated trailing record, then call <code>close(fd)</code>. Unlike <code>spl_utmpdump wtmp</code>, accepting any file path also lets you inspect rotated archives like <code>/var/log/wtmp.1</code>!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 5.11</span>
+        <h3>Auditing <code>USER_PROCESS</code> &amp; <code>DEAD_PROCESS</code> Pairs in Live Logs</h3>
+        <p>
+          Compile and run <code>./spl_utmpdump</code> (for active logins) and <code>./spl_utmpdump wtmp | head -n 30</code> (or compare against <code>who</code>). Identify one <code>USER_PROCESS</code> record for a <code>pts/N</code> session and trace whether its corresponding <code>DEAD_PROCESS</code> record kept or cleared the <code>USER</code> column.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            On desktop terminals spawned via local terminal emulators or display managers (such as <code>tty7</code> or <code>pts/0</code>), <code>DEAD_PROCESS</code> entries frequently retain the original username. On remote SSH pseudoterminals (e.g., <code>pts/5</code>, <code>pts/6</code>), <code>sshd</code> clears <code>ut_user</code> to an empty string—confirming why matching logins to logouts must key off <code>ut_line</code> rather than <code>ut_user</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 5d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 5f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

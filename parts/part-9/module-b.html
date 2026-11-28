@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>9b: High-Resolution Sleeping: nanosleep(), clock_nanosleep() &amp; Drift Control &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Nanosecond sleeping with nanosleep(), struct timespec arithmetic in time_utils.h, handling EINTR remainder loops, measuring timer drift with CLOCK_MONOTONIC, and drift-free TIMER_ABSTIME sleeps with clock_nanosleep()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-9-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 9 &middot; 9b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 9 &middot; Module 9b</p>
+        <h1>High-Resolution Sleeping: <code>nanosleep()</code>, <code>clock_nanosleep()</code> &amp; Drift Control</h1>
+        <p>
+          Signal-safe nanosecond delays with <code>struct timespec</code>, resuming interrupted relative sleeps, diagnosing cumulative timer drift, and anchoring wakeups to absolute <code>CLOCK_MONOTONIC</code> deadlines.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 9 modules">
+          <a href="module-a.html" data-module-id="part-9-a">9a</a>
+          <a href="module-b.html" class="active" data-module-id="part-9-b">9b</a>
+          <a href="module-c.html" data-module-id="part-9-c">9c</a>
+          <a href="module-d.html" data-module-id="part-9-d">9d</a>
+          <a href="module-e.html" data-module-id="part-9-e">9e</a>
+          <a href="module-f.html" data-module-id="part-9-f">9f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Whenever an interrupted <code>nanosleep()</code> restarts using its remaining relative interval, clock rounding and kernel scheduling latency add a tiny overshoot on every single restart—building up noticeable <strong>timer drift</strong>. Switching to <code>clock_nanosleep()</code> with <code>TIMER_ABSTIME</code> anchors every retry to a fixed target timestamp on the clock, capping drift regardless of how many signals interrupt it.
+        </p>
+      </div>
+
+      <h2><code>nanosleep()</code> &amp; <code>struct timespec</code> Arithmetic</h2>
+      <p>
+        Exposed by <code>_POSIX_C_SOURCE &gt;= 199309L</code> in <code>&lt;time.h&gt;</code>, <code>nanosleep()</code> suspends the caller without touching signals or <code>SIGALRM</code>. Time intervals use <code>struct timespec</code>, where <code>tv_nsec</code> must lie in <code>0 .. 999,999,999</code>; if a caught signal interrupts the sleep early, <code>nanosleep()</code> returns <code>-1</code> with <code>errno == EINTR</code> and writes the unslept duration into <code>*rem</code> (if non-<code>NULL</code>).
+      </p>
+
+      <pre><code>#define _POSIX_C_SOURCE 199309L
+#include &lt;time.h&gt;
+
+int nanosleep(const struct timespec *req, struct timespec *rem);
+
+/* Subtracting two timespecs requires borrowing 10^9 ns if tv_nsec underflows: */
+void timespec_diff(struct timespec ts1, struct timespec ts2, struct timespec *diff)
+{
+    long temp;
+    diff-&gt;tv_sec = ts1.tv_sec - ts2.tv_sec;
+    temp = ts1.tv_nsec - ts2.tv_nsec;
+    if (temp &lt; 0) {
+        diff-&gt;tv_sec--;
+        diff-&gt;tv_nsec = 1000000000L + temp;
+    } else {
+        diff-&gt;tv_nsec = temp;
+    }
+}</code></pre>
+
+      <p>
+        In <code>nanosleep_demo1.c</code>, a no-op <code>SIGINT</code> handler catches <code>CTRL-C</code> so <code>nanosleep(&amp;initial_sleep, &amp;remainder)</code> returns <code>-1</code> and reports the exact fractional seconds left. To complete the full sleep even across <em>many</em> signals, <code>nanosleep_demo2.c</code> loops while <code>retval &lt; 0</code>, copying <code>initial_sleep = remainder</code> on each <code>EINTR</code>.
+      </p>
+
+      <h2>Measuring Timer Drift with <code>CLOCK_MONOTONIC</code></h2>
+      <p>
+        Bracketed with <code>clock_gettime(CLOCK_MONOTONIC, ...)</code>—preferred over <code>CLOCK_REALTIME</code> for elapsed measurements because wall-clock time can jump backward on NTP adjustments—<code>nanosleep_demo2.c</code> exposes a subtle flaw. Four <code>CTRL-C</code> interrupts over ~6.8 seconds add <code>0.00042 s</code> of overshoot; 14 interrupts push drift to <code>0.00118 s</code>, and 32 interrupts push it to <code>0.00358 s</code>.
+      </p>
+      <p>
+        Each restart rounds the remaining interval up to clock granularity and incurs kernel rescheduling overhead before re-entering <code>nanosleep()</code>. Over high-frequency animations or game loops fielding frequent input signals, that cumulative drift causes visible stutter.
+      </p>
+
+      <h2>Absolute Sleeps with <code>clock_nanosleep()</code></h2>
+      <p>
+        Added in POSIX.1-2001 (<code>_POSIX_C_SOURCE &gt;= 200112L</code>), <code>clock_nanosleep()</code> lets you pick the clock source (<code>CLOCK_REALTIME</code> or <code>CLOCK_MONOTONIC</code>) and pass <code>TIMER_ABSTIME</code> so <code>*request</code> represents an absolute deadline on that clock rather than a relative duration (just like setting an alarm for <code>t2</code> instead of sleeping for <code>t2</code>). Note that neither <code>nanosleep()</code> nor <code>clock_nanosleep()</code> is restarted by <code>SA_RESTART</code>.
+      </p>
+
+      <pre><code>#define _POSIX_C_SOURCE 200112L
+#include &lt;time.h&gt;
+
+int clock_nanosleep(clockid_t clockid, int flags,
+                    const struct timespec *request,
+                    struct timespec *remain);
+
+/* Relative sleep equivalent using an absolute deadline (from clock_nanosleep_demo.c): */
+clock_gettime(CLOCK_MONOTONIC, &amp;starttime);
+add_dbl_to_timespec(delay, &amp;starttime, &amp;endsleep);
+
+do {
+    retval = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &amp;endsleep, NULL);
+    if (retval != EINTR &amp;&amp; retval &gt; 0)
+        fatal_error(retval, "clock_nanosleep");
+} while (retval != 0);</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Watch the return value trap! Unlike <code>nanosleep()</code>, which returns <code>-1</code> and sets <code>errno</code>, <code>clock_nanosleep()</code> <strong>returns positive error numbers directly</strong> (<code>0</code> on success, <code>EINTR</code> when interrupted by a signal handler, or another positive error code) and does not set <code>errno</code>. Checking <code>retval == -1</code> will silently miss every interruption and error!
+        </p>
+      </div>
+
+      <p>
+        Because <code>endsleep</code> is fixed once upfront and <code>remain</code> is ignored (<code>NULL</code>) under <code>TIMER_ABSTIME</code>, re-calling <code>clock_nanosleep()</code> after 4, 14, or 30 interrupts keeps total drift flat around ~<code>0.00012 s</code>—bounded solely by final wakeup scheduling rather than growing with signal count.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.3</span>
+        <h3>Catching All Catchable Terminating Signals in <code>nanosleep_demo1.c</code> (Chapter Ex 1)</h3>
+        <p>
+          Modify <code>nanosleep_demo1.c</code> so that instead of catching only <code>SIGINT</code>, it installs a signal handler for every catchable termination signal (such as <code>SIGHUP</code>, <code>SIGINT</code>, <code>SIGQUIT</code>, <code>SIGTERM</code>, <code>SIGUSR1</code>, <code>SIGUSR2</code>) while excluding hardware faults (<code>SIGBUS</code>, <code>SIGSEGV</code>, <code>SIGFPE</code>, <code>SIGILL</code>) and I/O signals (<code>SIGIO</code>), and prints which signal interrupted the sleep along with the remaining seconds.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Store a small array of catchable terminating/user signal numbers: <code>int sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM };</code>. In the handler, save the caught signal number into a <code>static volatile sig_atomic_t last_sig = 0;</code> variable, install the handler for every element in <code>sigs[]</code> via <code>sigaction()</code>, and after <code>nanosleep()</code> fails with <code>EINTR</code>, print <code>strsignal(last_sig)</code> alongside the remaining time from <code>remainder</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.4</span>
+        <h3>Building <code>snooze</code> with an Alternating Spinner (Chapter Ex 2)</h3>
+        <p>
+          Implement a command-line utility <code>snooze [seconds]</code> accepting a fractional duration (defaulting to <code>1.0</code> second if omitted). While waiting, print <code>Delaying for &lt;n&gt; seconds...</code> followed on the next line by a forward slash <code>/</code> alternating with a backslash <code>\</code> every <code>0.1</code> seconds in place; when finished, erase the spinner line and print <code>Done</code>, and exit cleanly if a terminating signal arrives.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Compute the absolute end deadline <code>end_ts</code> on <code>CLOCK_MONOTONIC</code> using <code>clock_gettime()</code> + <code>add_dbl_to_timespec()</code>, and step forward in 0.1 s increments (<code>100,000,000</code> ns) using <code>clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &amp;next_tick, NULL)</code> (clamping the final tick to <code>end_ts</code>). Before each tick, toggle <code>char spin = (step % 2 == 0) ? '/' : '\\';</code>, print <code>"\r%c"</code> with <code>fflush(stdout)</code>, and at completion print <code>"\rDone\n"</code>. Leave default dispositions (or a simple cleanup handler) for <code>SIGINT</code>/<code>SIGTERM</code> so terminating signals stop immediately.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 9a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 9c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

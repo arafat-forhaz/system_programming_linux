@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>8a: Signal Architecture, Kernel Delivery &amp; Signal Types &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Signals as software interrupts, synchronous versus asynchronous delivery, tracing CTRL-C from keyboard scan code to SIGINT, signal lifecycle and dispositions, and POSIX/Linux signal taxonomy."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-8-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 8 &middot; 8a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 8 &middot; Module 8a</p>
+        <h1>Signal Architecture, Kernel Delivery &amp; Signal Types</h1>
+        <p>
+          How Unix signals work as software interrupts, tracing a <code>CTRL-C</code> keypress through the terminal driver into a delivered <code>SIGINT</code>, the lifecycle from generation to disposition, and the POSIX signal catalog.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 8 modules">
+          <a href="module-a.html" class="active" data-module-id="part-8-a">8a</a>
+          <a href="module-b.html" data-module-id="part-8-b">8b</a>
+          <a href="module-c.html" data-module-id="part-8-c">8c</a>
+          <a href="module-d.html" data-module-id="part-8-d">8d</a>
+          <a href="module-e.html" data-module-id="part-8-e">8e</a>
+          <a href="module-f.html" data-module-id="part-8-f">8f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Long-running programs such as editors, games, and servers cannot simply run top to bottom and exit—they must react whenever external events happen. Unix <strong>signals</strong> are lightweight software interrupts: empty notifications identified solely by an integer <em>signal type</em> (like an email with a subject line and no body) that the kernel delivers to interrupt a process's normal instruction stream.
+        </p>
+      </div>
+
+      <h2>Synchronous vs. Asynchronous Signals &amp; Signal Sources</h2>
+      <p>
+        A signal's timing relative to a process's own instructions divides signals into two classes. <strong>Asynchronous signals</strong> arrive unpredictably at any moment—for example, when a user presses <code>CTRL-C</code>, resizes a terminal window (<code>SIGWINCH</code>), or an I/O timer expires. <strong>Synchronous signals</strong> stem from the process's own execution (such as dividing by zero or dereferencing an invalid address) and always trigger at the exact same instruction on replay.
+      </p>
+      <p>
+        Every signal originates from one of four sources—user input, kernel events, hardware traps, or another process—yet <strong>only the kernel</strong> ever delivers signals to processes, acting as a central routing hub:
+      </p>
+      <ul>
+        <li><strong>User:</strong> Terminal keystrokes (<code>CTRL-C</code>, <code>CTRL-Z</code>, <code>CTRL-S</code>) interpreted by the terminal driver, or the <code>kill</code> command.</li>
+        <li><strong>Kernel:</strong> Directly detected conditions including timer expirations, power loss, I/O completion, or broken links.</li>
+        <li><strong>Hardware exceptions:</strong> CPU traps for floating-point errors, illegal instructions, or invalid memory accesses sent synchronously to the offending process.</li>
+        <li><strong>Other processes (or self):</strong> Syscalls requesting the kernel to signal another authorized process (matching real/effective UID) or the caller itself.</li>
+      </ul>
+
+      <h2>Tracing <code>CTRL-C</code> from Keyboard to Process</h2>
+      <p>
+        What actually happens in the microseconds after you press <code>CTRL-C</code> to abort a runaway program? The event crosses the hardware-kernel-user boundary in seven tightly sequenced steps:
+      </p>
+      <ol>
+        <li>The keyboard circuitry generates the scan code for <code>CTRL-C</code> and sends it to the keyboard controller.</li>
+        <li>The controller raises a hardware interrupt so the CPU pauses user work to handle the keystroke.</li>
+        <li>The kernel enters kernel mode, maps the keyboard to its active terminal, and hands off to that terminal's <strong>terminal driver</strong>.</li>
+        <li>The driver checks its array of special control characters and matches the scan code at index <code>VINTR</code> (interrupt character).</li>
+        <li>Confirming the terminal's <code>isig</code> configuration flag is enabled, the driver instructs the kernel's signal subsystem to target all processes whose controlling terminal received the keystroke.</li>
+        <li>The kernel updates each target process's signal state to generate <code>SIGINT</code>.</li>
+        <li>When the process resumes, <code>SIGINT</code> is delivered—terminating the process abruptly unless it explicitly ignores or handles it.</li>
+      </ol>
+
+      <h2>The Signal Lifecycle: Generation, Pending &amp; Disposition</h2>
+      <p>
+        POSIX defines a signal as <em>generated</em> when its causal event occurs, though inside Linux the kernel marks it generated by updating the target process's pending signal structures. If the destination process is currently blocked on I/O or waiting for a CPU core, the signal waits as a <strong>pending</strong> signal until delivery.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Standard signals are <strong>not queued</strong>: at any instant, a process can have at most one pending signal of a given type. Picture pending signals as a bitmask with one bit per signal number—if a signal arrives again while its bit is already set (pending or blocked), the extra instance is silently discarded.
+        </p>
+      </div>
+
+      <p>
+        A signal is <strong>delivered</strong> when the process finally acts on it according to its <strong>disposition</strong>: explicitly ignoring it (still counts as delivered), catching it with a custom <em>signal handler</em> function, or executing the signal's default action (<strong>Term</strong>inate, <strong>Ignore</strong>, <strong>Stop</strong>/suspend, <strong>Core</strong> dump + exit, or <strong>Cont</strong>inue).
+      </p>
+
+      <h2>Signal Taxonomy, Symbolic Names &amp; <code>&lt;signal.h&gt;</code></h2>
+      <p>
+        Fourth Edition Unix (1973) began with 9 signals; POSIX.1-1990 standardized 19 reliable signals, POSIX.1-2001 added 9 more, and Linux defines roughly 30+ standard signals (plus real-time signals beyond <code>31</code>). Because numeric signal values can differ across CPU architectures (even though <code>SIGINT</code> is <code>2</code> on most), always use symbolic names in code—and inspect <code>signal(7)</code>, <code>signal.h(7posix)</code>, or <code>kill -l</code> (<code>trap -l</code> in Bash) for reference.
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Key Signals (Default)</th>
+            <th>Primary Cause &amp; Role</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Program Errors</strong></td>
+            <td><code>SIGSEGV</code>, <code>SIGBUS</code>, <code>SIGFPE</code>, <code>SIGILL</code>, <code>SIGABRT</code>, <code>SIGSYS</code>, <code>SIGTRAP</code> (<em>Core</em>)</td>
+            <td>Hardware traps (bad pointer permissions, invalid address, divide-by-zero/overflow, illegal instruction, bad syscall), debugger breakpoints, or <code>abort()</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Termination</strong></td>
+            <td><code>SIGINT</code>, <code>SIGTERM</code>, <code>SIGHUP</code>, <code>SIGKILL</code> (<em>Term</em>); <code>SIGQUIT</code> (<em>Core</em>)</td>
+            <td>Keyboard <code>CTRL-C</code> / <code>CTRL-\</code>, terminal hangup, default <code>kill</code> signal (<code>SIGTERM</code>), and uncatchable forced kill (<code>SIGKILL</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>Timers &amp; Async I/O</strong></td>
+            <td><code>SIGALRM</code>, <code>SIGVTALRM</code>, <code>SIGIO</code>/<code>SIGPOLL</code> (<em>Term</em>); <code>SIGURG</code> (<em>Ignore</em>)</td>
+            <td>Real-time <code>alarm()</code>/<code>setitimer()</code> and virtual CPU timers; terminal/socket I/O readiness and out-of-band socket data.</td>
+          </tr>
+          <tr>
+            <td><strong>Process &amp; Job Control</strong></td>
+            <td><code>SIGSTOP</code>, <code>SIGTSTP</code>, <code>SIGTTIN</code>, <code>SIGTTOU</code> (<em>Stop</em>); <code>SIGCONT</code> (<em>Cont</em>); <code>SIGCHLD</code> (<em>Ignore</em>)</td>
+            <td>Suspending/resuming jobs (<code>CTRL-Z</code> sends <code>SIGTSTP</code>; <code>fg</code> sends <code>SIGCONT</code>), uncatchable <code>SIGSTOP</code>, and child exit notification.</td>
+          </tr>
+          <tr>
+            <td><strong>Miscellaneous</strong></td>
+            <td><code>SIGUSR1</code>, <code>SIGUSR2</code> (<em>Term</em>); <code>SIGWINCH</code> (<em>Ignore</em>); <code>SIGPWR</code> (<em>Term</em>)</td>
+            <td>Application-defined IPC synchronization (<code>SIGUSR1</code>/<code>2</code>), terminal resize events, and power failure alerts.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        In Linux headers, <code>&lt;signal.h&gt;</code> is a thin wrapper pulling in architecture details from <code>&lt;bits/signum-generic.h&gt;</code> and <code>&lt;bits/signum-arch.h&gt;</code>—never include those <code>bits/</code> headers directly. It also defines <code>NSIG</code> as one greater than the highest standard signal number on the system.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.1</span>
+        <h3>Inspecting Your Host Signal Table &amp; Terminal <code>isig</code></h3>
+        <p>
+          Run <code>kill -l</code> and <code>trap -l</code> in your shell to inspect the numeric signal mappings on your architecture, and check <code>stty -a</code> to observe the current terminal's <code>intr</code>, <code>quit</code>, <code>susp</code>, and <code>isig</code> settings. Test what happens when you disable signal generation in a subshell with <code>stty -isig</code> before typing <code>CTRL-C</code> (remember to restore <code>stty isig</code> afterward!).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            In <code>stty -a</code>, look for <code>intr = ^C; quit = ^\; susp = ^Z;</code> and <code>isig</code>. When <code>stty -isig</code> clears that flag in the terminal driver, step 5 of Figure 8-1 no longer triggers <code>SIGINT</code>—instead, <code>CTRL-C</code> passes through as literal byte <code>0x03</code> (<code>^C</code>) just like ordinary input. Run <code>stty sane</code> or <code>stty isig</code> inside another shell or script cleanup to restore normal behavior.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.2</span>
+        <h3>Distinguishing Pending Coalescing, Blocking &amp; Ignoring</h3>
+        <p>
+          Suppose a process blocks <code>SIGINT</code> via its signal mask, receives <code>SIGINT</code> four times while blocked, and also sets <code>SIGWINCH</code> to be ignored. Explain: (1) how many times a <code>SIGINT</code> handler will execute once <code>SIGINT</code> is unblocked, and (2) whether ignoring <code>SIGWINCH</code> prevents it from being marked delivered.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            (1) Only <strong>once</strong>: standard signals use a single pending bit per signal type, so the second, third, and fourth <code>SIGINT</code> arrivals while the bit is already set are discarded. (2) Ignoring a signal is a valid <em>delivery disposition</em>—the kernel still delivers <code>SIGWINCH</code> to the process, which immediately discards it, whereas a <em>blocked</em> signal is held pending in the kernel without being delivered yet.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-7/module-f.html" data-prev-link>&larr; Prev: 7f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 8b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

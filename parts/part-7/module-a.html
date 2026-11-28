@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>7a: Directory Structure, opendir() / readdir() &amp; Building spl_ls1 &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How Unix directories map filenames to inodes with dot and dot-dot entries, why read() fails with EISDIR on Linux directories, opaque DIR* streams, struct dirent portability, and building spl_ls1."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-7-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 7 &middot; 7a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 7 &middot; Module 7a</p>
+        <h1>Directory Structure, <code>opendir()</code> / <code>readdir()</code> &amp; Building <code>spl_ls1</code></h1>
+        <p>
+          Inside a Unix directory's <code>(inode, filename)</code> links, why <code>read()</code> refuses raw directory streams while <code>open()</code> succeeds, how POSIX's opaque <code>DIR *</code> iterator works, and assembling a minimal <code>ls</code> clone.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 7 modules">
+          <a href="module-a.html" class="active" data-module-id="part-7-a">7a</a>
+          <a href="module-b.html" data-module-id="part-7-b">7b</a>
+          <a href="module-c.html" data-module-id="part-7-c">7c</a>
+          <a href="module-d.html" data-module-id="part-7-d">7d</a>
+          <a href="module-e.html" data-module-id="part-7-e">7e</a>
+          <a href="module-f.html" data-module-id="part-7-f">7f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          To the kernel, a directory is a specialized file storing <code>(inode number, filename)</code> pairs called <strong>links</strong>—never empty because every directory contains <code>.</code> (itself) and <code>..</code> (its parent). You can <code>open()</code> a directory read-only to inspect its metadata or anchor relative paths, but reading its entries portably requires the POSIX <code>opendir()</code> / <code>readdir()</code> stream layer rather than raw <code>read()</code>.
+        </p>
+      </div>
+
+      <h2>How Directories Differ from Regular Files</h2>
+      <p>
+        Even an "empty" directory holds two mandatory entries: <code>.</code> (<em>dot</em>) pointing to the directory's own inode, and <code>..</code> (<em>dot-dot</em>) pointing to its parent directory. Only at the root directory <code>/</code> do <code>.</code> and <code>..</code> point to the exact same inode—meaning <code>/</code> and <code>/..</code> denote the identical node.
+      </p>
+      <p>
+        Unlike regular files created via <code>open()</code> or <code>creat()</code>, directories can only be created or modified through dedicated system calls (<code>mkdir()</code>, <code>rmdir()</code>, <code>rename()</code>, <code>unlink()</code>). Running a quick check (<code>testdircalls.c</code>) confirms that <code>open(dir, O_RDONLY)</code> and <code>close(fd)</code> succeed on Linux—which is useful when saving an open descriptor to a working directory—whereas <code>read(fd, buf, 1)</code> fails immediately with <code>EISDIR</code> ("Is a directory").
+      </p>
+
+      <h2>Why We Avoid Bare Syscalls: <code>readdir(3)</code> &amp; <code>struct dirent</code></h2>
+      <p>
+        Searching Section 2 and Section 3 (<code>apropos -s2,3 -e -a read directory</code>) turns up bare kernel interfaces <code>readdir(2)</code> and <code>getdents(2)</code> alongside the Section 3 C library function <code>readdir(3)</code>. Both Section 2 pages carry explicit warnings: glibc provides no wrappers for them because applications should call the portable POSIX interface in <code>&lt;dirent.h&gt;</code> instead.
+      </p>
+
+      <pre><code>#include &lt;sys/types.h&gt;
+#include &lt;dirent.h&gt;
+
+DIR *opendir(const char *name);
+DIR *fdopendir(int fd);
+struct dirent *readdir(DIR *dirp);
+int closedir(DIR *dirp);</code></pre>
+
+      <p>
+        In glibc, <code>struct dirent</code> exposes five fields—<code>d_ino</code>, <code>d_off</code>, <code>d_reclen</code>, <code>d_type</code>, and <code>d_name[256]</code>—yet <strong>POSIX.1 guarantees only <code>d_ino</code> and <code>d_name</code></strong>. Do not hardcode 256 bytes for filename buffers: declare local copies as <code>char filename[NAME_MAX + 1]</code> (exposed via <code>&lt;dirent.h&gt;</code>; POSIX guarantees at least 14 bytes, and <code>pathconf(dirpath, _PC_NAME_MAX)</code> queries the exact runtime limit per mounted filesystem).
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Directory API Detail</th>
+            <th>Portability &amp; Correctness Rule</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>typedef struct __dirstream DIR;</code></td>
+            <td><code>__dirstream</code> is an <strong>incomplete type</strong> in user-space headers—a C information-hiding idiom. You may declare <code>DIR *dirp</code>, never allocate <code>DIR obj</code> or dereference its fields.</td>
+          </tr>
+          <tr>
+            <td>End-of-stream vs. error in <code>readdir()</code></td>
+            <td><code>readdir()</code> returns <code>NULL</code> both at end-of-directory and on failure. Always reset <code>errno = 0;</code> immediately before each call so you can distinguish <code>errno != 0</code> errors from normal EOF.</td>
+          </tr>
+          <tr>
+            <td>Static return storage</td>
+            <td>Subsequent <code>readdir()</code> calls on the same stream may overwrite the returned <code>struct dirent</code>; copy <code>d_name</code> before advancing if you need to keep it.</td>
+          </tr>
+          <tr>
+            <td>Non-POSIX <code>d_type</code> field</td>
+            <td>Guards with <code>#ifdef _DIRENT_HAVE_D_TYPE</code> (and <code>_DEFAULT_SOURCE</code> for <code>DT_DIR</code>, <code>DT_REG</code>, <code>DT_LNK</code>) avoid slow <code>stat()</code> calls on Ext2/3/4, though filesystems may still report <code>DT_UNKNOWN</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Building <code>spl_ls1</code>: First Pass with <code>opendir()</code> &amp; <code>readdir()</code></h2>
+      <p>
+        Our first directory lister, <code>spl_ls1.c</code>, mirrors core <code>ls</code> dispatch behavior without options: with zero arguments it opens <code>"."</code>, and for each command-line argument it calls <code>opendir(argv[i])</code>. If <code>opendir()</code> fails with <code>errno == ENOTDIR</code>, the argument is a nondirectory file whose name prints directly; other failures (like <code>EACCES</code> on an unreadable <code>chmod 0311</code> directory) print an error and move on rather than aborting.
+      </p>
+
+      <pre><code>void listdir(DIR *dirp, int flags)
+{
+    struct dirent *direntp;
+
+    (void)flags; /* Reserved for future options (extensible signature) */
+    for (;;) {
+        errno = 0;
+        direntp = readdir(dirp);
+        if (direntp == NULL) {
+            if (errno != 0) perror("readdir");
+            break;
+        }
+        printf("  %s\n", direntp-&gt;d_name);
+    }
+    printf("\n");
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Passing an unused <code>int flags</code> parameter into <code>listdir()</code> illustrates <strong>extensible design</strong>: future versions can add sorting or long-format flags without breaking callers' function signatures. Also notice that raw <code>readdir()</code> emits <code>.</code>, <code>..</code>, and regular entries in raw on-disk/hash order—not sorted alphabetically.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.1</span>
+        <h3>Omitting Dot Entries &amp; Locale-Sorting <code>spl_ls1</code> (Chapter Ex 1)</h3>
+        <p>
+          Modify <code>spl_ls1.c</code> so <code>listdir()</code> skips <code>"."</code> and <code>".."</code>, collects remaining filenames into a dynamically resized array of strings, and sorts them in the current locale's collating order before printing. Don't forget to call <code>setlocale(LC_ALL, "")</code> (or <code>LC_COLLATE</code>) and free every allocated string.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Skip entries where <code>strcmp(d-&gt;d_name, ".") == 0 || strcmp(d-&gt;d_name, "..") == 0</code>. Store copies with <code>strdup(d-&gt;d_name)</code> inside a growing <code>char **names</code> array resized with <code>realloc()</code> as needed. Sort with <code>qsort(names, count, sizeof(char *), cmp_strcoll)</code> where the comparator calls <code>strcoll(*(const char * const *)a, *(const char * const *)b)</code>, print each string, and free both <code>names[i]</code> and <code>names</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.2</span>
+        <h3>Sorting Entries by Modification Time (Chapter Ex 2)</h3>
+        <p>
+          Modify <code>spl_ls1.c</code> to omit <code>"."</code> and <code>".."</code> and sort directory entries by last modification time (<code>st_mtim</code>), listing the most recently modified files first. Watch out for relative paths when <code>spl_ls1</code> is invoked on a directory other than <code>"."</code>!
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Save each entry's name alongside its <code>struct timespec mtime</code> obtained via <code>fstatat(dirfd(dirp), d-&gt;d_name, &amp;sb, AT_SYMLINK_NOFOLLOW)</code>—using <code>dirfd(dirp)</code> avoids string concatenation and works for any directory argument! In your <code>qsort()</code> comparator, compare <code>b-&gt;mtime.tv_sec</code> against <code>a-&gt;mtime.tv_sec</code> first (descending), then break same-second ties with <code>b-&gt;mtime.tv_nsec</code> vs. <code>a-&gt;mtime.tv_nsec</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 7.3</span>
+        <h3>Extending <code>listdir()</code> with <code>-l</code>, <code>-F</code> &amp; <code>-g</code> (Chapter Ex 3)</h3>
+        <p>
+          Put <code>listdir(DIR *dirp, int flags)</code>'s reserved <code>flags</code> argument to work: parse command-line options <code>-l</code> (long format: mode, link count, owner, group, size, timestamp), <code>-F</code> (append type indicator <code>*</code>, <code>/</code>, <code>=</code>, <code>@</code>, or <code>|</code>), and <code>-g</code> (long format showing group while omitting owner) using bitmask flags.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define bit flags <code>OPT_LONG = 1</code>, <code>OPT_CLASSIFY = 2</code>, and <code>OPT_GROUP_ONLY = 4</code> (which implies long output). In <code>listdir()</code>, call <code>fstatat(dirfd(dirp), d-&gt;d_name, &amp;sb, AT_SYMLINK_NOFOLLOW)</code> when any flag is active. For <code>-F</code>, map <code>S_ISDIR</code> &rarr; <code>'/'</code>, <code>S_ISLNK</code> &rarr; <code>'@'</code>, <code>S_ISFIFO</code> &rarr; <code>'|'</code>, <code>S_ISSOCK</code> &rarr; <code>'='</code>, and regular executables (<code>sb.st_mode &amp; (S_IXUSR | S_IXGRP | S_IXOTH)</code>) &rarr; <code>'*'</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-6/module-f.html" data-prev-link>&larr; Prev: 6f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 7b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>10d: The Kernel's Process Descriptor (task_struct) &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Inside the Linux kernel's struct task_struct process descriptor: modular substructures (mm_struct, files_struct, signal_struct), kernel-mode stacks, program-tied vs. exec-preserved attributes, and intrusive struct list_head links."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-10-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 10 &middot; 10d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 10 &middot; Module 10d</p>
+        <h1>The Kernel's Process Descriptor (<code>task_struct</code>)</h1>
+        <p>
+          How the Linux kernel tracks every process in <code>struct task_struct</code>: attached resource tables, fixed-size kernel call stacks, attributes preserved across program replacement, and intrusive doubly linked process lists.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 10 modules">
+          <a href="module-a.html" data-module-id="part-10-a">10a</a>
+          <a href="module-b.html" data-module-id="part-10-b">10b</a>
+          <a href="module-c.html" data-module-id="part-10-c">10c</a>
+          <a href="module-d.html" class="active" data-module-id="part-10-d">10d</a>
+          <a href="module-e.html" data-module-id="part-10-e">10e</a>
+          <a href="module-f.html" data-module-id="part-10-f">10f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          To schedule CPUs, deliver signals, and reclaim resources on exit, the kernel maintains an internal dossier—the <strong>process descriptor</strong> (<code>struct task_struct</code>)—for every task. Splitting it into modular pointers makes swapping out a process's program or sharing tables across threads clean and fast.
+        </p>
+      </div>
+
+      <h2>Process Metadata &amp; Modular Substructures</h2>
+      <p>
+        Earlier Unix kernels prior to 4.4BSD split process state into a resident <em>process structure</em> and a swappable <em>user structure</em>. Modern Linux aggregates per-task metadata in <code>struct task_struct</code> (roughly 300 fields in Linux 6.13), keeping core IDs and scheduling state inline while pointing out to specialized substructures:
+      </p>
+      <ul>
+        <li><strong><code>mm_struct</code>:</strong> Virtual memory mappings, page tables, and segment boundaries.</li>
+        <li><strong><code>files_struct</code>:</strong> Per-process table of open file descriptors and close-on-exec flags.</li>
+        <li><strong><code>signal_struct</code> &amp; pending queues:</strong> Signal handlers, blocked masks, and queued signals.</li>
+        <li><strong><code>tty_struct</code> &amp; accounting:</strong> Controlling terminal pointer, CPU ticks, timers, and resource limits.</li>
+      </ul>
+
+      <h2>The Kernel Stack</h2>
+      <p>
+        Every process also owns a small, fixed-size <strong>kernel stack</strong> inside its kernel-addressable memory. Whenever user code invokes a system call and traps into privileged mode, the kernel executes on this separate stack rather than trusting the user-space stack pointer—keeping kernel call depth bounded and predictable.
+      </p>
+
+      <h2>Program-Tied vs. Preserved Process State</h2>
+      <p>
+        Because a process can replace the executable image it is running (explored in Chapter 11), <code>task_struct</code> carefully separates program-bound resources—such as memory maps, user stacks, POSIX timers created by <code>timer_create()</code>, and C locale settings—from process-intrinsic attributes that survive intact:
+      </p>
+      <ul>
+        <li><strong>Identity &amp; credentials:</strong> <code>PID</code>, <code>PPID</code>, <code>PGID</code>, <code>SID</code>, real UID/GID, and supplementary group IDs.</li>
+        <li><strong>Filesystem &amp; terminal context:</strong> Current working directory, root directory, <code>umask</code>, controlling terminal, and resource limits.</li>
+        <li><strong>Signals &amp; legacy timers:</strong> Signal mask, pending signals, ignored/default signal dispositions, and remaining time on <code>alarm()</code> or <code>setitimer()</code> interval timers.</li>
+      </ul>
+
+      <h2>Intrusive Kernel Lists (<code>struct list_head</code>)</h2>
+      <p>
+        Rather than wrapping tasks in separate list nodes, Linux connects every <code>task_struct</code> into global process lists, child lists, sibling lists, and thread groups simultaneously by embedding <code>struct list_head</code> link pairs directly inside the structure:
+      </p>
+
+      <pre><code>struct list_head {
+    struct list_head *next, *prev;
+};
+
+/* Inside struct task_struct: */
+struct list_head children;     /* Head of this process's children list */
+struct list_head sibling;      /* Link into parent's children list     */
+struct list_head thread_group; /* Links all threads sharing the task   */</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          User programs cannot dereference <code>task_struct</code> directly, and system calls like <code>getpid()</code> or <code>getppid()</code> expose only a tiny fraction of its fields. To inspect arbitrary processes' parents, memory maps, or states from user space, Linux exposes kernel metadata dynamically through the <code>/proc</code> pseudofilesystem.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.7</span>
+        <h3>Auditing Metadata Survival Across Program Replacement</h3>
+        <p>
+          Suppose process 4120 changes its working directory to <code>/var/tmp</code>, sets <code>umask(027)</code>, blocks <code>SIGTERM</code>, arms a <code>timer_create()</code> interval timer, allocates 10 MB with <code>malloc()</code>, and then replaces its running program with <code>/bin/date</code>. Which of those five items persist inside <code>task_struct</code> and which are wiped?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            The working directory, <code>umask(027)</code>, and blocked signal mask (<code>SIGTERM</code>) are inherent process attributes in <code>task_struct</code> and persist across the new program. By contrast, the 10 MB heap allocation (part of the replaced <code>mm_struct</code>) and the POSIX <code>timer_create()</code> timer are tied to the old executable image and are cleared—whereas an active <code>alarm()</code> or <code>setitimer()</code> countdown would survive!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 10.8</span>
+        <h3>Recovering Struct Pointers from an Embedded <code>struct list_head</code></h3>
+        <p>
+          Unlike linked lists in textbooks where a node holds <code>void *data</code>, Linux's <code>struct list_head</code> holds zero payload—only <code>next</code> and <code>prev</code> pointers. How does the kernel turn a <code>struct list_head *ptr</code> (for example, iterating <code>children</code>) back into the enclosing <code>struct task_struct *</code> in standard C?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Using pointer arithmetic with <code>offsetof(struct task_struct, sibling)</code> from <code>&lt;stddef.h&gt;</code>! Subtracting the byte offset of the <code>sibling</code> member from <code>(char *)ptr</code> yields the exact starting address of the enclosing <code>struct task_struct</code>—known in Linux as the <code>container_of(ptr, type, member)</code> macro. That lets a single <code>task_struct</code> belong to dozens of kernel lists without extra heap allocations.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 10c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 10e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

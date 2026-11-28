@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>4a: Universal I/O, Umasks &amp; Process Credentials &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Why low-level kernel I/O replaces high-level stdio for binary and bulk transfers, Unix device-independent universal I/O, umask bit arithmetic, and how Linux process UIDs and setuid govern file access."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-4-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 4 &middot; 4a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 4 &middot; Module 4a</p>
+        <h1>Universal I/O, Umasks &amp; Process Credentials</h1>
+        <p>
+          Why system programs bypass high-level text libraries for direct kernel I/O, how one universal API spans disks and terminals, how the <code>umask</code> filters created permissions, and which user IDs determine file access.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 4 modules">
+          <a href="module-a.html" class="active" data-module-id="part-4-a">4a</a>
+          <a href="module-b.html" data-module-id="part-4-b">4b</a>
+          <a href="module-c.html" data-module-id="part-4-c">4c</a>
+          <a href="module-d.html" data-module-id="part-4-d">4d</a>
+          <a href="module-e.html" data-module-id="part-4-e">4e</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Moving bytes from a file into process memory (<em>file input</em>) and back out (<em>file output</em>) underpins almost every Linux utility. Rather than inventing separate APIs for disks, tapes, terminals, and network interfaces, Unix exposes one <strong>universal I/O</strong> interface—while guarding every byte transfer with process credentials and a per-process creation mask.
+        </p>
+      </div>
+
+      <h2>High-Level vs. Low-Level &amp; Universal I/O</h2>
+      <p>
+        Standard C library routines like <code>printf()</code> and <code>scanf()</code> excel at human-readable text formatting, yet break down for system software. They obscure exact byte boundaries, poorly suit raw binary streams, and add CPU overhead that becomes costly across multi-gigabyte datasets. Direct kernel system calls give complete control over transfers and run substantially faster at scale.
+      </p>
+      <p>
+        From the original 1974 Unix design by Ritchie and Thompson, file system calls follow a <strong>device-independent universal I/O</strong> model. A program written to read and write disk files uses those exact same calls for terminals (<code>/dev/tty</code>), sequential tape drives, pipes, and peripheral devices—never needing device-specific driver code in user space.
+      </p>
+
+      <h2>The File Creation Mask (<code>umask</code>)</h2>
+      <p>
+        Every process carries a 9-bit <strong>file creation mask</strong> (<code>umask</code>) specifying which permission bits should be stripped whenever the process creates a new file or directory. Each <code>1</code> bit in the <code>umask</code> disables the matching permission; each <code>0</code> bit leaves the caller's requested mode untouched:
+      </p>
+
+      <pre><code>effective_permissions = requested_mode &amp; ~umask</code></pre>
+
+      <p>
+        Because three binary bits correspond to one octal digit (user, group, others), umasks are written in octal. For example, applying a standard <code>umask</code> of <code>022</code> (<code>000 010 010</code>) to a requested mode of <code>0666</code> (<code>110 110 110</code>) clears group-write and others-write, yielding <code>0644</code> (<code>rw-r--r--</code>). A stricter <code>066</code> strips both read and write from group and others, leaving <code>0600</code> (<code>rw-------</code>).
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Think of <code>umask</code> as modified subtraction where <code>0 - 1 = 0</code>: it can only <em>remove</em> permissions that the creating call asked for, never grant new ones. That is why a program creating a regular file with <code>0666</code> never makes it executable even when <code>umask</code> is <code>000</code>, whereas a compiler creating an executable with <code>0777</code> allows execute bits through unless masked.
+        </p>
+      </div>
+
+      <p>
+        Child processes inherit their parent shell's <code>umask</code> automatically (unless explicitly modified via the <code>umask()</code> system call). Setting <code>umask 026</code> inside <code>~/.bashrc</code> applies to every interactive terminal shell, whereas placing it in <code>~/.bash_profile</code> affects only login shells:
+      </p>
+
+      <pre><code>$ umask          # Display current mask in octal
+0022
+$ umask -S       # Display permissions NOT masked out
+u=rwx,g=rx,o=rx
+$ umask 033      # Disable group and others write + execute</code></pre>
+
+      <h2>Process User IDs &amp; the <code>setuid</code> Bit</h2>
+      <p>
+        Because files are accessed exclusively by running processes, the kernel validates permissions against the process's user credentials rather than a human login name. On Linux, every process tracks four distinct user IDs:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Credential</th>
+            <th>Role on Linux</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Real UID (<code>RUID</code>)</strong></td>
+            <td>The actual user who launched the process</td>
+          </tr>
+          <tr>
+            <td><strong>Effective UID (<code>EUID</code>)</strong></td>
+            <td>Determines privilege level; equal to RUID unless elevated</td>
+          </tr>
+          <tr>
+            <td><strong>Saved set-user-ID</strong></td>
+            <td>Remembers the original EUID so privileged tools can drop and regain privilege</td>
+          </tr>
+          <tr>
+            <td><strong>Filesystem UID (<code>FSUID</code>)</strong></td>
+            <td>Linux-specific ID checked by the VFS for file access (normally tracks EUID)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Normally, <code>EUID</code> and <code>RUID</code> match the user's ID. However, an executable whose 12-bit file mode enables the <strong><code>setuid</code> bit</strong> (displayed as <code>s</code> instead of <code>x</code> in <code>ls -l</code>) launches with <code>EUID</code> set to the <em>file owner's</em> UID. For example, <code>/usr/bin/passwd</code> is owned by <code>root</code> (<code>-rwsr-xr-x</code>), so running it as user <code>500</code> yields <code>EUID = 0</code> and <code>RUID = 500</code>—allowing temporary write access to protected password files.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.1</span>
+        <h3>Computing Resulting Permissions Under Various Umasks</h3>
+        <p>
+          Calculate the final symbolic and octal permissions assigned to each newly created file:
+          <br />(a) <code>umask</code> is <code>024</code> and a file is created by <code>touch</code> (which requests mode <code>0666</code>).
+          <br />(b) <code>umask</code> is <code>023</code> and an executable is produced by <code>gcc</code> (which requests mode <code>0777</code>).
+          <br />(c) <code>umask</code> is <code>066</code>, existing file <code>foo</code> has permissions <code>rwxrwxrwx</code>, and a new file is created via <code>cp foo foo.copy</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Apply <code>mode &amp; ~umask</code> bit by bit:
+            <br />(a) <code>0666 &amp; ~024</code> = <code>110 110 110 &amp; 111 101 011</code> = <code>110 100 010</code> = <code>0642</code> (<code>rw-r---w-</code>).
+            <br />(b) <code>0777 &amp; ~023</code> = <code>111 111 111 &amp; 111 101 100</code> = <code>111 101 100</code> = <code>0754</code> (<code>rwxr-xr--</code>).
+            <br />(c) <code>cp</code> passes the source file's mode (<code>0777</code>) to <code>open(..., O_CREAT, mode)</code>, which is then masked by <code>umask 066</code>: <code>0777 &amp; ~066</code> = <code>111 111 111 &amp; 111 001 001</code> = <code>111 001 001</code> = <code>0711</code> (<code>rwx--x--x</code>).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 4.2</span>
+        <h3>Observing Split <code>EUID</code> and <code>RUID</code> on a Live Process</h3>
+        <p>
+          Open two terminals. In the first, run <code>passwd</code> (or another harmless <code>setuid</code> binary like <code>su</code>) and leave it waiting at its prompt. In the second terminal, run <code>ps -o euid,ruid,suid,fsuid,pid,args -C passwd</code> (then abort the first terminal with <code>Ctrl+D</code> or <code>Ctrl+C</code> without changing anything). Why do <code>EUID</code>, <code>SUID</code>, and <code>FSUID</code> all read <code>0</code> while <code>RUID</code> shows your regular account ID?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because <code>/usr/bin/passwd</code> is owned by <code>root</code> (UID <code>0</code>) with its <code>setuid</code> bit enabled, <code>execve()</code> sets the process's effective, saved-set, and filesystem UIDs to <code>0</code> while preserving your own login UID in <code>RUID</code> so the process knows whose password is being updated.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-3/module-f.html" data-prev-link>&larr; Prev: 3f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 4b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

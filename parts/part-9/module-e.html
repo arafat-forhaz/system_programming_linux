@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>9e: Dynamic File I/O Monitor (watchfiles) &amp; ANSI Control &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Building the watchfiles dynamic file-size monitor with POSIX timers, lstat() metadata filtering, left-truncated display formatting, ANSI/ECMA-48 terminal escape codes, async-signal-safe batch rendering, and tcflush()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-9-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 9 &middot; 9e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 9 &middot; Module 9e</p>
+        <h1>Dynamic File I/O Monitor (<code>watchfiles</code>) &amp; ANSI Control</h1>
+        <p>
+          Designing a live resource monitor similar to <code>top</code> or <code>iostat</code>: filtering targets with <code>lstat()</code>, formatting fixed-width columns, driving terminal cursors with ANSI escape sequences, and performing flicker-free updates inside a timer handler.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 9 modules">
+          <a href="module-a.html" data-module-id="part-9-a">9a</a>
+          <a href="module-b.html" data-module-id="part-9-b">9b</a>
+          <a href="module-c.html" data-module-id="part-9-c">9c</a>
+          <a href="module-d.html" data-module-id="part-9-d">9d</a>
+          <a href="module-e.html" class="active" data-module-id="part-9-e">9e</a>
+          <a href="module-f.html" data-module-id="part-9-f">9f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Live monitors like <code>top</code> split the terminal into a fast-changing <strong>refresh region</strong> and a stable input prompt below. Rather than jumping the cursor field by field, assembling the entire refresh region into a single buffer with async-signal-safe string routines and emitting one <code>write()</code> makes screen updates clean, atomic, and flicker-free.
+        </p>
+      </div>
+
+      <h2>Architecture of <code>watchfiles</code></h2>
+      <p>
+        When transferring large files over a network or running long batch jobs, you often want to watch file sizes stabilize in a second terminal window. The <code>watchfiles [-i seconds] [-l count] file ...</code> utility accepts up to <code>MAX_FILES = 20</code> pathnames, refreshes sizes every <code>-i</code> seconds (default <code>1</code>), exits automatically after <code>-l</code> consecutive unchanged refreshes (default <code>10</code>), or quits when the user types <code>q</code>.
+      </p>
+      <p>
+        At startup, <code>main()</code> validates each pathname argument using <code>lstat()</code>, which requires only execute (<code>+x</code>) permission along parent directories rather than read permission on the file itself. Accessible pointers from <code>argv[]</code> are collected into <code>filelist[]</code> without duplicating strings, while unreadable or missing entries are skipped with a diagnostic on <code>stderr</code>.
+      </p>
+
+      <h2>Fixed-Width Display Names Without <code>printf()</code></h2>
+      <p>
+        To left-align filenames and right-align sizes inside the signal handler using only async-signal-safe string calls, <code>main()</code> pre-builds a <code>MAX_LENGTH = 50</code> character buffer in <code>displayname[i]</code> for every watched file: paths exceeding 50 characters are left-truncated with <code>...</code>, whereas shorter paths are space-padded on the right via <code>memset()</code> and <code>strncpy()</code>.
+      </p>
+
+      <pre><code>for (i = 0; i &lt; numfiles; i++) {
+    len = strlen(filelist[i]);
+    displayname[i] = calloc(MAX_LENGTH + 1, sizeof(char));
+    if (len &gt; MAX_LENGTH) {
+        sprintf(displayname[i], "...%*s",
+                MAX_LENGTH - 3, filelist[i] + len - MAX_LENGTH + 3);
+    } else {
+        memset(displayname[i], ' ', MAX_LENGTH);
+        displayname[i][MAX_LENGTH] = '\0';
+        strncpy(displayname[i], filelist[i], len);
+    }
+}</code></pre>
+
+      <h2>Terminals, Consoles &amp; ANSI Escape Sequences</h2>
+      <p>
+        In Unix terminology, the <strong>screen</strong> is the visible text grid, a <strong>console</strong> is the physical display/keyboard (or Linux virtual console <code>/dev/tty*</code>), and a <strong>terminal</strong> is the kernel/emulator interface connecting processes to user I/O. Control sequences standardized under ECMA-48 / ISO/IEC 6429 (commonly called <strong>ANSI escape sequences</strong>) begin with the Control Sequence Introducer <code>\033[</code> (ESC <code>0x1b</code> followed by <code>[</code>).
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>console_codes(4)</code></th>
+            <th>Sequence</th>
+            <th>Terminal Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>ESC [ 1 J</code></td>
+            <td><code>\033[1J</code></td>
+            <td>Erase from top of display down to cursor</td>
+          </tr>
+          <tr>
+            <td><code>ESC [ 2 J</code></td>
+            <td><code>\033[2J</code></td>
+            <td>Erase entire visible display</td>
+          </tr>
+          <tr>
+            <td><code>ESC [ H</code></td>
+            <td><code>\033[10;20H</code></td>
+            <td>Move cursor to row 10, column 20 (1-based origin)</td>
+          </tr>
+          <tr>
+            <td><code>ESC [ E</code></td>
+            <td><code>\033[5E</code></td>
+            <td>Move cursor to column 1, five lines down</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Wrapping these raw <code>write(STDOUT_FILENO, ...)</code> sequences in short macros—<code>CLEARDISPLAY</code> (<code>\033[2J</code>), <code>REFRESH</code> (<code>\033[1J</code>), <code>MOVETOHOME</code> (<code>\033[1;1H</code>), and <code>MOVETO(row)</code> (<code>\033[&lt;row&gt;;1H</code>)—lets <code>watchfiles</code> wipe only the file table above the prompt line on every tick.
+      </p>
+
+      <h2>The Signal Handler &amp; Input Loop</h2>
+      <p>
+        On each <code>SIGUSR1</code> expiration from a <code>CLOCK_MONOTONIC</code> timer, <code>update_stats()</code> clears down to <code>rownum</code>, homes the cursor, calls <code>lstat()</code> on every entry (printing <code>disappeared</code> on <code>ENOENT</code> or formatting <code>st_size</code> with an async-signal-safe <code>lltostr()</code> helper), appends lines to <code>outbuffer</code>, and emits the full table in a single <code>write()</code> before redrawing the prompt.
+      </p>
+
+      <pre><code>/* Main quit loop in watchfiles.c */
+while (!stopflag) {
+    n = read(STDIN_FILENO, &amp;c, 1);
+    if (-1 == n &amp;&amp; errno == EINTR)
+        continue;
+    else if (c == 'q')
+        break;
+}
+tcflush(STDIN_FILENO, TCIFLUSH);     /* Drop trailing newline from queue */
+refresh_interval.it_value = ZERO_TS;
+if (-1 == timer_settime(timerid, 0, &amp;refresh_interval, NULL))
+    fatal_error(errno, "timer_settime");</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Because standard terminal input is line-buffered by the kernel until the user presses Enter, typing <code>q&lt;Enter&gt;</code> leaves a trailing <code>\n</code> in the input queue after <code>read(STDIN_FILENO, &amp;c, 1)</code> consumes <code>'q'</code>. Calling <code>tcflush(STDIN_FILENO, TCIFLUSH)</code> discards that leftover newline so the parent shell does not read an empty command and print an extra prompt line.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.9</span>
+        <h3>Querying Terminal Dimensions with <code>ioctl()</code> &amp; <code>TIOCGWINSZ</code> (Chapter Ex 7)</h3>
+        <p>
+          <code>watchfiles</code> hardcodes <code>MAX_FILES = 20</code> and risks wrapping or overflowing if the terminal window has fewer rows than <code>numfiles + 3</code>. Read <code>ioctl(2)</code> and <code>&lt;sys/ioctl.h&gt;</code>, write a helper <code>int winsize(int *rows, int *cols)</code> using <code>TIOCGWINSZ</code>, and reject or cap the file list when the terminal is too short.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Include <code>&lt;sys/ioctl.h&gt;</code> and declare <code>struct winsize ws;</code>. Calling <code>ioctl(STDOUT_FILENO, TIOCGWINSZ, &amp;ws)</code> populates <code>ws.ws_row</code> and <code>ws.ws_col</code> (note: if <code>stdout</code> is not a TTY, <code>ioctl</code> fails with <code>ENOTTY</code>, so fall back cleanly or report an error). Checking <code>if (numfiles + 3 &gt; ws.ws_row)</code> lets <code>watchfiles</code> exit gracefully with an informative message instead of scrambling rows, and <code>ws.ws_col</code> can even replace the hardcoded <code>MAX_LENGTH = 50</code>!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 9.10</span>
+        <h3>Auditing <code>update_stats()</code> for Subtle C Bugs</h3>
+        <p>
+          Inspect the textbook's <code>update_stats()</code> code carefully: it declares <code>static BOOL changed = FALSE;</code> at the top of the handler, and later appends each line with <code>strncat(outbuffer, one_line, strlen(outbuffer));</code>. Explain why both lines fail in practice and write the corrected versions.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            First, <code>static BOOL changed = FALSE;</code> is initialized only once when the program starts: after any single file size changes, <code>changed</code> stays <code>TRUE</code> forever, resetting <code>stable_cnt = 0</code> on every future tick so <code>stopflag</code> never triggers! Removing <code>static</code> resets <code>changed = FALSE</code> per timer tick. Second, <code>strncat(dst, src, n)</code> takes the <em>maximum characters to copy</em>, not the current length of <code>dst</code>—passing <code>strlen(outbuffer)</code> truncates early lines if <code>one_line</code> is longer than <code>outbuffer</code>, and fails to guard against overflowing <code>sizeof(outbuffer)</code>. Use <code>size_t rem = sizeof(outbuffer) - strlen(outbuffer) - 1; strncat(outbuffer, one_line, rem);</code> instead.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 9d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 9f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

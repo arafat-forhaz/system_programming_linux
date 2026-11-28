@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>8f: Reliable Handling with sigaction(), siginfo_t &amp; Safe Handler Design &mdash; System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Replacing unreliable signal() with POSIX sigaction(), struct sigaction and sa_flags (SA_SIGINFO, SA_NODEFER, SA_RESETHAND, SA_RESTART), inspecting sender PID and hardware SIGFPE si_code in siginfo_t, terminal read() + tcflush() experiments, and async-signal-safe handler design."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-8-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 8 &middot; 8f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 8 &middot; Module 8f</p>
+        <h1>Reliable Handling with <code>sigaction()</code>, <code>siginfo_t</code> &amp; Safe Handler Design</h1>
+        <p>
+          Mastering POSIX <code>sigaction()</code>, decoding sender metadata and hardware faults via <code>siginfo_t</code>, testing <code>SA_RESETHAND</code> / <code>SA_NODEFER</code> / <code>SA_RESTART</code> against terminal <code>read()</code>, and writing async-signal-safe handlers.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 8 modules">
+          <a href="module-a.html" data-module-id="part-8-a">8a</a>
+          <a href="module-b.html" data-module-id="part-8-b">8b</a>
+          <a href="module-c.html" data-module-id="part-8-c">8c</a>
+          <a href="module-d.html" data-module-id="part-8-d">8d</a>
+          <a href="module-e.html" data-module-id="part-8-e">8e</a>
+          <a href="module-f.html" class="active" data-module-id="part-8-f">8f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Modern Linux software should never rely on <code>signal()</code>. POSIX <code>sigaction()</code> gives you complete, portable control over three things at once: which handler runs (classic one-arg or extended three-arg <code>SA_SIGINFO</code>), which extra signals are masked while it runs (<code>sa_mask</code>), and how interrupted syscalls or re-arriving signals behave (<code>sa_flags</code>).
+        </p>
+      </div>
+
+      <h2>The <code>sigaction()</code> Interface &amp; <code>struct sigaction</code></h2>
+      <p>
+        Declared in <code>&lt;signal.h&gt;</code> when <code>_POSIX_C_SOURCE</code> is enabled, <code>sigaction(signum, act, oldact)</code> installs <code>act</code> as the new disposition for <code>signum</code> and optionally saves the previous settings in <code>oldact</code>. Inside <code>struct sigaction</code>, <code>sa_handler</code> and <code>sa_sigaction</code> may share storage as a C <code>union</code>—so assign only one of them!
+      </p>
+
+      <pre><code>#define _POSIX_C_SOURCE 200809L
+#include &lt;signal.h&gt;
+
+int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
+
+/* Key fields of struct sigaction:
+ *   void (*sa_handler)(int);                         // Classic handler (or SIG_DFL/SIG_IGN)
+ *   void (*sa_sigaction)(int, siginfo_t *, void *);  // Used when SA_SIGINFO is set
+ *   sigset_t sa_mask;   // Extra signals blocked during handler (+ signum by default)
+ *   int      sa_flags;  // Bitwise-OR of SA_* behavior flags
+ */</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>sa_flags</code> Constant</th>
+            <th>Effect on Handler &amp; Syscall Execution</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>SA_SIGINFO</code></td>
+            <td>Installs the 3-argument <code>sa_sigaction(signum, info, ucontext)</code> handler instead of <code>sa_handler</code>.</td>
+          </tr>
+          <tr>
+            <td><code>SA_NODEFER</code></td>
+            <td>Disables default masking of <code>signum</code> during its own handler—another arriving instance reenters recursively on top of the current stack frame.</td>
+          </tr>
+          <tr>
+            <td><code>SA_RESETHAND</code></td>
+            <td>Resets disposition to <code>SIG_DFL</code> upon entry (and implies <code>SA_NODEFER</code>), emulating old-style mouse-trap System V <code>signal()</code> semantics.</td>
+          </tr>
+          <tr>
+            <td><code>SA_RESTART</code></td>
+            <td>Automatically restarts compatible slow system calls (such as terminal <code>read()</code>) interrupted by the handler instead of failing with <code>EINTR</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Inspecting Signal Metadata via <code>siginfo_t</code></h2>
+      <p>
+        When <code>SA_SIGINFO</code> is set, the second parameter <code>siginfo_t *info</code> reveals why the signal fired (<code>si_code</code>) and, depending on signal source, who sent it (<code>si_pid</code>, <code>si_uid</code>) or what memory address faulted (<code>si_addr</code>). Because <code>siginfo_t</code> is conceptually a union, only <code>si_signo</code>, <code>si_errno</code>, and <code>si_code</code> are guaranteed across every signal on Linux.
+      </p>
+      <p>
+        In <code>sigact_demo1.c</code>, catching <code>SIGINT</code> from an external <code>kill -s SIGINT &lt;pid&gt;</code> prints the shell/<code>kill</code> sender's PID in <code>info-&gt;si_pid</code>; the handler then calls <code>raise(SIGQUIT)</code>, and the second invocation prints the process's <em>own</em> PID. Meanwhile, <code>sigact_demo2.c</code> enables CPU floating-point traps with <code>feenableexcept()</code> from <code>&lt;fenv.h&gt;</code> (linked with <code>-lm</code>) to inspect hardware-generated <code>SIGFPE</code> codes:
+      </p>
+
+      <pre><code>void fpe_handler(int signo, siginfo_t *info, void *context)
+{
+    printf("Signal: %s\n", strsignal(info-&gt;si_signo)); /* UNSAFE */
+    switch (info-&gt;si_code) {
+    case FPE_INTDIV: printf("Code: FPE_INTDIV (Integer divide by zero)\n"); break;
+    case FPE_FLTDIV: printf("Code: FPE_FLTDIV (Floating-point divide by zero)\n"); break;
+    case FPE_FLTOVF: printf("Code: FPE_FLTOVF (Floating-point overflow)\n"); break;
+    }
+    raise(SIGTERM); /* Prevent infinite re-execution of the faulting instruction! */
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Why does <code>fpe_handler()</code> call <code>raise(SIGTERM)</code>? When a handler returns, execution resumes at the interrupted instruction. For a synchronous hardware fault like divide-by-zero, resuming <em>re-executes the exact same faulting instruction</em>, trapping into an infinite loop unless the handler exits, raises a fatal signal, or jumps out via <code>siglongjmp()</code>!
+        </p>
+      </div>
+
+      <h2>Testing <code>sa_flags</code> Against Terminal <code>read()</code> (<code>sigact_demo3.c</code>)</h2>
+      <p>
+        To observe <code>SA_RESETHAND</code>, <code>SA_NODEFER</code>, and <code>SA_RESTART</code> together, <code>sigact_demo3.c</code> timestamps handler entry/exit using <code>clock_gettime(CLOCK_REALTIME, &amp;t)</code> (computing a millisecond <code>call_id</code>), spins in a delay loop so multiple <code>CTRL-C</code>s can arrive mid-handler, and reads user input in <code>main()</code> with <code>read(STDIN_FILENO, buffer, maxsize + 1)</code>.
+      </p>
+      <p>
+        Because terminal reads block until <code>ENTER</code> and excess characters stay queued in the terminal input buffer (Figure 8-5), <code>sigact_demo3.c</code> uses <code>write()</code> rather than mixing stdio <code>printf()</code> with <code>read()</code>, and discards leftover bytes before each prompt via <code>tcflush(STDIN_FILENO, TCIFLUSH)</code> from <code>&lt;termios.h&gt;</code>:
+      </p>
+      <ul>
+        <li><strong><code>./sigact_demo3 reset</code>:</strong> First <code>CTRL-C</code> runs the handler and interrupts <code>read()</code> (<code>errno == EINTR</code>); second <code>CTRL-C</code> kills the process immediately.</li>
+        <li><strong><code>./sigact_demo3 restart</code>:</strong> Rapid <code>CTRL-C</code>s are masked and serialized one after another; once all finish, <code>read()</code> silently restarts without returning <code>EINTR</code>.</li>
+        <li><strong><code>./sigact_demo3 nodefer</code>:</strong> Rapid <code>CTRL-C</code>s nest like recursion—all <code>Entered</code> lines print before unwinding <code>Leaving</code> lines in reverse order, then <code>read()</code> returns <code>EINTR</code>.</li>
+      </ul>
+
+      <h2>Guidance on Designing Async-Signal-Safe Handlers</h2>
+      <p>
+        Asynchronous signals can strike between the two machine instructions of an ordinary assignment. Keep handlers minimal, fast, and strictly compliant with <code>signal-safety(7)</code>:
+      </p>
+      <ul>
+        <li><strong>Prefer setting a <code>volatile sig_atomic_t</code> flag:</strong> Let the handler set <code>flag = 1</code> and let <code>main()</code> perform heavy work or formatting while temporarily blocking the signal with <code>sigprocmask()</code>.</li>
+        <li><strong>Never call unsafe library functions:</strong> Avoid <code>printf()</code>, <code>malloc()</code>, <code>free()</code>, and non-reentrant functions inside handlers. Use <code>write(STDOUT_FILENO, msg, len)</code> directly for urgent alerts (e.g., prompting <code>&gt;</code> after restarting a terminal <code>read()</code>).</li>
+        <li><strong>One handler per signal type:</strong> Sharing one handler across multiple signals complicates reentrancy and state tracking; register dedicated handlers for each signal.</li>
+      </ul>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.14</span>
+        <h3>Making <code>sigact_demo3.c</code> Async-Signal-Safe with <code>write()</code></h3>
+        <p>
+          Notice that Listing 8-12's <code>sig_handler()</code> calls <code>printf()</code> (marked <code>UNSAFE</code>) and <code>sigabbrev_np()</code>. Rewrite <code>sig_handler()</code> so it performs zero stdio calls—converting <code>call_id</code> into an ASCII buffer manually and outputting both <code>Entered</code> and <code>Leaving</code> lines exclusively via <code>write(STDOUT_FILENO, ...)</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            According to <code>signal-safety(7)</code>, <code>clock_gettime()</code> and <code>write()</code> are async-signal-safe, whereas <code>printf()</code> and <code>snprintf()</code> are not guaranteed safe (<code>snprintf</code> may touch locale data on some implementations). Build a small helper <code>size_t fmt_uint(char *buf, unsigned long val)</code> that extracts digits via <code>% 10</code> and reverses them in place on the stack, copy fixed prefix strings with a tiny loop or <code>memcpy()</code>, and emit the whole line in a single atomic <code>write(STDOUT_FILENO, line, len)</code> call.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 8.15</span>
+        <h3>Experimenting with <code>tcflush()</code> Removal &amp; Combined <code>sa_flags</code></h3>
+        <p>
+          In <code>sigact_demo3.c</code>, test two experiments: (1) run <code>./sigact_demo3 restart nodefer</code> and send rapid <code>CTRL-C</code>s to confirm nested reentrancy still restarts <code>read()</code>, and (2) comment out <code>tcflush(STDIN_FILENO, TCIFLUSH);</code>, recompile, and type 30 characters at the 12-character prompt to observe the terminal input queue.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            With both <code>SA_RESTART</code> and <code>SA_NODEFER</code> active, rapid <code>CTRL-C</code>s produce nested bookended <code>Entered</code>/<code>Leaving</code> pairs without printing <code>read() was interrupted</code>, because the kernel restarts <code>read()</code> once the outermost handler unwinds. When <code>tcflush()</code> is removed and you type 30 characters + <code>ENTER</code>, <code>read(STDIN_FILENO, buffer, 13)</code> consumes the first 13 bytes immediately, and the remaining 18 bytes stay in the kernel terminal queue—causing the next two loop iterations to return immediately without waiting for you to type!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 8e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-9/module-a.html" data-next-link>Next: 9a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>
