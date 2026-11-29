@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>18e: Building spl_stty (Part 2): Modifying Switches, Delays &amp; Control Chars — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Completing spl_stty.c with set_switch_in_map(), set_switch() handling -tabs, set_ccvar(), and set_var() for min, time, line, speeds, and caret control characters, plus octal escapes and multi-setting CLI extensions."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-18-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 18 &middot; 18e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 18 &middot; Module 18e</p>
+        <h1>Building <code>spl_stty</code> (Part 2): Modifying Switches, Delays &amp; Control Chars</h1>
+        <p>
+          Completing <code>spl_stty.c</code> with generic flag toggles across all four flagsets, multibit delay updates, speed setters, and parsing <code>^X</code> control-key assignments.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 18 modules">
+          <a href="module-a.html" data-module-id="part-18-a">18a</a>
+          <a href="module-b.html" data-module-id="part-18-b">18b</a>
+          <a href="module-c.html" data-module-id="part-18-c">18c</a>
+          <a href="module-d.html" data-module-id="part-18-d">18d</a>
+          <a href="module-e.html" class="active" data-module-id="part-18-e">18e</a>
+          <a href="module-f.html" data-module-id="part-18-f">18f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Because every switch name across <code>c_iflag</code>, <code>c_oflag</code>, <code>c_lflag</code>, and <code>c_cflag</code> is globally unique, the user never has to specify which field a switch belongs to! One dispatcher can strip any leading <code>-</code>, cascade through the four lookup tables in sequence, and fall through to multibit delay constants if no Boolean flag matched.
+        </p>
+      </div>
+
+      <h2>1. Generic Switch &amp; Delay Updates (Listing 18-5)</h2>
+      <p>
+        First, <code>set_switch_in_map()</code> searches one <code>maskmap</code> table and flips the matched bit in <code>*flags</code>. Then <code>set_switch()</code> inspects <code>name[0] == '-'</code> to decide whether to enable or disable the switch—taking care not to misparse combination tokens like <code>-tabs</code>—cascades across all four flag tables, and finally checks <code>output_dlymasks[]</code> to zero and set multibit delay fields:
+      </p>
+
+      <pre><code>/* set_switch_in_map() and set_switch() (adapted from Listing 18-5) */
+static bool set_switch_in_map(tcflag_t *flags, const maskmap *fmap,
+                              const char *name, bool enable)
+{
+    for (int i = 0; fmap[i].mask &gt;= 0; i++) {
+        if (strcmp(name, fmap[i].name) == 0) {
+            if (enable)
+                *flags |= (tcflag_t)fmap[i].mask;
+            else
+                *flags &amp;= ~(tcflag_t)fmap[i].mask;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool set_switch(struct termios *tt, const char *name)
+{
+    bool state = true;
+    if (name[0] == '-' &amp;&amp; strcmp(name, "-tabs") != 0) {
+        state = false;
+        name = &amp;name[1];
+    }
+
+    if (set_switch_in_map(&amp;tt-&gt;c_oflag, output_flags,  name, state)) return true;
+    if (set_switch_in_map(&amp;tt-&gt;c_iflag, input_flags,   name, state)) return true;
+    if (set_switch_in_map(&amp;tt-&gt;c_lflag, local_flags,   name, state)) return true;
+    if (set_switch_in_map(&amp;tt-&gt;c_cflag, control_flags, name, state)) return true;
+
+    for (int i = 0; output_dlymasks[i].value &gt;= 0; i++) {
+        if (strcmp(name, output_dlymasks[i].name) == 0) {
+            tt-&gt;c_oflag &amp;= ~(tcflag_t)output_dlymasks[i].mask;
+            tt-&gt;c_oflag |=  (tcflag_t)output_dlymasks[i].value;
+            return true;
+        }
+    }
+    return false;
+}</code></pre>
+
+      <h2>2. Updating Variables, Speeds &amp; <code>c_cc[]</code> Slots (Listing 18-6)</h2>
+      <p>
+        When <code>spl_stty</code> receives two arguments (<code>var value</code>), <code>set_var()</code> handles three distinct value grammars:
+      </p>
+      <ul>
+        <li><strong>Numeric settings (<code>line</code>, <code>min</code>, <code>time</code>):</strong> Parsed as non-negative integers and range-checked against <code>[0, 255]</code> before storing into <code>c_line</code>, <code>c_cc[VMIN]</code>, or <code>c_cc[VTIME]</code>.</li>
+        <li><strong>Line speeds (<code>ispeed</code>, <code>ospeed</code>, <code>speed</code>):</strong> Looked up in <code>baudrates[]</code> and applied via <code>cfsetispeed()</code>, <code>cfsetospeed()</code>, or <code>cfsetspeed()</code>.</li>
+        <li><strong>Control characters (<code>intr</code>, <code>erase</code>, <code>kill</code>, ...):</strong> Accepts either a 1-character literal (<code>val[0]</code>) or a 2-character caret sequence <code>^X</code> converted via <code>val[1] - 'A' + 1</code> (plus <code>^?</code> &rarr; <code>127</code>).</li>
+      </ul>
+
+      <pre><code>/* set_ccvar() and set_var() (adapted from Listing 18-6) */
+static bool set_ccvar(struct termios *tt, const char *name, unsigned char value)
+{
+    for (int i = 0; cc_vars[i].mask &gt;= 0; i++) {
+        if (strcmp(cc_vars[i].name, name) == 0) {
+            tt-&gt;c_cc[cc_vars[i].mask] = (cc_t)value;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool lookup_baud(const char *str, speed_t *out)
+{
+    for (int i = 0; baudrates[i].baudval != NO_SUCH_BAUD; i++) {
+        if (strcmp(baudrates[i].name, str) == 0) {
+            *out = baudrates[i].baudval;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool set_var(struct termios *tt, const char *name, const char *val)
+{
+    if (strcmp(name, "line") == 0 || strcmp(name, "min") == 0 ||
+        strcmp(name, "time") == 0) {
+        char *end = NULL;
+        errno = 0;
+        long number = strtol(val, &amp;end, 10);
+        if (errno != 0 || end == val || *end != '\0' || number &lt; 0 || number &gt;= 256)
+            return false;
+
+        if (strcmp(name, "line") == 0) tt-&gt;c_line = (cc_t)number;
+        else if (strcmp(name, "min") == 0) tt-&gt;c_cc[VMIN] = (cc_t)number;
+        else tt-&gt;c_cc[VTIME] = (cc_t)number;
+        return true;
+    }
+
+    if (strcmp(name, "ispeed") == 0 || strcmp(name, "ospeed") == 0 ||
+        strcmp(name, "speed") == 0) {
+        speed_t speed;
+        if (!lookup_baud(val, &amp;speed))
+            return false;
+        if (strcmp(name, "ispeed") == 0) return cfsetispeed(tt, speed) == 0;
+        if (strcmp(name, "ospeed") == 0) return cfsetospeed(tt, speed) == 0;
+        return cfsetspeed(tt, speed) == 0;
+    }
+
+    size_t len = strlen(val);
+    if (len == 1)
+        return set_ccvar(tt, name, (unsigned char)val[0]);
+    if (len == 2 &amp;&amp; val[0] == '^') {
+        if (val[1] == '?')
+            return set_ccvar(tt, name, 127);
+        if (isupper((unsigned char)val[1]))
+            return set_ccvar(tt, name, (unsigned char)(val[1] - 'A' + 1));
+    }
+    return false;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice how users pass caret strings from a shell: always quote <code>^F</code> or <code>^\</code> (or avoid unescaped shell wildcards like <code>^?</code>, where <code>?</code> matches single-character filenames!). Also note that <code>spl_stty</code> passes <code>TCSANOW</code> because changing flags via CLI normally precedes the next command; if you also toggle <code>onlcr</code>/<code>opost</code> inside a single invocation, use <code>TCSADRAIN</code> so any pending output flushes under the previous rules first.
+        </p>
+      </div>
+
+      <h2>3. Sample Verification Run</h2>
+      <pre><code>$ ./spl_stty
+speed 38400 baud; line = 0;
+brkint imaxbel iutf8
+$ ./spl_stty size
+24 78
+$ ./spl_stty erase ^F
+$ ./spl_stty -a | grep erase
+intr = ^C; quit = ^\; erase = ^F; kill = ^U; eof = ^D; eol = &lt;undef&gt;;</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.10</span>
+        <h3>Supporting Octal Escape Codes (<code>\0xx</code>) in <code>spl_stty</code> (Chapter Ex 6)</h3>
+        <p>
+          Extend <code>set_var()</code> in <code>spl_stty.c</code> so control characters can also be specified in <code>\0xx</code> octal notation—for example, <code>./spl_stty intr '\003'</code> sets <code>VINTR</code> to <code>Ctrl-C</code> (ASCII 3). Reject malformed octal strings or values &gt; <code>0377</code> (255).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            In the fallback branch of <code>set_var()</code>, check <code>if (val[0] == '\\' &amp;&amp; val[1] == '0' &amp;&amp; val[2] != '\0')</code>. Parse <code>&amp;val[1]</code> using <code>strtol(&amp;val[1], &amp;end, 8)</code>, verify <code>*end == '\0' &amp;&amp; num &gt;= 0 &amp;&amp; num &lt;= 255</code>, and pass <code>(unsigned char)num</code> to <code>set_ccvar()</code>. Also consider supporting <code>^-</code> or <code>undef</code> to reset a slot to <code>0</code> (<code>_POSIX_VDISABLE</code>)!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.11</span>
+        <h3>Chaining Multiple Settings in One Invocation (Chapter Ex 7)</h3>
+        <p>
+          Refactor <code>main()</code> in <code>spl_stty.c</code> so users can pass any sequence of single switches and <code>var value</code> pairs on one command line—for example, <code>./spl_stty -echo -icanon min 1 time 0</code>—validating every argument and applying all changes atomically via a single <code>tcsetattr()</code> call only if every argument succeeds.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Loop <code>for (int idx = 1; idx &lt; argc; idx++)</code>. First test if <code>argv[idx]</code> matches a known switch/delay via <code>set_switch(&amp;ttyinfo, argv[idx])</code>; if not, check that <code>idx + 1 &lt; argc</code> and call <code>set_var(&amp;ttyinfo, argv[idx], argv[idx + 1])</code> (incrementing <code>idx++</code> on success). If either step fails, print an error and exit <em>without</em> calling <code>tcsetattr()</code> so partial invalid updates never corrupt the terminal!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 18d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 18f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

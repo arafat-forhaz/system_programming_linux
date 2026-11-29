@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>19a: Canonical vs. Noncanonical Modes &amp; the MIN/TIME Matrix — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Exact rules of canonical mode, stty -icanon experiments, Version 7 cooked/cbreak/raw modes and cfmakeraw(), and all four POSIX MIN/TIME read regimes including the Linux numrequested < MIN behavior and mintime_test_demo.c."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-19-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 19 &middot; 19a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 19 &middot; Module 19a</p>
+        <h1>Canonical vs. Noncanonical Modes &amp; the <code>MIN</code>/<code>TIME</code> Matrix</h1>
+        <p>
+          Defining what happens inside the line discipline when <code>ICANON</code> is enabled versus disabled, distinguishing <code>cbreak</code> from <code>raw</code> mode, and mastering the four <code>c_cc[VMIN]</code> and <code>c_cc[VTIME]</code> delivery rules.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 19 modules">
+          <a href="module-a.html" class="active" data-module-id="part-19-a">19a</a>
+          <a href="module-b.html" data-module-id="part-19-b">19b</a>
+          <a href="module-c.html" data-module-id="part-19-c">19c</a>
+          <a href="module-d.html" data-module-id="part-19-d">19d</a>
+          <a href="module-e.html" data-module-id="part-19-e">19e</a>
+          <a href="module-f.html" data-module-id="part-19-f">19f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          In canonical mode, the terminal driver holds onto your keystrokes and plays editor until you hit <code>ENTER</code>—useless for programs like <code>vi</code>, <code>more</code>, or <code>top</code> that must react to single keypresses or arrow keys immediately. Clearing <code>ICANON</code> shuts off that line editor, and <code>VMIN</code> + <code>VTIME</code> let you choose the exact contract for when <code>read()</code> wakes up and returns.
+        </p>
+      </div>
+
+      <h2>1. Canonical Mode vs. Disabling <code>ICANON</code></h2>
+      <p>
+        Under POSIX and Linux's <code>N_TTY</code> line discipline, <strong>canonical mode</strong> (<code>ICANON</code> set) enforces three strict rules on every <code>read()</code> from the terminal:
+      </p>
+      <ul>
+        <li><strong>Line-delimited delivery:</strong> Input is held until a delimiter arrives—<code>\n</code>, <code>EOL</code>, <code>EOL2</code>, or <code>EOF</code> at the start of a line. Every delimiter except <code>EOF</code> stays inside the buffer returned to <code>read()</code>.</li>
+        <li><strong>Built-in line editing &amp; single-line reads:</strong> <code>ERASE</code> and <code>KILL</code> work automatically (plus <code>WERASE</code>, <code>REPRINT</code>, and <code>LNEXT</code> when <code>IEXTEN</code> is set). A single <code>read()</code> returns at most one line; unread tail bytes remain queued for subsequent reads.</li>
+        <li><strong>4,096-character ceiling:</strong> Lines cap at 4,096 bytes including the trailing newline. After 4,095 bytes, <code>ISIG</code> and <code>ECHO*</code> keep running, but extra data bytes are silently dropped until a newline arrives so the queue can never deadlock.</li>
+      </ul>
+      <p>
+        Running <code>stty -icanon</code> before launching <code>./upcopychars2</code> reveals the difference immediately: every character is processed the instant it is typed, <code>Ctrl-D</code> is printed literally instead of signaling end-of-file (requiring <code>Ctrl-C</code> to exit), and pressing <code>Backspace</code> echoes <code>^?</code> without erasing earlier characters.
+      </p>
+
+      <h2>2. Noncanonical Modes: <code>cooked</code>, <code>cbreak</code> &amp; <code>raw</code></h2>
+      <p>
+        Disabling <code>ICANON</code> enters <strong>noncanonical mode</strong>, which is really thousands of possible flag combinations rather than a single preset. Seventh Edition Unix named three common configurations whose terminology persists today:
+      </p>
+      <ul>
+        <li><strong>Cooked mode:</strong> Traditional canonical mode with full line editing, echoing, character translations, and signals enabled.</li>
+        <li><strong>Cbreak mode:</strong> Noncanonical input (immediate single-character delivery) while retaining keyboard signal processing (<code>ISIG</code>), flow control (<code>IXON</code>), and optional echoing/translations—used by pagers like <code>more</code> and interactive editors in command mode.</li>
+        <li><strong>Raw mode:</strong> Disables canonical buffering, echoing, signal generation (<code>Ctrl-C</code> becomes byte <code>0x03</code>), and nearly all input/output conversions. Linux's <code>cfmakeraw(struct termios *termios_p)</code> configures raw mode automatically.</li>
+      </ul>
+
+      <h2>3. Controlling <code>read()</code> with <code>VMIN</code> and <code>VTIME</code></h2>
+      <p>
+        Once <code>ICANON</code> is off, <code>c_cc[VMIN]</code> (minimum byte threshold, <code>0..255</code>) and <code>c_cc[VTIME]</code> (timer in tenths of a second, <code>0..255</code>) govern every <code>nread = read(STDIN_FILENO, buf, numrequested)</code> call. Always remember that bytes already queued in the driver before <code>read()</code> runs can satisfy it immediately:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Setting</th>
+            <th>Mode Name</th>
+            <th>Behavior on <code>read(fd, buf, nr)</code></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>MIN == 0, TIME == 0</code></td>
+            <td>Polling read</td>
+            <td>Returns immediately without blocking: <code>0</code> if queue empty (not <code>-1</code> like <code>O_NONBLOCK</code>), or <code>min(avail, nr)</code> bytes.</td>
+          </tr>
+          <tr>
+            <td><code>MIN &gt; 0, TIME == 0</code></td>
+            <td>Blocking read</td>
+            <td>Blocks with no timeout until enough bytes arrive. Typically <code>MIN = 1</code> so every keypress wakes <code>read()</code> immediately.</td>
+          </tr>
+          <tr>
+            <td><code>MIN == 0, TIME &gt; 0</code></td>
+            <td>Timed read</td>
+            <td>If queue non-empty, returns <code>min(avail, nr)</code> immediately; if empty, starts a <code>TIME * 0.1s</code> timer on entry and returns <code>1</code> on first byte or <code>0</code> on expiry.</td>
+          </tr>
+          <tr>
+            <td><code>MIN &gt; 0, TIME &gt; 0</code></td>
+            <td>Interbyte timer read</td>
+            <td>Blocks indefinitely for the 1st byte, then starts/resets a <code>TIME * 0.1s</code> timer after <em>each</em> byte—ideal for separating fast multi-byte escape sequences (e.g., <code>ESC [ B</code>) from slow manual typing.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <strong>Linux <code>numrequested &lt; MIN</code> Discrepancy:</strong> POSIX specifies that when <code>MIN &gt; 0</code> and <code>TIME == 0</code>, <code>read()</code> should block until <code>MIN</code> bytes exist in the driver even if <code>numrequested &lt; MIN</code>. On modern Linux kernels, however, <code>read()</code> wakes up and returns as soon as <code>numrequested</code> bytes are available! Similarly, with <code>MIN &gt; 0</code> and <code>TIME &gt; 0</code> when <code>numrequested &lt; MIN</code>, Linux ignores <code>MIN</code> and returns once <code>numrequested</code> bytes arrive before the interbyte timer expires.
+        </p>
+      </div>
+
+      <h2>4. Experimenting with <code>mintime_test_demo.c</code> (Listing 19-1)</h2>
+      <p>
+        Listing 19-1 puts standard input into noncanonical mode with user-supplied <code>-m</code> and <code>-t</code> options, sleeps 2 seconds before each 6-byte <code>read()</code> (so you can prefill the driver's input queue), and prints what <code>read()</code> returned:
+      </p>
+
+      <pre><code>/* Excerpt adapted from mintime_test_demo.c (Listing 19-1) */
+static void set_non_canonical(struct termios *ttystate, cc_t minval, cc_t timeval)
+{
+    tcgetattr(STDIN_FILENO, ttystate);
+    ttystate-&gt;c_lflag &amp;= ~(tcflag_t)ICANON; /* Disable line buffering */
+    ttystate-&gt;c_cc[VMIN]  = minval;
+    ttystate-&gt;c_cc[VTIME] = timeval;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, ttystate) == -1)
+        fatal_error(errno, "tcsetattr");
+}
+
+static void do_read(void)
+{
+    char input[128];
+    printf("Enter some characters or wait to see what happens.\n");
+    for (;;) {
+        sleep(2); /* Window to prefill the kernel input queue */
+        ssize_t nread = read(STDIN_FILENO, input, 6);
+        if (nread &gt;= 0) {
+            input[nread] = '\0';
+            if (nread &gt; 0) {
+                printf("read() returned: %zd; chars read: %s\n", nread, input);
+                if (input[0] == 'q')
+                    break;
+            } else {
+                printf("Return value of read(): %zd; no chars read\n", nread);
+            }
+        }
+    }
+}</code></pre>
+
+      <p>
+        Test all six cases (with <code>nr = 6</code>) to verify how your kernel handles empty queues, prefilled queues, and <code>MIN &gt; nr</code>:
+      </p>
+      <pre><code>$ ./mintime_test_demo -m 0  -t 0   # Polling read
+$ ./mintime_test_demo -m 3  -t 0   # Blocking, MIN &lt; nr
+$ ./mintime_test_demo -m 12 -t 0   # Blocking, MIN &gt; nr (observe Linux behavior!)
+$ ./mintime_test_demo -m 0  -t 10  # Timed read (1.0 s timeout from entry)
+$ ./mintime_test_demo -m 3  -t 10  # Interbyte timer, MIN &lt; nr
+$ ./mintime_test_demo -m 20 -t 10  # Interbyte timer, MIN &gt; nr</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.1</span>
+        <h3>Checking Canonical vs. Noncanonical Mode &amp; Parameters (Chapter Ex 1)</h3>
+        <p>
+          Write a small utility <code>tty_mode.c</code> that inspects standard input via <code>isatty()</code> and <code>tcgetattr()</code>, printing <code>canonical</code> if <code>ICANON</code> is enabled, or <code>noncanonical (MIN=..., TIME=...)</code> along with the current <code>c_cc[VMIN]</code> and <code>c_cc[VTIME]</code> values if disabled.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            First guard with <code>if (!isatty(STDIN_FILENO))</code> so redirected files produce a clean diagnostic instead of <code>ENOTTY</code>. Call <code>tcgetattr(STDIN_FILENO, &amp;tio)</code> and test <code>(tio.c_lflag &amp; ICANON) != 0</code>. If false, print <code>(unsigned)tio.c_cc[VMIN]</code> and <code>(unsigned)tio.c_cc[VTIME]</code>. Verify with both <code>stty icanon</code> and <code>stty -icanon min 3 time 5</code> (using <code>bash --no-editing</code> so readline doesn't alter <code>termios</code> between commands).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.2</span>
+        <h3>Observing Interbyte Timeouts &amp; Prefilled Queues</h3>
+        <p>
+          Complete <code>mintime_test_demo.c</code> with <code>getopt(argc, argv, ":hm:t:")</code>, saving and restoring the original <code>termios</code> state on exit. Run <code>-m 3 -t 10</code> and compare typing 3 keys slowly (&gt; 1s apart) versus pasting a 5-character string or pressing an arrow key during the <code>sleep(2)</code> prefill window.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            When you type slowly (&gt; 1.0s between keys), the first byte starts the 1.0s timer and each <code>read()</code> returns <code>1</code> byte upon expiration. When you paste <code>abcde</code> during <code>sleep(2)</code>, <code>avail = 5</code> is already queued on entry, so <code>read(..., 6)</code> returns all 5 bytes immediately (<code>Case 2</code>). When you type 5 keys rapidly after <code>read()</code> starts blocking, <code>MIN = 3</code> triggers return at 3 bytes, leaving 2 bytes queued for the next iteration.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-18/module-f.html" data-prev-link>&larr; Prev: 18f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 19b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

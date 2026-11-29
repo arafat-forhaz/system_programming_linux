@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>14d: Building the Iterative Calculator Server (spl_calcd) with popen() — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Implementing spl_calcd: dummy write descriptor on the public FIFO, retrying client private FIFOs with O_NONBLOCK, evaluating bc expressions via popen()/pclose(), surviving SIGPIPE, and avoiding command injection."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-14-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 14 &middot; 14d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 14 &middot; Module 14d</p>
+        <h1>Building the Iterative Calculator Server (<code>spl_calcd</code>) with <code>popen()</code></h1>
+        <p>
+          Designing the server side of <code>spl_calc</code>: keeping the public FIFO alive with a dummy writer, retrying delayed client FIFOs, running <code>bc</code> via <code>popen()</code>, and hardening against broken pipes and shell injection.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 14 modules">
+          <a href="module-a.html" data-module-id="part-14-a">14a</a>
+          <a href="module-b.html" data-module-id="part-14-b">14b</a>
+          <a href="module-c.html" data-module-id="part-14-c">14c</a>
+          <a href="module-d.html" class="active" data-module-id="part-14-d">14d</a>
+          <a href="module-e.html" data-module-id="part-14-e">14e</a>
+          <a href="module-f.html" data-module-id="part-14-f">14f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Even though <code>spl_calcd</code> never writes to its public FIFO, it opens a dummy write descriptor on that FIFO anyway. Why? Because if a lone client writes a request and closes its write end before the next client arrives, having zero open writers would make the server's <code>read()</code> see EOF and shut down immediately. Keeping one write descriptor open inside the server keeps the intake slot permanently awake.
+        </p>
+      </div>
+
+      <h2>1. Server Startup &amp; Signal Resilience</h2>
+      <p>
+        The server starts by registering signal handlers and attempting <code>mkfifo(PUBLIC, 0666)</code>. If <code>errno == EEXIST</code>, it refuses to clobber a potentially running instance—printing a diagnostic asking the operator to remove the stale FIFO and restart.
+      </p>
+      <p>
+        Next, it opens <code>PUBLIC</code> for reading (<code>O_RDONLY</code>) and immediately opens <code>dummyfd</code> for writing (<code>O_WRONLY | O_NONBLOCK</code>). Because the server already holds the read end open, that nonblocking write-open succeeds without blocking.
+      </p>
+      <p>
+        Signal handling differs critically between client and server. On termination signals (<code>SIGINT</code>, <code>SIGTERM</code>, <code>SIGHUP</code>, <code>SIGQUIT</code>), the server closes <code>publicfd</code>, <code>dummyfd</code>, and any active <code>privatefd</code> (tracked via a <code>-1</code> sentinel at the start of every loop iteration) and unlinks <code>PUBLIC</code>. On <code>SIGPIPE</code>—which fires if a mischievous client exits right after sending its request before reading the reply—the server must <strong>not</strong> exit; ignoring <code>SIGPIPE</code> (or setting a flag) lets the server abandon that broken reply and continue serving future clients.
+      </p>
+
+      <h2>2. Retrying Private FIFOs &amp; Evaluating <code>bc</code> via <code>popen()</code></h2>
+      <p>
+        Once <code>read(publicfd, &amp;msg, sizeof(msg))</code> delivers a request, the client might experience a brief scheduling delay between writing to <code>PUBLIC</code> and calling <code>open(msg.fifo_name, O_RDONLY)</code>. If the server opened <code>msg.fifo_name</code> in <code>O_WRONLY | O_NONBLOCK</code> mode just a microsecond too early, <code>open()</code> returns <code>-1</code> with <code>ENXIO</code>.
+      </p>
+      <p>
+        To tolerate scheduling races without hanging forever on a dead client, the server retries opening <code>msg.fifo_name</code> up to <code>MAXTRIES</code> (5) times with a 1-second pause between attempts. Once connected, it invokes POSIX <code>bc</code> via <code>popen()</code>, reads the computed result, sends it down <code>privatefd</code>, calls <code>pclose(fp)</code> to reap the subshell, and closes <code>privatefd</code> so the client receives EOF.
+      </p>
+
+      <pre><code>/* spl_calc_server.c (adapted from Listing 14-4 with full signal handling) */
+#define _POSIX_C_SOURCE 200809L
+#include "spl_calc.h"
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;unistd.h&gt;
+
+#define WARNING  "\nServer could not access client's private FIFO\n"
+#define MAXTRIES 5
+
+static int dummyfd   = -1;
+static int publicfd  = -1;
+static int privatefd = -1;
+static volatile sig_atomic_t stop_requested = 0;
+
+static void on_term(int signo)
+{
+    (void)signo;
+    stop_requested = 1;
+}
+
+int main(void)
+{
+    struct message msg;
+    char result[PIPE_BUF + 1];
+    char command[TEXTLEN + 64];
+    struct sigaction sa;
+
+    sigemptyset(&amp;sa.sa_mask);
+    sa.sa_flags = 0; /* Allow read() to unblock with EINTR on shutdown */
+    sa.sa_handler = on_term;
+    sigaction(SIGINT, &amp;sa, NULL);
+    sigaction(SIGHUP, &amp;sa, NULL);
+    sigaction(SIGQUIT, &amp;sa, NULL);
+    sigaction(SIGTERM, &amp;sa, NULL);
+
+    /* Survive clients that vanish before reading replies */
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &amp;sa, NULL);
+
+    if (mkfifo(PUBLIC, 0666) == -1) {
+        if (errno != EEXIST)
+            perror("mkfifo");
+        else
+            fprintf(stderr, "%s already exists. Delete it and restart.\n", PUBLIC);
+        return EXIT_FAILURE;
+    }
+
+    if ((publicfd = open(PUBLIC, O_RDONLY)) == -1 ||
+        (dummyfd  = open(PUBLIC, O_WRONLY | O_NONBLOCK)) == -1) {
+        perror("open PUBLIC");
+        if (publicfd != -1) close(publicfd);
+        unlink(PUBLIC);
+        return EXIT_FAILURE;
+    }
+
+    while (!stop_requested) {
+        ssize_t msg_bytes = read(publicfd, &amp;msg, sizeof(msg));
+        if (msg_bytes == -1) {
+            if (errno == EINTR) continue;
+            perror("read PUBLIC");
+            break;
+        }
+        if (msg_bytes == 0)
+            break;
+
+        msg.fifo_name[FIFOPATHLEN - 1] = '\0';
+        msg.text[TEXTLEN - 1] = '\0';
+
+        int tries = 0, done = 0;
+        privatefd = -1;
+        do {
+            privatefd = open(msg.fifo_name, O_WRONLY | O_NONBLOCK);
+            if (privatefd == -1) {
+                sleep(1);
+            } else {
+                memset(command, 0, sizeof(command));
+                snprintf(command, sizeof(command), "echo \"%s\" | bc", msg.text);
+
+                FILE *fp = popen(command, "r");
+                if (fp != NULL) {
+                    memset(result, 0, sizeof(result));
+                    ssize_t nbytes = read(fileno(fp), result, PIPE_BUF);
+                    if (nbytes &gt; 0) {
+                        result[nbytes] = '\0';
+                        if (write(privatefd, result, (size_t)nbytes + 1) == -1)
+                            perror("write private FIFO");
+                    } else if (nbytes == -1) {
+                        perror("read from bc");
+                    } else {
+                        fprintf(stderr, "Null output from bc\n");
+                    }
+                    pclose(fp);
+                }
+                close(privatefd);
+                privatefd = -1;
+                done = 1;
+            }
+        } while (++tries &lt; MAXTRIES &amp;&amp; !done &amp;&amp; !stop_requested);
+
+        if (!done &amp;&amp; !stop_requested)
+            write(STDERR_FILENO, WARNING, sizeof(WARNING) - 1);
+    }
+
+    if (privatefd != -1) close(privatefd);
+    close(dummyfd);
+    close(publicfd);
+    unlink(PUBLIC);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Two subtle traps lurk in the textbook's minimal prototype. First, <code>memset(command, 0, strlen(command))</code> fails if <code>command</code> is uninitialized stack memory; always use <code>sizeof(command)</code> and <code>snprintf()</code>. Second, interpolating untrusted client text directly into <code>popen("echo \"...\" | bc", "r")</code> creates a <strong>shell command injection</strong> hole: an input like <code>$(id)</code> or <code>"; rm -rf ... #</code> executes arbitrary shell commands on the server! Eliminating the shell via <code>pipe()</code> + <code>fork()</code> + <code>execlp("bc", "bc", NULL)</code> (Exercise 14.7) closes this vulnerability entirely.
+        </p>
+      </div>
+
+      <h2>3. Running &amp; Benchmarking the Iterative Design</h2>
+      <p>
+        Once <code>./spl_calcd &amp;</code> runs in the background, multiple clients can submit arbitrary-precision expressions like <code>./spl_calc 'sqrt(10.00000)'</code> or <code>./spl_calc 2^256</code>. Although spawning a shell and <code>bc</code> via <code>popen()</code> adds fork/exec latency compared to an in-process parser, it demonstrates clean two-way FIFO mechanics—and cleanly exposes the core limitation of iterative servers: while one client evaluates a giant calculation (or stalls for 5 seconds on an unopened private FIFO), every other client waits behind it in <code>PUBLIC</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.7</span>
+        <h3>Replacing <code>popen()</code> with Direct <code>pipe()</code> + <code>fork()</code> + <code>execlp("bc", ...)</code> (Chapter Ex 5)</h3>
+        <p>
+          Rewrite the evaluation block of <code>spl_calc_server.c</code> so it never calls <code>popen()</code> or invokes <code>/bin/sh</code>, instead feeding <code>msg.text</code> straight into <code>bc</code>'s standard input over an unnamed pipe and reading <code>bc</code>'s stdout back over a second pipe.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Create two pipes: <code>to_bc[2]</code> and <code>from_bc[2]</code>. In the forked child, <code>dup2(to_bc[0], STDIN_FILENO)</code> and <code>dup2(from_bc[1], STDOUT_FILENO)</code> (plus <code>STDOUT_FILENO</code> or <code>STDERR_FILENO</code> if desired), close all four original pipe fds, and call <code>execlp("bc", "bc", (char *)NULL)</code>. In the parent server, close <code>to_bc[0]</code> and <code>from_bc[1]</code>, write <code>msg.text</code> followed by <code>"\n"</code> into <code>to_bc[1]</code>, close <code>to_bc[1]</code> so <code>bc</code> sees EOF after evaluating the line, read the answer from <code>from_bc[0]</code>, close <code>from_bc[0]</code>, and reap the child with <code>waitpid(pid, NULL, 0)</code>. This completely eliminates shell command injection!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.8</span>
+        <h3>Supporting <code>-l</code>, <code>-s</code>, and Optional <code>-d</code> Daemonization (Chapter Ex 3, 4 &amp; 6)</h3>
+        <p>
+          Extend <code>spl_calc_server.c</code> to honor the <code>use_mathlib</code> and <code>scale</code> fields from Exercise 14.6, and add a <code>-d</code> command-line flag to the server so passing <code>./spl_calcd -d</code> calls <code>make_me_a_daemon()</code> while omitting it runs normally in the foreground or background.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            When <code>-d</code> is passed via <code>getopt(argc, argv, "d")</code>, create <code>PUBLIC</code> <em>before</em> calling <code>make_me_a_daemon("spl_calcd")</code> so startup errors like <code>EEXIST</code> still print to the user's terminal, then route subsequent runtime errors through <code>syslog(LOG_ERR, ...)</code> whenever <code>is_daemon</code> is true. For <code>bc</code> options, pass <code>"-l"</code> to <code>execlp("bc", "bc", msg.use_mathlib ? "-l" : NULL, ...)</code> (or prepend <code>scale=%d;</code> before <code>msg.text</code> when <code>msg.scale &gt;= 0</code>).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 14c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 14e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

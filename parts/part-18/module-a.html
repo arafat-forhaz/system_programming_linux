@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>18a: Terminal Driver Architecture, Line Disciplines &amp; Canonical Input — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Interactive terminal program requirements, why upcopychars.c buffers until ENTER, kernel echoing, canonical vs. raw mode, terminal device drivers and line disciplines (tty_ldisc), and measuring N_TTY_BUF_SIZE vs. MAX_INPUT."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-18-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 18 &middot; 18a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 18 &middot; Module 18a</p>
+        <h1>Terminal Driver Architecture, Line Disciplines &amp; Canonical Input</h1>
+        <p>
+          Discovering why raw <code>read()</code> calls still block until <code>ENTER</code>, how the kernel splits terminal drivers into a device driver and a line discipline, and measuring the true input queue capacity.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 18 modules">
+          <a href="module-a.html" class="active" data-module-id="part-18-a">18a</a>
+          <a href="module-b.html" data-module-id="part-18-b">18b</a>
+          <a href="module-c.html" data-module-id="part-18-c">18c</a>
+          <a href="module-d.html" data-module-id="part-18-d">18d</a>
+          <a href="module-e.html" data-module-id="part-18-e">18e</a>
+          <a href="module-f.html" data-module-id="part-18-f">18f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          When you type into a terminal, your keystrokes do not jump straight into your program's <code>read()</code> buffer. They pass through a kernel <strong>line discipline</strong> acting like a helpful editor—echoing characters back to the screen, letting you fix typos with Backspace, and holding the entire line until you press <code>ENTER</code>. Programs like <code>vi</code>, <code>less</code>, and <code>top</code> must deliberately tell that kernel editor to step aside.
+        </p>
+      </div>
+
+      <h2>1. Interactive Programs &amp; Why Terminals Are Messy</h2>
+      <p>
+        Whether running on vintage DEC VT102/VT220 hardware or modern <code>xterm</code> software emulators, interactive command-line tools (text editors, pagers, and monitors) bypass <code>stdio</code> streams because <code>FILE *</code> buffering fights tight terminal control. Instead, they talk to file descriptors directly and configure six properties:
+      </p>
+      <ul>
+        <li>Whether typed characters are echoed back to the screen (disabled for passwords).</li>
+        <li>Whether keystrokes are buffered into complete lines or delivered immediately.</li>
+        <li>Where the cursor sits on screen and how dimensions change on window resize.</li>
+        <li>Whether control keys like <code>Ctrl-C</code> and <code>Ctrl-D</code> trigger default actions or pass through as application keys, and whether reads time out.</li>
+      </ul>
+      <p>
+        Terminal interfaces evolved ad hoc across early hardware and split sharply between BSD and System V Unix before POSIX unified them into the <code>termios</code> API (though platform-specific extensions still remain).
+      </p>
+
+      <h2>2. The <code>upcopychars.c</code> Experiment: Kernel Line Buffering</h2>
+      <p>
+        Even when you bypass <code>stdio</code> and call <code>read(STDIN_FILENO, &amp;inbuf, 1)</code> byte by byte, the terminal still holds your keystrokes hostage until a newline arrives:
+      </p>
+
+      <pre><code>/* upcopychars.c (adapted from Chapter 18) */
+#include &lt;ctype.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void)
+{
+    unsigned char inbuf;
+    const char prompt[] = "Type any characters followed by ENTER, Ctrl-D to exit.\n";
+    if (write(STDOUT_FILENO, prompt, sizeof(prompt) - 1) == -1) {
+        perror("write");
+        return EXIT_FAILURE;
+    }
+    while (read(STDIN_FILENO, &amp;inbuf, 1) &gt; 0) {
+        inbuf = (unsigned char)toupper(inbuf);
+        if (write(STDOUT_FILENO, &amp;inbuf, 1) == -1) {
+            perror("write");
+            return EXIT_FAILURE;
+        }
+    }
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Typing <code>abcde</code> prints nothing in uppercase until you press <code>ENTER</code>, at which point <code>ABCDE</code> appears all at once (and <code>Ctrl-D</code> triggers <code>read() == 0</code>). Even more revealing: typing <code>abcde</code>, two Backspaces, <code>xyz</code>, and <code>ENTER</code> outputs <code>ABCXYZ</code>! The kernel's terminal buffer performed line editing <em>before</em> handing bytes to <code>read()</code> (Figure 18-1).
+      </p>
+      <p>
+        Likewise, echoing typed characters to your display is normally performed by kernel software—which is why over a slow SSH connection you notice a lag before characters appear on screen. Together, line assembly, line editing, character echoing, and signal keys like <code>Ctrl-C</code> define <strong>canonical mode</strong> (as opposed to <strong>noncanonical</strong> or <strong>raw mode</strong>, where input passes directly to the process untouched).
+      </p>
+
+      <h2>3. Anatomy of a Terminal Driver</h2>
+      <p>
+        Inside the Linux kernel, a <strong>terminal driver</strong> consists of two cooperating layers sharing <code>struct tty_struct</code> (Figure 18-2):
+      </p>
+      <ul>
+        <li><strong>Terminal device driver:</strong> Talks directly to the hardware port or pseudoterminal emulator (e.g., <code>xterm</code>), pushing received bytes into the input queue and draining bytes from the output queue.</li>
+        <li><strong>Line discipline (<code>struct tty_ldisc</code>):</strong> Stateless processing logic (shared across serial terminals, PPP links, and Bluetooth/RS232 drivers) that manages the input queue, output queue, echo loopback (copying incoming characters to the output queue when echo is enabled), and a secondary <em>canonical input queue</em> for line editing.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          How large is the terminal input queue? POSIX specifies a minimum bound of <code>MAX_INPUT</code> (<code>255</code> bytes), which both <code>getconf MAX_INPUT /dev/tty</code> and <code>pathconf(ttyname(0), _PC_MAX_INPUT)</code> report on Linux. Yet Linux actually allocates a much larger buffer! You can observe the true size empirically—without reading kernel headers—by piping a modified prompt-free <code>upcopychars2 | wc -c</code> and pasting 16,384 <code>'a'</code> characters (from <code>a.16384</code>) before pressing <code>ENTER</code> + <code>Ctrl-D</code>: Linux prints <code>4096</code>, matching <code>#define N_TTY_BUF_SIZE 4096</code> in <code>include/linux/tty.h</code>!
+        </p>
+      </div>
+
+      <h2>4. Querying <code>_PC_MAX_INPUT</code> Programmatically</h2>
+      <pre><code>/* max_input.c (adapted from Chapter 18) */
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void)
+{
+    const char *tty = ttyname(STDIN_FILENO);
+    if (tty == NULL) {
+        perror("ttyname");
+        return EXIT_FAILURE;
+    }
+    long max_in = pathconf(tty, _PC_MAX_INPUT);
+    if (max_in == -1) {
+        perror("pathconf");
+        return EXIT_FAILURE;
+    }
+    printf("POSIX _PC_MAX_INPUT for %s = %ld\n", tty, max_in);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.1</span>
+        <h3>Measuring the Live Terminal Buffer Limit</h3>
+        <p>
+          Create <code>upcopychars2.c</code> by removing the prompt from <code>upcopychars.c</code>, generate a 16,384-byte file of <code>'a'</code> characters without a trailing newline, paste its contents into <code>./upcopychars2 | wc -c</code>, and press <code>ENTER</code> then <code>Ctrl-D</code>. Why must you paste into the terminal rather than running <code>./upcopychars2 &lt; a.16384</code>?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Redirecting <code>&lt; a.16384</code> connects <code>STDIN_FILENO</code> to a regular disk file, bypassing the kernel tty device driver and its 4096-byte <code>N_TTY_BUF_SIZE</code> canonical queue completely (all 16,384 bytes would flow straight through). Pasting into the terminal emulator feeds bytes through the pseudoterminal keyboard path, causing characters past byte 4095 (leaving room for the terminating newline) to be discarded!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.2</span>
+        <h3>Observing Canonical Backspace &amp; Line-Kill Editing</h3>
+        <p>
+          Run <code>./upcopychars2 &gt; edited.txt</code>, type <code>hello world</code>, press <code>Ctrl-W</code> (word erase), type <code>linux</code>, press <code>ENTER</code>, then type <code>discarded</code> followed by <code>Ctrl-U</code> (line kill) and <code>ok</code> + <code>ENTER</code> + <code>Ctrl-D</code>. Inspect <code>edited.txt</code> with <code>od -a edited.txt</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            You will see only <code>HELLO LINUX nl O K nl</code> in <code>edited.txt</code>—none of the erased characters (<code>world</code> or <code>discarded</code>) or control codes (<code>Ctrl-W</code>, <code>Ctrl-U</code>) ever reached <code>upcopychars2</code> because the line discipline processed and stripped them inside the canonical queue before releasing each line on <code>ENTER</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-17/module-f.html" data-prev-link>&larr; Prev: 17f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 18b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>19b: Building an Interactive Noncanonical Program (sprite.c) — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing sprite.c using noncanonical polling reads (MIN=0, TIME=0), why polling reads outperform O_NONBLOCK for terminal restoration, ANSI alternate screens, SIGWINCH resizing, signal cleanup, and animation loop ordering."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-19-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 19 &middot; 19b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 19 &middot; Module 19b</p>
+        <h1>Building an Interactive Noncanonical Program (<code>sprite.c</code>)</h1>
+        <p>
+          Putting noncanonical polling reads (<code>MIN=0, TIME=0</code>), ANSI alternate screens, boundary arithmetic, and <code>SIGWINCH</code> handling together into a smooth terminal animation loop.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 19 modules">
+          <a href="module-a.html" data-module-id="part-19-a">19a</a>
+          <a href="module-b.html" class="active" data-module-id="part-19-b">19b</a>
+          <a href="module-c.html" data-module-id="part-19-c">19c</a>
+          <a href="module-d.html" data-module-id="part-19-d">19d</a>
+          <a href="module-e.html" data-module-id="part-19-e">19e</a>
+          <a href="module-f.html" data-module-id="part-19-f">19f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          To animate an object across a terminal while responding immediately to single-key commands (<code>q</code>, <code>p</code>, <code>c</code>, <code>u</code>, <code>d</code>, <code>l</code>, <code>r</code>), you can either complicate your program with asynchronous timers and signal-safety locks, or run one simple loop that advances the sprite, sleeps briefly, and performs a nonblocking <code>VMIN=0, VTIME=0</code> polling <code>read()</code>.
+        </p>
+      </div>
+
+      <h2>1. Design Trade-Offs: Polling <code>read()</code> vs. <code>O_NONBLOCK</code> vs. Signals</h2>
+      <p>
+        A classic snake-style sprite trails directional glyphs (<code>&gt;</code>, <code>&lt;</code>, <code>^</code>, <code>v</code>) across the terminal window, turns right whenever it hits an edge, hides the cursor, and displays a bottom status bar with the live move count (switching to moves-only if the window shrinks too narrow). Three input strategies exist:
+      </p>
+      <ul>
+        <li><strong>Async timer + blocking read:</strong> Forces signal-safe synchronization between the timer handler and main loop.</li>
+        <li><strong>Noncanonical + <code>O_NONBLOCK</code>:</strong> <code>O_NONBLOCK</code> affects only the process's open file description, whereas <code>termios</code> attributes affect every process attached to the terminal—and you already must enter noncanonical mode regardless.</li>
+        <li><strong>Noncanonical polling read (<code>VMIN=0, VTIME=0</code>):</strong> Eliminates <code>O_NONBLOCK</code> completely while returning <code>0</code> immediately when no key was pressed.</li>
+      </ul>
+
+      <pre><code>/* Terminal setup and restoration for sprite.c */
+static struct termios savedtty;
+
+static void save_tty(void)
+{
+    if (tcgetattr(STDIN_FILENO, &amp;savedtty) == -1)
+        fatal_error(errno, "tcgetattr");
+}
+
+static void restore_tty(void)
+{
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &amp;savedtty) == -1)
+        fatal_error(errno, "tcsetattr");
+}
+
+static int init_terminal(int ttyfd)
+{
+    struct termios cur_tty;
+    if (tcgetattr(ttyfd, &amp;cur_tty) == -1)
+        return -1;
+    cur_tty.c_lflag &amp;= ~(tcflag_t)(ICANON | ECHO | ISIG);
+    cur_tty.c_cc[VMIN]  = 0;
+    cur_tty.c_cc[VTIME] = 0;
+    return tcsetattr(ttyfd, TCSANOW, &amp;cur_tty);
+}</code></pre>
+
+      <h2>2. Alternate Screens, State Tables &amp; Window Geometry</h2>
+      <p>
+        Programs like <code>vi</code> and <code>more</code> avoid polluting your shell's scrollback history by switching to the terminal emulator's <strong>alternate screen buffer</strong> via CSI sequence <code>\033[?1049h</code> and leaving via <code>\033[?1049l</code> on exit. Clean lookup tables keep sprite movement concise:
+      </p>
+
+      <pre><code>#define UP    1
+#define RIGHT 2
+#define DOWN  3
+#define LEFT  4
+#define USECS 400000 /* 0.4 s per step */
+
+typedef struct { int r; int c; } screenpos;
+typedef struct { screenpos pos; char symbol; } sprite;
+
+static const screenpos Up    = {-1,  0};
+static const screenpos Right = { 0,  1};
+static const screenpos Down  = { 1,  0};
+static const screenpos Left  = { 0, -1};
+
+static const sprite sprite_state[] = {
+    { {0, 0}, ' ' }, { Up, '^' }, { Right, '&gt;' }, { Down, 'v' }, { Left, '&lt;' }
+};
+
+static void update_sprite(sprite *sp, int dir)
+{
+    sp-&gt;pos.r += sprite_state[dir].pos.r;
+    sp-&gt;pos.c += sprite_state[dir].pos.c;
+    sp-&gt;symbol = sprite_state[dir].symbol;
+}</code></pre>
+
+      <p>
+        Notice the bottom-row reservation: ANSI row <code>numrows</code> holds the menu and move counter, so <code>on_boundary()</code> detects a downward edge at <code>sp.pos.r == rows - 1</code> (not <code>rows</code>), left at <code>1</code>, right at <code>cols</code>, and top at <code>1</code>. When <code>SIGWINCH</code> fires, <code>on_resize()</code> queries <code>ioctl(STDOUT_FILENO, TIOCGWINSZ, &amp;size)</code>, clears the screen, and resets the sprite, direction, move count, and bottom bar.
+      </p>
+
+      <h2>3. Signal Cleanup &amp; Loop Ordering (Listing 19-2)</h2>
+      <p>
+        Terminating signals must show the cursor (<code>\033[?25h</code>), clear the alternate screen, restore <code>savedtty</code>, switch back to the primary screen, and re-raise <code>SIGTERM</code>. Inside <code>main()</code>, placing <code>usleep(delay)</code> <em>before</em> the polling <code>read()</code> ensures keystrokes take effect immediately on the very next frame rather than waiting an extra sleep cycle:
+      </p>
+
+      <pre><code>/* Main animation loop adapted from sprite.c (Listing 19-2) */
+while (!done) {
+    if (!pause) {
+        count++;
+        switch (on_boundary(sprite_obj, numrows, numcols, direction)) {
+            case UP:    direction = RIGHT; break;
+            case RIGHT: direction = DOWN;  break;
+            case DOWN:  direction = LEFT;  break;
+            case LEFT:  direction = UP;    break;
+            default:    break;
+        }
+        moveto(sprite_obj.pos.r, sprite_obj.pos.c);
+        write(STDOUT_FILENO, &amp;sprite_obj.symbol, 1);
+        update_sprite(&amp;sprite_obj, direction);
+    }
+    if (numcols &gt;= menu_length + 16)
+        show_menubar(count);
+    else
+        show_moves_only(count);
+
+    usleep(delay); /* Sleep BEFORE polling so commands apply immediately */
+    if (read(STDIN_FILENO, &amp;ch, 1) &gt; 0) {
+        switch (ch) {
+            case 'q': done = 1;           break;
+            case 'p': pause = 1;          break;
+            case 'c': pause = 0;          break;
+            case 'u': direction = UP;     break;
+            case 'd': direction = DOWN;   break;
+            case 'l': direction = LEFT;   break;
+            case 'r': direction = RIGHT;  break;
+        }
+    }
+}
+tcflush(STDIN_FILENO, TCIFLUSH);
+cleanup(0);</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Beware of calling non-async-signal-safe functions from real signal handlers! While <code>cleanup()</code> in the simplified demo calls <code>restore_tty()</code> directly, production programs should set a <code>volatile sig_atomic_t</code> flag inside signal handlers (or mask signals with <code>pselect()</code>, as shown in Module 19e) and perform cleanup safely outside handler context.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.3</span>
+        <h3>Variable Speed Controls &amp; Observing Polling Lag (Chapter Ex 2)</h3>
+        <p>
+          Modify <code>sprite.c</code> so pressing <code>+</code> increases speed by 1 move/sec (up to 20 moves/sec) and pressing <code>-</code> decreases speed by 1 move/sec (down to 1 move per 2 seconds, i.e., <code>0.5</code> moves/sec), clamping cleanly at both bounds. Test pressing keys when running at minimum speed and note why responsiveness degrades.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Instead of trying to step <code>delay</code> microseconds nonlinearly, track an integer rate such as <code>half_moves_per_sec</code> in <code>[1, 40]</code> (where <code>1</code> = 0.5 moves/sec &rarr; <code>2,000,000</code> &mu;s, <code>2</code> = 1 move/sec &rarr; <code>1,000,000</code> &mu;s, ..., <code>40</code> = 20 moves/sec &rarr; <code>50,000</code> &mu;s). Increment by <code>2</code> on <code>+</code> (clamped to <code>40</code>) and step down smoothly (clamped to <code>1</code>), recomputing <code>delay = 2000000 / rate</code>. At <code>delay = 2,000,000</code> &mu;s, <code>usleep(delay)</code> stalls input polling for up to 2 full seconds!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.4</span>
+        <h3>Fixing Input Lag with Signal-Driven I/O (Chapter Ex 3)</h3>
+        <p>
+          Redesign <code>sprite.c</code> (keeping the speed controls from Exercise 19.3) to replace the polling <code>usleep()</code> + <code>VMIN=0, VTIME=0</code> loop with signal-driven I/O (<code>O_ASYNC</code> / <code>SIGIO</code> + <code>timer_create()</code>) modeled after <code>sigio_demo.c</code> in Part 17, so keystrokes respond instantaneously even at 0.5 moves/sec.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Configure noncanonical input with <code>~ICANON &amp; ~ECHO</code> (keeping <code>ISIG</code> if desired or handling signals), enable <code>F_SETOWN</code> and <code>O_ASYNC | O_NONBLOCK</code> on <code>STDIN_FILENO</code>, and arm a POSIX interval timer firing <code>SIGUSR1</code> at <code>delay</code> microseconds (updated via <code>timer_settime()</code> whenever <code>+</code> or <code>-</code> changes speed). Each handler sets an atomic flag (<code>input_ready</code> vs. <code>tick_ready</code>) while <code>sigsuspend()</code> waits in the main loop—waking up immediately on keyboard arrival without interrupting the sprite timer!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 19a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 19c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

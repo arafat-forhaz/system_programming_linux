@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>14a: Client-Server Architecture &amp; System Logging — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing client-server applications on a single Linux host, architectural trade-offs, and centralizing diagnostics through openlog(), syslog(), and closelog() without format-string vulnerabilities."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-14-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 14 &middot; 14a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 14 &middot; Module 14a</p>
+        <h1>Client-Server Architecture &amp; System Logging</h1>
+        <p>
+          Splitting responsibilities between user-facing clients and headless servers, choosing IPC topologies, and recording server diagnostics cleanly with <code>openlog()</code>, <code>syslog()</code>, and <code>closelog()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 14 modules">
+          <a href="module-a.html" class="active" data-module-id="part-14-a">14a</a>
+          <a href="module-b.html" data-module-id="part-14-b">14b</a>
+          <a href="module-c.html" data-module-id="part-14-c">14c</a>
+          <a href="module-d.html" data-module-id="part-14-d">14d</a>
+          <a href="module-e.html" data-module-id="part-14-e">14e</a>
+          <a href="module-f.html" data-module-id="part-14-f">14f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Think of a client-server system like a restaurant kitchen and its dining room. Customers (clients) interact with menus and receive plated meals, while the kitchen (server) sits behind closed doors, coordinates shared stoves and ingredients in an orderly way, and logs equipment faults in a central ledger instead of shouting into the dining room.
+        </p>
+      </div>
+
+      <h2>1. Why Decompose into Clients and a Server?</h2>
+      <p>
+        In Chapter 13, <code>fifomonitor</code> and <code>fifosender</code> moved bytes in only one direction. A real client-server application completes the loop: a single <strong>server</strong> process waits for requests, performs protected or shared work, and transmits replies back to one or more <strong>client</strong> processes that handle user interaction.
+      </p>
+      <p>
+        Even when all processes execute on the same host over FIFOs, separating client and server responsibilities yields three concrete engineering advantages:
+      </p>
+      <ul>
+        <li><strong>Centralized security &amp; fault monitoring:</strong> Restricting a sensitive resource (a database, device, or spooler) to one server process shrinks the audit surface to a single executable.</li>
+        <li><strong>Serialized coordination:</strong> Instead of dozens of competing processes locking shared files or juggling printer queues, a single server applies updates sequentially or schedules work cleanly.</li>
+        <li><strong>Decoupled maintenance:</strong> Clients encapsulate terminal formatting, flags, and user quirks while the server exposes one stable, uniform protocol.</li>
+      </ul>
+      <p>
+        Before writing code for either side, four protocol questions must be answered up front:
+      </p>
+      <ol>
+        <li>What operation does the server perform, what payload does it expect, and what reply format does it return?</li>
+        <li>How does the client collect input from the user, package its request, and render the server's response?</li>
+        <li>Which IPC channels will carry traffic—one public request FIFO plus per-client reply FIFOs, or paired private channels?</li>
+        <li>Where do errors go when the server has no attached terminal?</li>
+      </ol>
+
+      <h2>2. Centralized System Logging (<code>syslog</code>)</h2>
+      <p>
+        When every background service invents its own ad-hoc log file, administrators end up hunting through dozens of scattered paths. Unix systems solve this with a unified logging facility managed by the <code>syslogd</code> (or <code>rsyslogd</code> / <code>journald</code>) daemon, typically routing messages into <code>/var/log/syslog</code> (readable only by <code>root</code> or members of the <code>adm</code> group) according to rules in <code>syslog.conf</code>.
+      </p>
+      <p>
+        Any user-space process—client or daemon—can ship structured log entries to that daemon via <code>&lt;syslog.h&gt;</code>:
+      </p>
+
+      <pre><code>#include &lt;syslog.h&gt;
+
+void openlog(const char *ident, int option, int facility);
+void syslog(int priority, const char *format, ...);
+void closelog(void);</code></pre>
+
+      <p>
+        Calling <code>openlog()</code> is optional if default settings suffice, but production services almost always invoke it at startup to configure three fields:
+      </p>
+      <ul>
+        <li><code>ident</code>: A prefix string prepended to every message (conventionally the program name, such as <code>argv[0]</code> or a basename).</li>
+        <li><code>option</code>: Bitwise OR of flags such as <code>LOG_PID</code> (append the caller's PID in brackets), <code>LOG_CONS</code> (fall back to the system console if logging fails), and <code>LOG_PERROR</code> (echo messages to <code>stderr</code> as well, useful while debugging).</li>
+        <li><code>facility</code>: Categorizes the sender—for example, <code>LOG_USER</code>, <code>LOG_CRON</code>, <code>LOG_KERN</code>, or <code>LOG_LOCAL0</code> through <code>LOG_LOCAL7</code> reserved for custom applications.</li>
+      </ul>
+
+      <h2>3. Priority Levels &amp; Format-String Safety</h2>
+      <p>
+        Every call to <code>syslog()</code> pairs a <code>printf</code>-style format string with a severity constant so the logging daemon can filter critical alerts separately from routine diagnostics:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Priority Constant</th>
+            <th>Meaning</th>
+            <th>Typical Use</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>LOG_EMERG</code></td>
+            <td>System is unusable</td>
+            <td>Kernel panic or catastrophic hardware failure</td>
+          </tr>
+          <tr>
+            <td><code>LOG_ALERT</code></td>
+            <td>Action must be taken immediately</td>
+            <td>Corrupted database index or primary service down</td>
+          </tr>
+          <tr>
+            <td><code>LOG_CRIT</code></td>
+            <td>Critical condition</td>
+            <td>Disk I/O error or unrecoverable subsystem fault</td>
+          </tr>
+          <tr>
+            <td><code>LOG_ERR</code></td>
+            <td>General error condition</td>
+            <td>Failed <code>fork()</code>, broken client FIFO, or bad state</td>
+          </tr>
+          <tr>
+            <td><code>LOG_WARNING</code></td>
+            <td>Warning condition</td>
+            <td>Transient retry exhausted or degraded fallback</td>
+          </tr>
+          <tr>
+            <td><code>LOG_INFO</code></td>
+            <td>Informational message</td>
+            <td>Service startup, shutdown, or audit trail</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Never pass an untrusted or user-supplied string directly as the format argument to <code>syslog(priority, msg)</code>. If <code>msg</code> contains conversion specifiers like <code>%s</code> or <code>%n</code>, <code>syslog()</code> reads arbitrary stack memory and creates a classic format-string vulnerability. Always write <code>syslog(priority, "%s", msg)</code>.
+        </p>
+      </div>
+
+      <h2>4. Sending Log Messages with <code>syslog_demo.c</code></h2>
+      <p>
+        The short interactive program below opens a syslog connection tagged with <code>LOG_PID | LOG_CONS</code> under facility <code>LOG_LOCAL0</code>, logs each entered token safely via <code>"%s"</code>, and closes the logging socket with <code>closelog()</code> before exiting.
+      </p>
+
+      <pre><code>/* syslog_demo.c */
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;syslog.h&gt;
+
+int main(int argc, char *argv[])
+{
+    char msg[512];
+    const char *prog = (argc &gt; 0 &amp;&amp; argv[0] != NULL) ? argv[0] : "syslog_demo";
+
+    openlog(prog, LOG_PID | LOG_CONS, LOG_LOCAL0);
+
+    strcpy(msg, "Starting logging demonstration.");
+    while (strcmp(msg, "quit") != 0) {
+        syslog(LOG_INFO, "%s", msg);
+        printf("Message to log: ");
+        fflush(stdout);
+        if (scanf("%511s", msg) != 1)
+            break;
+    }
+
+    closelog();
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Notice the width specifier <code>%511s</code> in <code>scanf()</code>—an essential guard over unbounded <code>%s</code> so a long input word cannot overflow the 512-byte stack buffer. In <code>/var/log/syslog</code> (or <code>journalctl -t ...</code> on systemd hosts), each entry appears stamped with the timestamp, hostname, program name, and PID:
+      </p>
+
+      <pre><code>Jun 19 15:46:56 harpo syslog_demo[8259]: Starting logging demonstration.</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.1</span>
+        <h3>Implementing <code>logger</code> with <code>-i</code> (Chapter Ex 1)</h3>
+        <p>
+          Read <code>logger(1)</code> and write a C clone named <code>spl_logger.c</code> that accepts an optional <code>-i</code> flag (log the caller's PID alongside each message) and logs either the remaining command-line message arguments or lines read from standard input to syslog under <code>LOG_USER</code> and <code>LOG_NOTICE</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Use <code>getopt(argc, argv, "i")</code> to set <code>int opts = 0;</code> and OR in <code>LOG_PID</code> when <code>-i</code> is supplied. Call <code>openlog(getenv("USER") ? getenv("USER") : "spl_logger", opts, LOG_USER)</code>. If <code>optind &lt; argc</code>, join the remaining arguments separated by spaces into a buffer (checking bounds) and invoke <code>syslog(LOG_NOTICE, "%s", buf)</code>; otherwise loop with <code>fgets()</code> over <code>stdin</code>, stripping trailing newlines and logging each line safely with <code>"%s"</code>. Finish with <code>closelog()</code> and verify output via <code>journalctl -n 5</code> or <code>sudo tail -n 5 /var/log/syslog</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.2</span>
+        <h3>Observing <code>LOG_PERROR</code> &amp; Format-String Hardening</h3>
+        <p>
+          Modify <code>syslog_demo.c</code> to replace <code>scanf("%511s", msg)</code> with <code>fgets(msg, sizeof(msg), stdin)</code> so multi-word messages work, add <code>LOG_PERROR</code> to <code>openlog()</code>, and test entering the literal string <code>"%x %x %s"</code>. Verify that the literal characters appear intact in both <code>stderr</code> and the system log without crashing.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            When <code>fgets()</code> reads a line, strip the trailing <code>'\n'</code> with <code>msg[strcspn(msg, "\n")] = '\0'</code> before comparing against <code>"quit"</code>. Because <code>syslog(LOG_INFO, "%s", msg)</code> treats <code>msg</code> strictly as data rather than a format string, <code>"%x %x %s"</code> is printed verbatim instead of dereferencing bogus stack addresses. Adding <code>LOG_PERROR</code> lets you inspect syslog formatting directly on your terminal without needing root access to <code>/var/log/syslog</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-13/module-f.html" data-prev-link>&larr; Prev: 13f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 14b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

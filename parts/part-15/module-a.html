@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>15a: Thread Fundamentals, Kernel 1:1 Model &amp; Shared vs. Private State — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Why processes alone are heavy for fine-grained concurrency, M:1 vs. 1:1 NPTL kernel threading, shared vs. per-thread POSIX resources, task_struct sharing, thread stacks in virtual memory, and multithreaded design questions."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-15-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 15 &middot; 15a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 15 &middot; Module 15a</p>
+        <h1>Thread Fundamentals, Kernel <code>1:1</code> Model &amp; Shared vs. Private State</h1>
+        <p>
+          How threads achieve fast, fine-grained concurrency inside one process address space, how Linux NPTL maps user threads to <code>task_struct</code>, and exactly which resources are shared versus private.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 15 modules">
+          <a href="module-a.html" class="active" data-module-id="part-15-a">15a</a>
+          <a href="module-b.html" data-module-id="part-15-b">15b</a>
+          <a href="module-c.html" data-module-id="part-15-c">15c</a>
+          <a href="module-d.html" data-module-id="part-15-d">15d</a>
+          <a href="module-e.html" data-module-id="part-15-e">15e</a>
+          <a href="module-f.html" data-module-id="part-15-f">15f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Forking separate processes is like opening a second workshop across town: every worker gets private tools and an isolated room, so passing parts back and forth requires courier trucks (IPC pipes or sockets). Spawning threads is like putting multiple craftspeople inside the <em>same</em> workshop: they share the workbench (heap and globals) directly, while each keeps only a personal clipboard and notepad (registers and runtime stack).
+        </p>
+      </div>
+
+      <h2>1. Why Threads Exist &amp; the Kernel <code>1:1</code> Model</h2>
+      <p>
+        An ordinary Unix process owns heavy kernel metadata—virtual memory maps, open files, credentials—yet executes only one instruction stream at a time. Forking child processes to run tasks concurrently creates two bottlenecks: <code>fork()</code> still incurs noticeable kernel setup overhead despite copy-on-write pages, and separate address spaces force workers to communicate through slower IPC channels instead of ordinary memory loads and stores.
+      </p>
+      <p>
+        Standardized in 1995 by IEEE POSIX 1003.1c (<strong>Pthreads</strong>) and powered on modern Linux since kernel 2.6 / <code>glibc</code> 2.3.2 by the <strong>Native POSIX Thread Library (NPTL)</strong>, threads place multiple independent flows of control inside a single process. Older user-space libraries used a <strong>many-to-one (<code>M:1</code>)</strong> model where the kernel saw only one process—meaning one blocking system call froze every thread! Linux NPTL implements a <strong>one-to-one (<code>1:1</code>)</strong> model in which each user thread maps to a distinct kernel scheduling entity (a lightweight process) scheduled independently across CPU cores.
+      </p>
+
+      <h2>2. Trade-offs of Multithreading</h2>
+      <p>
+        Before introducing threads into a design, weigh their speed and structural clarity against four real engineering hazards:
+      </p>
+      <ul>
+        <li><strong>Advantages:</strong> Asynchronous events (timers, network messages, user input) can each run synchronous code in their own thread; shared-memory access is dramatically faster than pipes or message queues; and blocking I/O in one thread leaves peer threads free to run even on a single CPU.</li>
+        <li><strong>Disadvantages:</strong> Unsynchronized shared writes cause subtle race conditions; exponential interleavings make testing and debugging far harder; legacy non-thread-safe library functions require explicit locking; and signal handling across multiple threads becomes tricky because Unix signals predate threads.</li>
+      </ul>
+
+      <h2>3. Shared vs. Private Resources in POSIX &amp; Linux</h2>
+      <p>
+        Every thread shares the executable text segment, initialized/uninitialized data segments, and heap memory—meaning globals, <code>argv</code>, <code>environ</code>, and heap allocations passed by pointer are immediately visible to all peer threads. Yet each thread needs private execution state so the kernel can context-switch between them:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Private Per Thread (Unique Copy)</th>
+            <th>Shared Across All Threads in Process</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Thread ID (<code>pthread_t</code>)</td>
+            <td>Text, data, and heap memory (<code>mm_struct</code>)</td>
+          </tr>
+          <tr>
+            <td>Runtime stack &amp; alternate signal stack</td>
+            <td>Process ID (PID), PPID, PGID, SID, controlling TTY</td>
+          </tr>
+          <tr>
+            <td>Stack pointer &amp; saved CPU registers (<code>thread</code>)</td>
+            <td>Open file descriptor table (<code>files_struct</code>) &amp; record locks</td>
+          </tr>
+          <tr>
+            <td>Per-thread signal mask &amp; thread-pending signals</td>
+            <td>Signal dispositions &amp; handlers (<code>signal_struct</code>)</td>
+          </tr>
+          <tr>
+            <td>Per-thread <code>errno</code> location</td>
+            <td>Environment variables, UIDs/GIDs, <code>umask</code>, cwd/root</td>
+          </tr>
+          <tr>
+            <td>Scheduling policy/priority &amp; thread-specific data</td>
+            <td>Interval/POSIX timers, nice value, resource limits, CPU stats</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Inside the Linux kernel, every thread receives its own <code>task_struct</code> (Figure 15-1). Rather than duplicating heavy structures, peer threads simply hold pointers to the exact same shared <code>mm_struct</code>, <code>files_struct</code>, <code>tty_struct</code>, and <code>signal_struct</code>, while keeping private embedded fields such as saved hardware registers (<code>thread</code>), scheduling state, and pending-signal queues.
+      </p>
+      <p>
+        In virtual memory (Figure 15-2), worker thread stacks are typically allocated via <code>mmap()</code> above the shared-library region (often above the heap), separate from the main process stack at the top of user space. On x86-64 Linux, the default stack size matches <code>ulimit -s</code> (typically 8 MiB).
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Writing <code>errno</code> in a multithreaded C program works safely because <code>&lt;errno.h&gt;</code> defines <code>errno</code> as a macro expanding to a function call (<code>*__errno_location()</code>) that returns a thread-local integer pointer—never a single global variable. Likewise, sharing <code>files_struct</code> means closing a file descriptor in one thread immediately closes it for every thread in the process!
+        </p>
+      </div>
+
+      <h2>4. Five Architecture Questions Before Writing Threads</h2>
+      <p>
+        Using the Pthreads API is mechanical; preventing races and bottlenecks requires answering five design questions before writing code:
+      </p>
+      <ol>
+        <li>How can the problem be decomposed into independent concurrent tasks?</li>
+        <li>How will work be load-balanced so no single thread becomes a bottleneck?</li>
+        <li>What data dependencies exist, and how will threads synchronize shared mutations?</li>
+        <li>Which variables belong in shared memory versus private thread storage?</li>
+        <li>Will each thread perform its own I/O, or will a dedicated thread serialize I/O?</li>
+      </ol>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.1</span>
+        <h3>Inspecting Thread Stacks &amp; Shared Maps in <code>/proc</code></h3>
+        <p>
+          Write a short program that spawns two threads that sleep for 20 seconds (printing their process PID and a stack-local variable address from each thread). While it runs, inspect <code>ps -L -eo pid,lwp,nlwp,comm</code> and <code>/proc/&lt;pid&gt;/maps</code> to locate each thread's stack region and confirm both share one PID and address space.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Compile with <code>gcc -pthread</code>. Calling <code>getpid()</code> in both threads prints the same PID, while printing <code>(void *)&amp;local_var</code> reveals two distinct stack regions separated by roughly 8 MiB (matching <code>ulimit -s</code>) mapped as anonymous <code>rw-p</code> segments in <code>/proc/&lt;pid&gt;/maps</code>. Meanwhile, <code>ps -L</code> displays identical <code>PID</code> values with distinct kernel <code>LWP</code> (lightweight process) IDs and <code>NLWP = 3</code> (main + 2 workers).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.2</span>
+        <h3>Verifying Per-Thread <code>errno</code> Isolation</h3>
+        <p>
+          Spawn two threads where Thread A repeatedly attempts to <code>open()</code> a nonexistent path (triggering <code>ENOENT</code>) while Thread B calls <code>lseek(STDOUT_FILENO, 0, SEEK_SET)</code> on a pipe or terminal (triggering <code>ESPIPE</code>) or <code>close(-1)</code> (<code>EBADF</code>). Verify that neither thread ever observes the other's <code>errno</code> value.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Save <code>int err = errno;</code> immediately after the failing syscall in each thread and print <code>(void *)&amp;errno</code> alongside <code>strerror(err)</code>. You will observe completely different virtual addresses for <code>&amp;errno</code> across the two threads—proving glibc's <code>__errno_location()</code> places <code>errno</code> inside thread-local storage (TLS).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-14/module-f.html" data-prev-link>&larr; Prev: 14f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 15b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>17d: POSIX Asynchronous I/O (AIO) Fundamentals &amp; API — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="True asynchronous I/O with POSIX AIO (&lt;aio.h&gt;, -lrt), struct aiocb fields, aio_read(), aio_write(), aio_error(), aio_return(), absolute aio_offset semantics, and glibc user-space thread implementation."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-17-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 17 &middot; 17d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 17 &middot; Module 17d</p>
+        <h1>POSIX Asynchronous I/O (AIO) Fundamentals &amp; API</h1>
+        <p>
+          How POSIX AIO delivers true completion-based I/O directly into your process buffer, navigating <code>struct aiocb</code>, managing explicit <code>aio_offset</code> positions, and understanding glibc's user-space thread trade-offs.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 17 modules">
+          <a href="module-a.html" data-module-id="part-17-a">17a</a>
+          <a href="module-b.html" data-module-id="part-17-b">17b</a>
+          <a href="module-c.html" data-module-id="part-17-c">17c</a>
+          <a href="module-d.html" class="active" data-module-id="part-17-d">17d</a>
+          <a href="module-e.html" data-module-id="part-17-e">17e</a>
+          <a href="module-f.html" data-module-id="part-17-f">17f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Signal-driven I/O is like getting a text saying "a package reached the post office"—you still have to drive over and fetch it with <code>read()</code>. <strong>POSIX AIO</strong> is courier delivery to your desk: you hand over an empty box (<code>aio_buf</code>) and return immediately, and when the completion signal arrives, the data is already sitting inside your own address space.
+        </p>
+      </div>
+
+      <h2>1. True Asynchronous I/O &amp; glibc Implementation</h2>
+      <p>
+        Because POSIX rejected <code>O_ASYNC</code> as inadequate, POSIX.1-2001 standardized <strong>POSIX Asynchronous I/O (AIO)</strong> (now part of POSIX.1-2024). Unlike signal-driven I/O, POSIX AIO works on <em>every</em> file descriptor type—including regular disk files—and performs full data transfer concurrently in the background:
+      </p>
+      <ul>
+        <li><strong><code>aio_read()</code>:</strong> Enqueues a read request and returns immediately; when notified, bytes are already copied into <code>aio_buf</code> in your process's address space (Figures 17-3 and 17-4).</li>
+        <li><strong><code>aio_write()</code>:</strong> Enqueues a write request and returns immediately—even before data reaches kernel buffers! In glibc, completion fires when an equivalent synchronous <code>write()</code> would finish copying into kernel memory.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Two practical caveats from the Linux <code>aio(7)</code> man page: (1) Include <code>&lt;aio.h&gt;</code> (some older man page drafts mistakenly printed <code>aiocb.h</code>) and link with <code>-lrt</code> on older glibc releases. (2) On Linux, glibc implements POSIX AIO <strong>entirely in user space using Pthreads</strong>, spawning worker threads to run synchronous syscalls behind the scenes—so POSIX AIO scales poorly for thousands of simultaneous requests (unlike modern kernel-native <code>io_uring</code>).
+        </p>
+      </div>
+
+      <h2>2. The Control Block: <code>struct aiocb</code></h2>
+      <p>
+        Every AIO call operates on an <em>asynchronous I/O control block</em> (<code>struct aiocb</code>). Zero-initialize it with <code>memset()</code> first, then populate the required fields before submitting:
+      </p>
+
+      <pre><code>#include &lt;aio.h&gt;  /* Link with -lrt if needed */
+
+struct aiocb {
+    int             aio_fildes;     /* Target file descriptor */
+    off_t           aio_offset;     /* Absolute file offset for I/O */
+    volatile void  *aio_buf;        /* Caller buffer in process space */
+    size_t          aio_nbytes;     /* Transfer byte count */
+    int             aio_reqprio;    /* Priority offset (normally 0) */
+    struct sigevent aio_sigevent;   /* SIGEV_NONE, SIGEV_SIGNAL, or SIGEV_THREAD */
+    int             aio_lio_opcode; /* Opcode for lio_listio() only */
+};</code></pre>
+
+      <p>
+        The <code>aio_sigevent.sigev_notify</code> field selects completion notification: <code>SIGEV_NONE</code> (poll status via <code>aio_error()</code>), <code>SIGEV_SIGNAL</code> (deliver <code>sigev_signo</code>, such as <code>SIGIO</code> or a real-time signal), or <code>SIGEV_THREAD</code> (invoke a callback function inside a new thread).
+      </p>
+
+      <h2>3. Core AIO Functions &amp; Absolute Offset Semantics</h2>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Function</th>
+            <th>Purpose</th>
+            <th>Key Return / Status Values</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>aio_read(aiocbp)</code></td>
+            <td>Enqueue asynchronous read into <code>aio_buf</code></td>
+            <td><code>0</code> if queued; <code>-1</code> with <code>errno</code> on error</td>
+          </tr>
+          <tr>
+            <td><code>aio_write(aiocbp)</code></td>
+            <td>Enqueue asynchronous write from <code>aio_buf</code></td>
+            <td><code>0</code> if queued; <code>-1</code> with <code>errno</code> on error</td>
+          </tr>
+          <tr>
+            <td><code>aio_fsync(op, aiocbp)</code></td>
+            <td>Asynchronous <code>fsync()</code> / <code>fdatasync()</code></td>
+            <td><code>0</code> if queued; notifies when flushed</td>
+          </tr>
+          <tr>
+            <td><code>aio_error(aiocbp)</code></td>
+            <td>Query in-flight or completed request status</td>
+            <td><code>EINPROGRESS</code>, <code>ECANCELED</code>, <code>0</code> (done), or <code>errno &gt; 0</code></td>
+          </tr>
+          <tr>
+            <td><code>aio_return(aiocbp)</code></td>
+            <td>Collect final byte count after completion</td>
+            <td>Equivalent to <code>read()</code>/<code>write()</code> return value (<code>ssize_t</code>)</td>
+          </tr>
+          <tr>
+            <td><code>aio_suspend(list, n, to)</code></td>
+            <td>Sleep until &ge;1 request in <code>list</code> finishes</td>
+            <td><code>0</code> on completion; <code>-1</code> (<code>EAGAIN</code>/<code>EINTR</code>)</td>
+          </tr>
+          <tr>
+            <td><code>aio_cancel(fd, aiocbp)</code></td>
+            <td>Attempt to cancel pending request(s)</td>
+            <td><code>AIO_CANCELED</code>, <code>AIO_NOTCANCELED</code>, <code>AIO_ALLDONE</code></td>
+          </tr>
+          <tr>
+            <td><code>lio_listio(mode, list, n, sev)</code></td>
+            <td>Submit a batch of mixed read/write ops</td>
+            <td><code>LIO_WAIT</code> (blocking) or <code>LIO_NOWAIT</code> (async)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Crucially, <code>aio_read()</code> and <code>aio_write()</code> <strong>ignore the open file description's current offset</strong> (unless <code>O_APPEND</code> is set for writes)—so <code>lseek()</code> has zero effect. Each request always starts at the absolute byte offset in <code>aiocbp-&gt;aio_offset</code>. When reading sequentially in chunks, you must harvest the byte count with <code>aio_return()</code> and advance <code>aio_offset</code> manually before resubmitting:
+      </p>
+
+      <pre><code>/* Sequential chunked reading with POSIX AIO */
+ssize_t num_bytes_read = aio_return(&amp;aio_block);
+if (num_bytes_read &gt; 0) {
+    aio_block.aio_offset += num_bytes_read;
+    if (aio_read(&amp;aio_block) == -1)
+        fatal_error(errno, "aio_read");
+}</code></pre>
+
+      <h2>4. Monitoring Requests Without Signals: <code>aio_error()</code></h2>
+      <p>
+        Rather than installing a signal handler, programs such as <code>aio_write_demo.c</code> can configure <code>SIGEV_NONE</code> and check progress with <code>aio_error(&amp;cb)</code> while doing useful work. Call <code>aio_return(&amp;cb)</code> <strong>exactly once</strong> after <code>aio_error(&amp;cb)</code> stops returning <code>EINPROGRESS</code>—never before completion, and never twice for the same operation, because <code>aio_return()</code> releases internal request state.
+      </p>
+
+      <pre><code>/* Polling an asynchronous write with aio_error() */
+struct aiocb cb;
+memset(&amp;cb, 0, sizeof(cb));
+cb.aio_fildes = out_fd;
+cb.aio_buf    = msg;
+cb.aio_nbytes = strlen(msg);
+cb.aio_offset = 0;
+cb.aio_sigevent.sigev_notify = SIGEV_NONE;
+
+if (aio_write(&amp;cb) == -1)
+    fatal_error(errno, "aio_write");
+
+while (aio_error(&amp;cb) == EINPROGRESS) {
+    /* Perform independent computation here */
+}
+int err = aio_error(&amp;cb);
+ssize_t written = aio_return(&amp;cb);
+if (err != 0 || written &lt; 0)
+    fatal_error(err ? err : errno, "aio_write completion");</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.7</span>
+        <h3>Rewriting <code>sigio_demo.c</code> with POSIX AIO (Chapter Ex 3)</h3>
+        <p>
+          Rewrite <code>sigio_demo.c</code> (Module 17c) so that terminal input uses <code>aio_read()</code> with <code>SIGEV_SIGNAL</code> (delivering <code>SIGIO</code> into a 1-byte buffer) instead of <code>fcntl(O_ASYNC | O_NONBLOCK)</code>, preserving identical sprite movement, row clamping, bottom-row reporting, and <code>'q'</code> exit behavior.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Remove <code>setup_fd()</code>—do not enable <code>O_ASYNC</code> or <code>O_NONBLOCK</code> on <code>STDIN_FILENO</code>. Initialize a <code>struct aiocb in_cb</code> with <code>aio_fildes = STDIN_FILENO</code>, <code>aio_buf = &amp;ch</code>, <code>aio_nbytes = 1</code>, <code>aio_offset = 0</code>, and <code>sigev_notify = SIGEV_SIGNAL; sigev_signo = SIGIO;</code>. Submit the first <code>aio_read(&amp;in_cb)</code> before the loop. Whenever <code>input_ready</code> fires, verify <code>aio_error(&amp;in_cb) == 0</code>, call <code>aio_return(&amp;in_cb)</code>, process <code>ch</code> (remembering <code>ch</code> is already in your buffer!), and immediately issue the next <code>aio_read(&amp;in_cb)</code> unless <code>finished</code> is true. Cancel any pending request on exit via <code>aio_cancel(STDIN_FILENO, &amp;in_cb)</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.8</span>
+        <h3>Implementing <code>aio_write_demo.c</code> &amp; Sync Verification</h3>
+        <p>
+          Write a program that allocates a 16 MiB buffer filled with a repeatable byte pattern, initiates an <code>aio_write()</code> with <code>SIGEV_NONE</code> to an output file, counts how many iterations of useful work execute while <code>aio_error() == EINPROGRESS</code>, then issues <code>aio_fsync(O_SYNC, &amp;cb)</code> and verifies completion with <code>aio_error()</code> and <code>aio_return()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Zero-initialize <code>cb</code> before both <code>aio_write()</code> and <code>aio_fsync()</code> (or reset <code>cb.aio_sigevent.sigev_notify = SIGEV_NONE</code>). Always call <code>aio_return(&amp;cb)</code> once after <code>aio_write()</code> completes before reusing <code>cb</code> for <code>aio_fsync(O_SYNC, &amp;cb)</code>, and call <code>aio_return(&amp;cb)</code> once more after <code>aio_fsync()</code> finishes.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 17c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 17e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

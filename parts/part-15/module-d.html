@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>15d: Thread Cancellation &amp; Stack Size Attributes — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Requesting thread termination with pthread_cancel(), cancelability states and deferred vs. asynchronous types, cancellation points, cleanup handlers, and sizing thread stacks portably with pthread_attr_setstacksize()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-15-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 15 &middot; 15d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 15 &middot; Module 15d</p>
+        <h1>Thread Cancellation &amp; Stack Size Attributes</h1>
+        <p>
+          Controlling cooperative thread shutdown with <code>pthread_cancel()</code>, deferred cancellation points and cleanup handlers, and configuring stack limits safely without non-portable extensions.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 15 modules">
+          <a href="module-a.html" data-module-id="part-15-a">15a</a>
+          <a href="module-b.html" data-module-id="part-15-b">15b</a>
+          <a href="module-c.html" data-module-id="part-15-c">15c</a>
+          <a href="module-d.html" class="active" data-module-id="part-15-d">15d</a>
+          <a href="module-e.html" data-module-id="part-15-e">15e</a>
+          <a href="module-f.html" data-module-id="part-15-f">15f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Calling <code>pthread_cancel()</code> is not pulling a power plug—it is sending a polite "please wrap up" notice. By default, a thread finishes whatever critical update it is currently doing and terminates only when it reaches a well-defined <strong>cancellation point</strong> (like <code>read()</code>, <code>sleep()</code>, or <code>pthread_testcancel()</code>) after running its cleanup stack.
+        </p>
+      </div>
+
+      <h2>1. Cooperative Cancellation: State, Type &amp; Cancellation Points</h2>
+      <p>
+        To ask another thread in the same process to shut down, call <code>pthread_cancel(pthread_t thread)</code>. Whether and when the target obeys depends on two per-thread attributes: its <strong>cancelability state</strong> and its <strong>cancelability type</strong>.
+      </p>
+
+      <pre><code>int pthread_cancel(pthread_t thread);
+int pthread_setcancelstate(int state, int *oldstate);
+int pthread_setcanceltype(int type, int *oldtype);</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Setting</th>
+            <th>Values</th>
+            <th>Behavior</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Cancelability State</td>
+            <td><code>PTHREAD_CANCEL_ENABLE</code> (default) / <code>PTHREAD_CANCEL_DISABLE</code></td>
+            <td>If disabled, any incoming cancel request stays queued until re-enabled.</td>
+          </tr>
+          <tr>
+            <td>Cancelability Type</td>
+            <td><code>PTHREAD_CANCEL_DEFERRED</code> (default) / <code>PTHREAD_CANCEL_ASYNCHRONOUS</code></td>
+            <td>Deferred waits for a POSIX cancellation point; asynchronous terminates immediately at any instruction.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        POSIX defines a specific list of blocking library and system functions as cancellation points (documented in <code>pthreads(7)</code>), including <code>read()</code>, <code>write()</code>, <code>sleep()</code>, <code>nanosleep()</code>, <code>pause()</code>, <code>pthread_join()</code>, and <code>pthread_cond_wait()</code>. Pure CPU loops that call none of these can insert explicit checkpoints via <code>pthread_testcancel()</code>.
+      </p>
+      <p>
+        Because canceling a thread mid-function skips normal <code>free()</code> or <code>pthread_mutex_unlock()</code> calls after the cancellation point, always bracket acquired resources with <code>pthread_cleanup_push(cleanup_fn, arg)</code> and <code>pthread_cleanup_pop(execute)</code> (remembering that POSIX implements these as matched macros that open and close a lexical block!). When a canceled thread is joined, <code>pthread_join()</code> retrieves the special status <code>PTHREAD_CANCELED</code>.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Almost never enable <code>PTHREAD_CANCEL_ASYNCHRONOUS</code> in real C code. Asynchronous cancellation can kill a thread right in the middle of updating <code>malloc()</code> heap metadata or holding a <code>stdio</code> lock, corrupting the entire process. Use deferred cancellation with cleanup handlers—or better yet, a shared atomic stop flag—whenever possible.
+        </p>
+      </div>
+
+      <h2>2. Thread Stack Sizes &amp; Heap Discipline</h2>
+      <p>
+        POSIX does not guarantee a generous default thread stack size—some minimal implementations allocate as little as 8 KiB, though glibc on x86-64 typically matches <code>ulimit -s</code> (8 MiB). Overflowing a thread stack corrupts adjacent memory or triggers an immediate <code>SIGSEGV</code> on the stack guard page.
+      </p>
+
+      <pre><code>int pthread_attr_setstacksize(pthread_attr_t *attr, size_t stacksize);
+int pthread_attr_getstacksize(const pthread_attr_t *attr, size_t *stacksize);</code></pre>
+
+      <p>
+        Portable programs either set a safe minimum stack size explicitly (at least <code>PTHREAD_STACK_MIN</code>, defined in <code>&lt;limits.h&gt;</code>) or, when creating hundreds of threads, shrink the stack (e.g., 64 KiB) to conserve virtual address space while moving large buffers onto the heap via <code>malloc()</code>. Notice also a portability trap: POSIX offers no standard call for a thread to fetch its own live <code>pthread_attr_t</code> (Linux/glibc provides non-portable <code>pthread_getattr_np()</code>). Passing a pointer to an initialized <code>attr</code> struct via <code>arg</code> works portably only if the caller guarantees <code>attr</code> remains alive and unmodified while the child reads it.
+      </p>
+
+      <pre><code>/* Setting and verifying stack size portably */
+pthread_t thr;
+pthread_attr_t attr;
+size_t requested = 65536;
+size_t actual = 0;
+
+pthread_attr_init(&amp;attr);
+if (requested &lt; (size_t)PTHREAD_STACK_MIN)
+    requested = (size_t)PTHREAD_STACK_MIN;
+pthread_attr_setstacksize(&amp;attr, requested);
+pthread_attr_getstacksize(&amp;attr, &amp;actual);
+pthread_create(&amp;thr, &amp;attr, worker, NULL);</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.7</span>
+        <h3>Probing Maximum Thread Capacity (Chapter Ex 3)</h3>
+        <p>
+          Write a C program that loops creating threads with default attributes (<code>NULL</code>) whose start routine prints <code>"Hello World\n"</code> (or increments a counter and exits) until <code>pthread_create()</code> fails, then prints the exact error code and maximum number of threads created. Compare runs with default attributes against <code>pthread_attr_setstacksize(&amp;attr, 65536)</code> or detached threads.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Joinable threads that are never joined remain zombies until <code>pthread_create()</code> hits either <code>EAGAIN</code> (<code>RLIMIT_NPROC</code> / <code>/proc/sys/kernel/threads-max</code>) or <code>ENOMEM</code> (virtual address space or <code>vm.max_map_count</code> exhausted by 8 MiB stacks). Creating detached threads with a smaller stack (64 KiB) or joining periodically changes the bottleneck from virtual memory/zombie exhaustion to kernel task limits, and results vary across hosts depending on RAM, <code>ulimit -u</code>, and <code>vm.max_map_count</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.8</span>
+        <h3>Multithreaded <code>spl_ls2</code> &amp; <code>spl_du1</code> (Chapter Ex 2 &amp; 6)</h3>
+        <p>
+          Convert both <code>spl_ls2</code> (directory listing) and <code>spl_du1</code> (disk usage via <code>nftw()</code>) from Chapter 7 so each directory path supplied on the command line is processed by its own worker thread. Explain why <code>FTW_CHDIR</code> must <strong>not</strong> be passed to <code>nftw()</code> in the multithreaded version.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because the current working directory is a <em>process-wide</em> shared resource (Module 15a), passing <code>FTW_CHDIR</code> causes multiple <code>nftw()</code> threads to call <code>chdir()</code> concurrently, breaking relative path resolution in sibling threads! Without <code>FTW_CHDIR</code>, <code>nftw()</code> stays thread-safe. For <code>spl_du1</code>, give each thread its own <code>struct du_task { const char *root; blkcnt_t total_blocks; }</code> (or use <code>_Atomic</code> accumulation) and remember that <code>nftw()</code>'s callback cannot take a user-data pointer, so either store per-thread accumulators via <code>pthread_key_t</code> (thread-specific data) or serialize callback accumulation with a mutex—which Part 16 covers in full!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 15c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 15e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

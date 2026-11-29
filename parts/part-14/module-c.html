@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>14c: Iterative Servers: Framing, spl_calc.h &amp; the spl_calc Client — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing two-way FIFO client-server protocols: iterative vs. concurrent servers, message framing strategies, PIPE_BUF atomicity in spl_calc.h, and the spl_calc client lifecycle."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-14-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 14 &middot; 14c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 14 &middot; Module 14c</p>
+        <h1>Iterative Servers: Framing, <code>spl_calc.h</code> &amp; the <code>spl_calc</code> Client</h1>
+        <p>
+          Upgrading from one-way FIFOs to two-way client-server communication: message framing over byte streams, private reply FIFOs, <code>PIPE_BUF</code> limits, and the complete client lifecycle.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 14 modules">
+          <a href="module-a.html" data-module-id="part-14-a">14a</a>
+          <a href="module-b.html" data-module-id="part-14-b">14b</a>
+          <a href="module-c.html" class="active" data-module-id="part-14-c">14c</a>
+          <a href="module-d.html" data-module-id="part-14-d">14d</a>
+          <a href="module-e.html" data-module-id="part-14-e">14e</a>
+          <a href="module-f.html" data-module-id="part-14-f">14f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Think of an iterative server as a single post office teller servicing one customer at a time. Everyone drops requests into a single public intake slot, and each request carries a return address (a private reply FIFO named after the client's unique PID) so the teller can hand back the answer without another customer snatching it out of a shared box.
+        </p>
+      </div>
+
+      <h2>1. Iterative vs. Concurrent &amp; Two-Way FIFO Topology</h2>
+      <p>
+        An <strong>iterative server</strong> processes incoming client requests sequentially inside one process: read one request, compute the answer, send the reply, then move to the next request. By contrast, a <strong>concurrent server</strong> spawns a child process (or thread) per request so slow clients never stall fast ones.
+      </p>
+      <p>
+        Because a FIFO is strictly unidirectional, a single shared pipe cannot safely carry replies back to multiple clients—any client calling <code>read()</code> might steal another client's response. Instead, the server owns one well-known <strong>public FIFO</strong> for incoming requests, and every client creates its own <strong>private FIFO</strong> (for instance <code>/tmp/fifo&lt;pid&gt;</code>) before contacting the server:
+      </p>
+      <pre><code>Client A  ──(write struct message)──▶ [ Public FIFO ] ──▶ Server (read)
+Client A  ◀─(read reply bytes)──────  [ Private FIFO A ] ◀── Server (open &amp; write)
+Client B  ◀─(read reply bytes)──────  [ Private FIFO B ] ◀── Server (open &amp; write)</code></pre>
+
+      <h2>2. Framing Messages on a Byte Stream</h2>
+      <p>
+        When multiple clients write requests into one public FIFO, the kernel merges them into a raw byte stream without built-in message boundaries. To let the server tell where one request stops and the next begins, three classic framing designs exist:
+      </p>
+      <ul>
+        <li><strong>Fixed-size records:</strong> Every request has identical byte length, so the server reads fixed <code>sizeof(struct message)</code> chunks.</li>
+        <li><strong>Delimiter-separated records:</strong> Each message ends with a sentinel byte (such as <code>'\n'</code> or <code>'\0'</code>), forcing byte-by-byte or buffered scanning on the server.</li>
+        <li><strong>Length-prefixed headers:</strong> Every message begins with a fixed-size header declaring payload byte counts (similar to ELF headers or network protocols).</li>
+      </ul>
+      <p>
+        For our iterative calculator service (<code>spl_calcd</code> and <code>spl_calc</code>, wrapping POSIX <code>bc</code>), fixed-size messages are both simplest and safest—provided the entire struct fits within <code>PIPE_BUF</code> bytes so every client's <code>write()</code> arrives atomically without interleaving.
+      </p>
+
+      <h2>3. The Shared Contract: <code>spl_calc.h</code> (Listing 14-2)</h2>
+      <p>
+        Using <code>getconf PATH_MAX /usr/include/limits.h</code> and <code>getconf PIPE_BUF /usr/include/limits.h</code> on Linux reveals both equal <code>4096</code> bytes (whereas <code>ARG_MAX</code> can exceed 2 MiB). Because a full <code>PATH_MAX</code> buffer inside <code>struct message</code> would leave zero room for the expression and stay under <code>PIPE_BUF</code>, <code>spl_calc.h</code> budgets one quarter of <code>PIPE_BUF</code> (1,024 bytes) for the private FIFO pathname and the remaining three quarters (3,072 bytes) for the arithmetic expression:
+      </p>
+
+      <pre><code>/* spl_calc.h (adapted from Listing 14-2) */
+#ifndef SPL_CALC_H
+#define SPL_CALC_H
+
+#include &lt;limits.h&gt;
+#include &lt;sys/stat.h&gt;
+
+#define PUBLIC      "/tmp/CALCFIFO"
+#define FIFOPATHLEN (PIPE_BUF / 4)
+#define TEXTLEN     (PIPE_BUF - FIFOPATHLEN)
+
+struct message {
+    char fifo_name[FIFOPATHLEN];
+    char text[TEXTLEN];
+};
+
+#endif</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Keeping <code>sizeof(struct message) &lt;= PIPE_BUF</code> guarantees atomic writes across concurrent clients, and zeroing the entire struct with <code>memset(&amp;msg, 0, sizeof(msg))</code> before copying strings ensures no uninitialized stack bytes ever leak across IPC.
+        </p>
+      </div>
+
+      <h2>4. The <code>spl_calc</code> Client Lifecycle (Listing 14-3)</h2>
+      <p>
+        Before sending a request, the client validates argument length, builds a unique private FIFO path using <code>getpid()</code>, creates the private FIFO via <code>mkfifo()</code>, and installs cleanup handlers for termination signals and <code>SIGPIPE</code>. It then opens <code>PUBLIC</code> with <code>O_WRONLY | O_NONBLOCK</code>: remember from Table 13-3 that if no server currently holds the read end open, nonblocking <code>open()</code> fails immediately with <code>ENXIO</code> instead of hanging!
+      </p>
+
+      <pre><code>/* spl_calc_client.c (adapted from Listing 14-3) */
+#define _POSIX_C_SOURCE 200809L
+#include "spl_calc.h"
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;libgen.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;unistd.h&gt;
+
+static const char startup_msg[] =
+    "spl_calcd server does not seem to be running. "
+    "Please start the service by entering 'spl_calcd &amp;'\n";
+
+static struct message msg;
+static int privatefd = -1;
+static int publicfd  = -1;
+
+static void on_sigpipe(int signo)
+{
+    (void)signo;
+    const char err[] = "Server is not reading the pipe.\n";
+    write(STDERR_FILENO, err, sizeof(err) - 1);
+    unlink(msg.fifo_name);
+    _exit(EXIT_FAILURE);
+}
+
+static void on_signal(int signo)
+{
+    (void)signo;
+    if (privatefd != -1) close(privatefd);
+    if (publicfd != -1)  close(publicfd);
+    unlink(msg.fifo_name);
+    _exit(EXIT_FAILURE);
+}
+
+int main(int argc, char *argv[])
+{
+    ssize_t bytes_read;
+    char buf[PIPE_BUF];
+    struct sigaction handler;
+
+    if (argc &lt; 2) {
+        fprintf(stderr, "Usage: %s &lt;expression&gt;\n", basename(argv[0]));
+        return EXIT_FAILURE;
+    }
+
+    memset(&amp;msg, 0, sizeof(msg));
+    if (strlen(argv[1]) &gt;= TEXTLEN) {
+        fprintf(stderr, "Expression too long (max %d bytes)\n", TEXTLEN - 1);
+        return EXIT_FAILURE;
+    }
+    strcpy(msg.text, argv[1]);
+
+    snprintf(msg.fifo_name, sizeof(msg.fifo_name), "/tmp/fifo%ld", (long)getpid());
+    if (mkfifo(msg.fifo_name, 0666) == -1) {
+        perror(msg.fifo_name);
+        return EXIT_FAILURE;
+    }
+
+    sigemptyset(&amp;handler.sa_mask);
+    handler.sa_flags = 0;
+    handler.sa_handler = on_signal;
+    if (sigaction(SIGINT, &amp;handler, NULL) == -1 ||
+        sigaction(SIGHUP, &amp;handler, NULL) == -1 ||
+        sigaction(SIGQUIT, &amp;handler, NULL) == -1 ||
+        sigaction(SIGTERM, &amp;handler, NULL) == -1) {
+        perror("sigaction");
+        unlink(msg.fifo_name);
+        return EXIT_FAILURE;
+    }
+    handler.sa_handler = on_sigpipe;
+    if (sigaction(SIGPIPE, &amp;handler, NULL) == -1) {
+        perror("sigaction");
+        unlink(msg.fifo_name);
+        return EXIT_FAILURE;
+    }
+
+    if ((publicfd = open(PUBLIC, O_WRONLY | O_NONBLOCK)) == -1) {
+        if (errno == ENXIO)
+            fprintf(stderr, "%s", startup_msg);
+        else
+            perror(PUBLIC);
+        unlink(msg.fifo_name);
+        return EXIT_FAILURE;
+    }
+
+    if (write(publicfd, &amp;msg, sizeof(msg)) != (ssize_t)sizeof(msg)) {
+        perror("write");
+        close(publicfd);
+        unlink(msg.fifo_name);
+        return EXIT_FAILURE;
+    }
+
+    /* Blocks until the server opens the write end of msg.fifo_name */
+    if ((privatefd = open(msg.fifo_name, O_RDONLY)) == -1) {
+        perror(msg.fifo_name);
+        close(publicfd);
+        unlink(msg.fifo_name);
+        return EXIT_FAILURE;
+    }
+
+    while ((bytes_read = read(privatefd, buf, sizeof(buf))) &gt; 0)
+        write(STDOUT_FILENO, buf, (size_t)bytes_read);
+
+    close(privatefd);
+    close(publicfd);
+    unlink(msg.fifo_name);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Look closely at the synchronization dance in the final lines: after writing <code>msg</code>, the client calls blocking <code>open(msg.fifo_name, O_RDONLY)</code>, which waits until the server opens the write end of that private FIFO. The client then drains bytes in a <code>while (read(...) &gt; 0)</code> loop until the server closes its write descriptor and triggers EOF, after which the client closes both descriptors and removes its temporary FIFO with <code>unlink()</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.5</span>
+        <h3>Reading Expressions from <code>stdin</code> When No Argument Is Given (Chapter Ex 2)</h3>
+        <p>
+          Modify <code>spl_calc_client.c</code> so that when invoked with no command-line expression (<code>argc == 1</code>), it reads the expression from standard input instead of printing a usage error and exiting.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            When <code>argc &lt; 2</code>, read up to <code>TEXTLEN - 1</code> bytes from <code>stdin</code> using <code>fgets(msg.text, TEXTLEN, stdin)</code> (or loop <code>read(STDIN_FILENO, ...)</code> up to <code>TEXTLEN - 1</code> if multi-line <code>bc</code> scripts are allowed). Check whether the input hit EOF immediately or overflowed <code>TEXTLEN - 1</code> bytes (e.g., if no newline was seen and <code>!feof(stdin)</code>), fail cleanly with an error before creating the private FIFO, and ensure <code>msg.text</code> is null-terminated before opening <code>PUBLIC</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.6</span>
+        <h3>Adding <code>-l</code> (Math Library) &amp; <code>-s</code> (Scale) Client Options (Chapter Ex 3 &amp; 4)</h3>
+        <p>
+          Extend <code>spl_calc.h</code> and <code>spl_calc_client.c</code> to parse <code>-l</code> (request <code>bc -l</code> math library support) and <code>-s &lt;value&gt;</code> (set decimal <code>scale</code> digits) via <code>getopt()</code>, embedding those fields cleanly inside <code>struct message</code> while keeping total struct size &le; <code>PIPE_BUF</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Add <code>int use_mathlib;</code> and <code>int scale;</code> (defaulting <code>scale</code> to <code>-1</code> when <code>-s</code> is omitted) to <code>struct message</code> in <code>spl_calc.h</code>, and adjust <code>TEXTLEN</code> to <code>(PIPE_BUF - FIFOPATHLEN - 2 * sizeof(int))</code>—or even better, add a <code>_Static_assert(sizeof(struct message) &lt;= PIPE_BUF, "atomic write")</code>! In the client, loop <code>getopt(argc, argv, "ls:")</code>, validate <code>scale &gt;= 0</code> via <code>strtol()</code>, and read the positional expression from <code>argv[optind]</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 14b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 14d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

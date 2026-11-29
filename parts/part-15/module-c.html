@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>15c: Passing Data, Identifying Threads &amp; Detaching — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Passing structured per-thread arguments via void *, partitioning arrays evenly across N threads, identifying threads with pthread_self() and pthread_equal(), and preventing zombie threads with PTHREAD_CREATE_DETACHED and pthread_detach()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-15-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 15 &middot; 15c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 15 &middot; Module 15c</p>
+        <h1>Passing Data, Identifying Threads &amp; Detaching</h1>
+        <p>
+          Scaling to many worker threads: packing per-thread structs without globals, partitioning shared arrays cleanly, comparing opaque <code>pthread_t</code> handles, and reaping automatically via detached threads.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 15 modules">
+          <a href="module-a.html" data-module-id="part-15-a">15a</a>
+          <a href="module-b.html" data-module-id="part-15-b">15b</a>
+          <a href="module-c.html" class="active" data-module-id="part-15-c">15c</a>
+          <a href="module-d.html" data-module-id="part-15-d">15d</a>
+          <a href="module-e.html" data-module-id="part-15-e">15e</a>
+          <a href="module-f.html" data-module-id="part-15-f">15f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Because a thread start function takes only a single <code>void *</code> parameter, packing each worker's inputs and output slot into its own <code>struct</code> element is like handing each worker an individual work order with a private inbox—no shared counters to fight over, and no race conditions when reading results back after <code>pthread_join()</code>.
+        </p>
+      </div>
+
+      <h2>1. Passing Structured Data &amp; Partitioning Work (Listing 15-2)</h2>
+      <p>
+        Relying on file-scoped global counters invites data races the moment two threads increment or store without locks. A far cleaner pattern gives each thread its own <code>task_data</code> struct inside an array <code>thread_data[nthreads]</code>, passing <code>&amp;thread_data[t]</code> as the single <code>void *arg</code>. Each worker reads its slice and writes its partial sum into its own <code>result</code> field:
+      </p>
+
+      <pre><code>/* Partitioning a shared array across nthreads workers (adapted from Listing 15-2) */
+typedef struct {
+    pthread_t tid;    /* Assigned thread ID */
+    int       id;     /* Logical 0..nthreads-1 worker index */
+    size_t    first;  /* Inclusive start index */
+    size_t    last;   /* Inclusive end index */
+    int      *array;  /* Shared input array */
+    long      result; /* Private output slot */
+} task_data;
+
+static void *add_array(void *arg)
+{
+    task_data *td = (task_data *)arg;
+    long sum = 0;
+    for (size_t i = td-&gt;first; i &lt;= td-&gt;last; i++)
+        sum += td-&gt;array[i];
+    td-&gt;result = sum;
+    return NULL;
+}
+
+/* Inside main(), assuming nthreads &lt;= array_size: */
+for (int t = 0; t &lt; nthreads; t++) {
+    thread_data[t].first  = ((size_t)t * array_size) / (size_t)nthreads;
+    thread_data[t].last   = ((((size_t)t + 1) * array_size) / (size_t)nthreads) - 1;
+    thread_data[t].id     = t;
+    thread_data[t].array  = array;
+    thread_data[t].result = 0;
+    int rc = pthread_create(&amp;thread_data[t].tid, NULL, add_array, &amp;thread_data[t]);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+        exit(EXIT_FAILURE);
+    }
+}</code></pre>
+
+      <p>
+        Why never pass <code>(void *)&amp;t</code> (the loop counter's address) directly to <code>pthread_create()</code>? Because the parent loop keeps incrementing <code>t</code> concurrently, so by the time a newly scheduled thread dereferences <code>*(int *)arg</code>, <code>t</code> has already changed! Giving every thread a distinct element <code>&amp;thread_data[t]</code> eliminates that classic bug completely.
+      </p>
+
+      <h2>2. Identifying &amp; Comparing Threads</h2>
+      <pre><code>pthread_t pthread_self(void);
+int pthread_equal(pthread_t t1, pthread_t t2);</code></pre>
+
+      <p>
+        A running thread discovers its own ID with <code>pthread_self()</code> (which never fails). Because POSIX allows <code>pthread_t</code> to be a struct rather than an integer on some platforms, never compare two thread IDs with <code>t1 == t2</code>—always call <code>pthread_equal(t1, t2)</code>, which returns nonzero when equal and <code>0</code> otherwise.
+      </p>
+
+      <h2>3. Detaching Threads to Prevent Zombie Leaks (Listing 15-3)</h2>
+      <p>
+        By default, newly created threads are <strong>joinable</strong>: the kernel retains their exit status and descriptor table slot until another thread calls <code>pthread_join()</code>. Fire-and-forget tasks—such as logging workers or per-client server handlers whose exit status nobody needs—should be <strong>detached</strong> so the system reclaims all resources automatically the instant they terminate.
+      </p>
+      <p>
+        You can detach a thread in two ways:
+      </p>
+      <ul>
+        <li><strong>At creation time via attributes:</strong> Initialize a <code>pthread_attr_t</code> once with <code>pthread_attr_init(&amp;attr)</code>, call <code>pthread_attr_setdetachstate(&amp;attr, PTHREAD_CREATE_DETACHED)</code>, pass <code>&amp;attr</code> to <code>pthread_create()</code>, and clean up the attribute object with <code>pthread_attr_destroy(&amp;attr)</code>.</li>
+        <li><strong>After creation:</strong> Call <code>pthread_detach(tid)</code> from the creator or <code>pthread_detach(pthread_self())</code> inside the worker itself. Detaching is irreversible and must never be called twice on the same thread.</li>
+      </ul>
+
+      <pre><code>/* pthread_detach_demo.c (adapted from Listing 15-3) */
+#include &lt;pthread.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;unistd.h&gt;
+
+static void *thread_routine(void *arg)
+{
+    const char *s = (const char *)arg;
+    size_t len = strlen(s);
+
+    printf("Child is running...\n");
+    for (size_t i = 0; i &lt; len; i++) {
+        usleep(100000);
+        write(STDOUT_FILENO, s + i, 1);
+    }
+    printf("\nChild is exiting.\n");
+    return NULL;
+}
+
+int main(void)
+{
+    const char *buf = "abcdefghijklmnopqrstuvwxyz";
+    pthread_t thread;
+    pthread_attr_t attr;
+
+    pthread_attr_init(&amp;attr);
+    pthread_attr_setdetachstate(&amp;attr, PTHREAD_CREATE_DETACHED);
+
+    /* Pass &amp;attr (not NULL) so the new thread actually starts detached! */
+    int rc = pthread_create(&amp;thread, &amp;attr, thread_routine, (void *)buf);
+    pthread_attr_destroy(&amp;attr);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+        return EXIT_FAILURE;
+    }
+
+    printf("Main is now exiting.\n");
+    pthread_exit(NULL);
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Watch out for a subtle bug in the printed Listing 15-3: it initialized <code>attr</code> with <code>PTHREAD_CREATE_DETACHED</code> but accidentally passed <code>NULL</code> instead of <code>&amp;attr</code> to <code>pthread_create()</code>! Always verify <code>&amp;attr</code> is passed in argument 2, and remember never to call <code>pthread_attr_init()</code> twice on the same object without destroying it first.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.5</span>
+        <h3>Proving Balanced Partitioning Across <code>p</code> Threads (Chapter Ex 1)</h3>
+        <p>
+          Prove mathematically that the partitioning formula <code>first(t) = floor(t * N / p)</code> and <code>last(t) = floor((t + 1) * N / p) - 1</code> for <code>t = 0, ..., p - 1</code> covers every index <code>0 .. N - 1</code> without gaps or overlaps, ensures all thread counts differ by at most 1, and gives the final thread <code>t = p - 1</code> exactly <code>ceil(N / p)</code> elements.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Write <code>N = q * p + r</code> with <code>0 &lt;= r &lt; p</code>. For thread <code>t</code>, the number of elements is <code>count(t) = floor((t + 1) * N / p) - floor(t * N / p) = q + floor((t + 1) * r / p) - floor(t * r / p)</code>. Since <code>0 &lt;= r &lt; p</code>, incrementing <code>t</code> by 1 increases the numerator <code>t * r</code> by less than <code>p</code>, so the floor jumps by either <code>0</code> or <code>1</code>—proving every thread gets either <code>q</code> or <code>q + 1</code> elements! Specifically, for the last thread <code>t = p - 1</code>: if <code>r == 0</code>, <code>count = q = ceil(N/p)</code>; if <code>r &gt; 0</code>, <code>floor(p * r / p) - floor((p - 1) * r / p) = r - (r - 1) = 1</code>, giving <code>q + 1 = ceil(N/p)</code>!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.6</span>
+        <h3>Parallel Unordered Search Across CPU Cores (<code>search.c</code>, Chapter Ex 5)</h3>
+        <p>
+          Write <code>search.c &lt;file&gt; &lt;target&gt;</code> that loads unique integers from a text file into a dynamically growing array, queries the online CPU count via <code>sysconf(_SC_NPROCESSORS_ONLN)</code> (or <code>get_nprocs()</code>), partitions the array across that many threads using Listing 15-2, and prints the 1-based position if found (or <code>0</code> if absent), stopping peer threads promptly once found.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            To stop peer threads safely without data races under modern C11, declare <code>static _Atomic size_t found_pos = 0;</code> (from <code>&lt;stdatomic.h&gt;</code>) or protect a shared flag with a small mutex. Each worker loops from <code>first</code> to <code>last</code>: every iteration (or every 64 elements) it checks <code>atomic_load_explicit(&amp;found_pos, memory_order_relaxed) != 0</code> and breaks early if another thread already succeeded. When a match at index <code>i</code> occurs, store <code>i + 1</code> into <code>found_pos</code> and exit. After joining all threads, print <code>found_pos</code>!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 15b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 15d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

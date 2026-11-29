@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>18c: The termios API, Bitmasks, toggle_echo.c &amp; fakelogin.c — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Programmatic terminal control via struct termios, c_iflag/c_oflag/c_lflag bitmasks, c_cc[] special characters, tcgetattr() and tcsetattr() (TCSANOW, TCSADRAIN, TCSAFLUSH), toggle_echo.c, and fakelogin.c using /dev/tty and tcflush()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-18-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 18 &middot; 18c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 18 &middot; Module 18c</p>
+        <h1>The <code>termios</code> API, Bitmasks, <code>toggle_echo.c</code> &amp; <code>fakelogin.c</code></h1>
+        <p>
+          Translating <code>stty</code> settings into C code with <code>struct termios</code>, applying safe read-modify-write updates via <code>tcgetattr()</code>/<code>tcsetattr()</code>, and reading hidden passwords securely from <code>/dev/tty</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 18 modules">
+          <a href="module-a.html" data-module-id="part-18-a">18a</a>
+          <a href="module-b.html" data-module-id="part-18-b">18b</a>
+          <a href="module-c.html" class="active" data-module-id="part-18-c">18c</a>
+          <a href="module-d.html" data-module-id="part-18-d">18d</a>
+          <a href="module-e.html" data-module-id="part-18-e">18e</a>
+          <a href="module-f.html" data-module-id="part-18-f">18f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Modifying a terminal in C follows the exact same discipline as modifying file flags with <code>fcntl()</code>: never construct a <code>struct termios</code> from scratch! Always snapshot the live state with <code>tcgetattr()</code>, flip only the specific bits you care about, apply them with <code>tcsetattr()</code>, and restore the saved snapshot before exiting so the user's shell isn't left broken.
+        </p>
+      </div>
+
+      <h2>1. Inside <code>struct termios</code> &amp; Its Flagsets</h2>
+      <p>
+        Including <code>&lt;termios.h&gt;</code> exposes the POSIX <code>struct termios</code> interface (all functions share the <code>termios(3)</code> manual page):
+      </p>
+
+      <pre><code>#include &lt;termios.h&gt;
+
+struct termios {
+    tcflag_t c_iflag;      /* Input mode flags (unsigned int) */
+    tcflag_t c_oflag;      /* Output mode flags */
+    tcflag_t c_cflag;      /* Control mode flags */
+    tcflag_t c_lflag;      /* Local mode flags */
+    cc_t     c_line;       /* Line discipline (Linux extension) */
+    cc_t     c_cc[NCCS];   /* Special control characters (NCCS = 32 on Linux) */
+    speed_t  c_ispeed;     /* Input baud speed (Linux extension) */
+    speed_t  c_ospeed;     /* Output baud speed (Linux extension) */
+};</code></pre>
+
+      <p>
+        Each <code>tcflag_t</code> field packs single-bit switches alongside occasional multibit fields (such as <code>CRDLY</code> and <code>TABDLY</code> in <code>c_oflag</code> or <code>CSIZE</code> in <code>c_cflag</code>). Meanwhile, <code>c_cc[]</code> holds special byte values indexed by <code>V*</code> constants:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Member</th>
+            <th>Key Bitmasks / Subscripts</th>
+            <th>Behavior Controlled</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>c_iflag</code></td>
+            <td><code>ICRNL</code>, <code>INLCR</code>, <code>IGNCR</code>, <code>IGNBRK</code>, <code>BRKINT</code>, <code>ISTRIP</code>, <code>IXON</code>, <code>IXOFF</code>, <code>IXANY</code>, <code>IUTF8</code></td>
+            <td>CR/NL translation, break handling, XON/XOFF flow control, UTF-8 erase</td>
+          </tr>
+          <tr>
+            <td><code>c_oflag</code></td>
+            <td><code>OPOST</code>, <code>ONLCR</code>, <code>OCRNL</code>, <code>ONOCR</code>, <code>NLDLY</code>, <code>CRDLY</code>, <code>TABDLY</code>, <code>BSDLY</code>, <code>VTDLY</code>, <code>FFDLY</code></td>
+            <td>Output postprocessing, <code>\n</code>&rarr;<code>\r\n</code> expansion, legacy delay masks</td>
+          </tr>
+          <tr>
+            <td><code>c_lflag</code></td>
+            <td><code>ISIG</code>, <code>ICANON</code>, <code>ECHO</code>, <code>ECHOE</code>, <code>ECHOK</code>, <code>ECHONL</code>, <code>ECHOCTL</code>, <code>NOFLSH</code>, <code>TOSTOP</code>, <code>IEXTEN</code></td>
+            <td>Signals, canonical line buffering, echo modes, background write <code>SIGTTOU</code></td>
+          </tr>
+          <tr>
+            <td><code>c_cc[]</code></td>
+            <td><code>VINTR</code>, <code>VQUIT</code>, <code>VERASE</code>, <code>VKILL</code>, <code>VEOF</code>, <code>VEOL</code>, <code>VLNEXT</code>, <code>VSUSP</code>, <code>VWERASE</code>, <code>VMIN</code>, <code>VTIME</code></td>
+            <td>Control characters (<code>unsigned char</code>, <code>0</code>–<code>255</code>); note <code>VMIN</code>/<code>VTIME</code> may alias <code>VEOF</code>/<code>VEOL</code> since they apply to opposite modes</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>2. Reading &amp; Applying Attributes Safely</h2>
+      <pre><code>#include &lt;termios.h&gt;
+#include &lt;unistd.h&gt;
+
+int tcgetattr(int fd, struct termios *termios_p);
+int tcsetattr(int fd, int optional_actions, const struct termios *termios_p);</code></pre>
+
+      <p>
+        Both functions fail with <code>ENOTTY</code> if <code>fd</code> does not refer to a terminal—always verify with <code>isatty(fd)</code> or open <code>/dev/tty</code> directly. The <code>optional_actions</code> argument to <code>tcsetattr()</code> controls timing:
+      </p>
+      <ul>
+        <li><strong><code>TCSANOW</code>:</strong> Apply changes immediately (fine for input/echo tweaks, risky if pending output relies on old output flags).</li>
+        <li><strong><code>TCSADRAIN</code>:</strong> Wait until all queued output has been transmitted before applying (preferred when changing output flags).</li>
+        <li><strong><code>TCSAFLUSH</code>:</strong> Drain queued output <em>and</em> discard any unread input still sitting in the input queue—the safest choice when restoring a terminal after reading passwords or raw keystrokes!</li>
+      </ul>
+      <p>
+        Modify single-bit switches with <code>flag |= MASK;</code> or <code>flag &amp;= ~MASK;</code>, multibit fields with <code>flag = (flag &amp; ~MDELAY) | NEWVAL;</code>, and <code>c_cc[]</code> slots via direct assignment (e.g., <code>tt.c_cc[VERASE] = 'x';</code> or <code>tt.c_cc[VMIN] = 4;</code>).
+      </p>
+
+      <h2>3. Toggling Echo &amp; Password Entry (<code>toggle_echo.c</code> &amp; <code>fakelogin.c</code>)</h2>
+      <p>
+        Listing 18-1 (<code>toggle_echo.c</code>) checks <code>isatty(STDIN_FILENO)</code> and flips <code>ECHO</code> in <code>c_lflag</code>:
+      </p>
+
+      <pre><code>/* toggle_echo.c (adapted from Listing 18-1) */
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;termios.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void)
+{
+    struct termios tty_attributes;
+
+    if (!isatty(STDIN_FILENO)) {
+        fprintf(stderr, "Do not redirect standard input to this program.\n");
+        return EXIT_FAILURE;
+    }
+    if (tcgetattr(STDIN_FILENO, &amp;tty_attributes) == -1) {
+        perror("tcgetattr");
+        return EXIT_FAILURE;
+    }
+    tty_attributes.c_lflag ^= ECHO; /* Flip ECHO bit */
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &amp;tty_attributes) == -1) {
+        perror("tcsetattr");
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Real authentication tools like <code>login</code> or <code>sudo</code> must work even if standard input/output is redirected, disable <code>ECHO</code> only while reading the password, and discard any excess characters past the buffer limit so leftover password characters never spill into the next prompt or shell! Listing 18-2 (<code>fakelogin.c</code>) achieves all three by opening <code>/dev/tty</code> and calling <code>tcflush(ttyfd, TCIFLUSH)</code>:
+      </p>
+
+      <pre><code>/* fakelogin.c (adapted from Listing 18-2) */
+#include &lt;fcntl.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;termios.h&gt;
+#include &lt;unistd.h&gt;
+
+static void read_trimmed(int ttyfd, char *buf, size_t max_chars)
+{
+    ssize_t n = read(ttyfd, buf, max_chars);
+    if (n &lt;= 0) {
+        buf[0] = '\0';
+        return;
+    }
+    if (buf[n - 1] == '\n')
+        buf[n - 1] = '\0';
+    else
+        buf[n] = '\0';
+    tcflush(ttyfd, TCIFLUSH); /* Drop excess input beyond max_chars */
+}
+
+int main(void)
+{
+    struct termios orig, noecho;
+    char username[33], passwd[33];
+    const char loginstr[]  = "login: ";
+    const char passwdstr[] = "password: ";
+
+    int ttyfd = open("/dev/tty", O_RDWR);
+    if (ttyfd == -1) {
+        perror("open /dev/tty");
+        return EXIT_FAILURE;
+    }
+
+    write(ttyfd, loginstr, sizeof(loginstr) - 1);
+    read_trimmed(ttyfd, username, 32);
+
+    if (tcgetattr(ttyfd, &amp;orig) == -1) {
+        perror("tcgetattr");
+        close(ttyfd);
+        return EXIT_FAILURE;
+    }
+    noecho = orig;
+    noecho.c_lflag &amp;= ~ECHO;
+    if (tcsetattr(ttyfd, TCSANOW, &amp;noecho) == -1) {
+        perror("tcsetattr");
+        close(ttyfd);
+        return EXIT_FAILURE;
+    }
+
+    write(ttyfd, passwdstr, sizeof(passwdstr) - 1);
+    read_trimmed(ttyfd, passwd, 32);
+
+    tcsetattr(ttyfd, TCSAFLUSH, &amp;orig); /* Restore original state safely */
+    printf("\nUser %s entered %s as a password.\n", username, passwd);
+    close(ttyfd);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Look at why saving <code>orig</code> separately (instead of blindly doing <code>tt.c_lflag |= ECHO</code> on exit) is safer: if the user already had <code>-echo</code> enabled before launching your program, restoring <code>orig</code> preserves their exact original settings—and pairing it with a <code>SIGINT</code>/<code>SIGTERM</code> cleanup handler prevents leaving echo disabled if the user presses <code>Ctrl-C</code> at the password prompt!
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.5</span>
+        <h3>Implementing <code>istty()</code> Without <code>isatty()</code> (Chapter Ex 1)</h3>
+        <p>
+          Write <code>int istty(int fd)</code> returning <code>1</code> if <code>fd</code> refers to a terminal and <code>0</code> otherwise, without calling <code>isatty()</code>. Test it on standard input, a piped command (<code>echo hi | ./test_istty</code>), a regular file, and an invalid descriptor (<code>-1</code>).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Declare <code>struct termios tt;</code> and return <code>(tcgetattr(fd, &amp;tt) == 0) ? 1 : 0;</code> (optionally saving/restoring <code>errno</code> if mimicking glibc's <code>isatty()</code>, which checks <code>tcgetattr() == 0</code> under the hood). On pipes, regular files, and closed FDs, <code>tcgetattr()</code> returns <code>-1</code> with <code>errno == ENOTTY</code> or <code>EBADF</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.6</span>
+        <h3>Guess-the-Interrupt-Key Game via <code>VINTR</code> (Chapter Ex 3)</h3>
+        <p>
+          Write a program that saves the original <code>termios</code> state, replaces <code>c_cc[VINTR]</code> with a randomly chosen lowercase letter (<code>'a'</code>..<code>'z'</code>), installs a <code>SIGINT</code> handler (or lets <code>SIGINT</code> terminate after printing score via a flag or <code>atexit</code>/cleanup), and counts how many wrong guesses the user enters before pressing the secret key to trigger <code>SIGINT</code>! Restore the terminal cleanly before exiting.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Save <code>orig</code> with <code>tcgetattr(STDIN_FILENO, &amp;orig)</code>. Pick <code>char secret = 'a' + (rand() % 26);</code>, copy to <code>mod</code>, set <code>mod.c_cc[VINTR] = (cc_t)secret;</code>, and apply with <code>tcsetattr(STDIN_FILENO, TCSANOW, &amp;mod)</code>. Install a <code>SIGINT</code> handler setting <code>volatile sig_atomic_t caught = 1;</code> (without <code>SA_RESTART</code> so <code>read()</code> returns <code>EINTR</code> immediately!). Loop reading lines and incrementing <code>guesses</code> until <code>caught</code> becomes 1, then restore <code>orig</code> via <code>tcsetattr(STDIN_FILENO, TCSAFLUSH, &amp;orig)</code> and print <code>guesses</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.7</span>
+        <h3>Implementing <code>ttyname()</code> via <code>/proc</code> &amp; <code>/dev</code> (Chapter Ex 4)</h3>
+        <p>
+          Implement a simplified <code>char *my_ttyname(int fd, char *buf, size_t sz)</code>: first verify <code>isatty(fd)</code>, then try <code>readlink()</code> on <code>/proc/self/fd/&lt;fd&gt;</code>; if that fails, <code>fstat(fd, &amp;target_st)</code> and scan <code>/dev</code> (plus <code>/dev/pts</code>) recursively or sequentially for a character device matching <code>target_st.st_rdev</code> and <code>st_ino</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Notice <code>/proc/self/fd/&lt;fd&gt;</code> is a symlink directly maintained by the Linux kernel (e.g., resolving to <code>/dev/pts/3</code>). As a fallback for systems without <code>/proc</code>, check <code>S_ISCHR(st.st_mode)</code> on <code>fstat()</code>, open <code>/dev/pts</code> and <code>/dev</code> with <code>opendir()</code>/<code>readdir()</code>, call <code>lstat()</code> on each candidate path, and match <code>S_ISCHR(ent.st_mode) &amp;&amp; ent.st_rdev == target_st.st_rdev</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 18b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 18d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

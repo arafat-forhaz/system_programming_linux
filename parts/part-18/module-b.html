@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>18b: Inspecting &amp; Experimenting with Terminal Settings (stty) — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Reading and changing terminal driver attributes from the shell with stty -a, symbolic delays vs. boolean switches vs. special characters, terminal recovery with reset and stty sane, and icrnl/onlcr experiments with od -a."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-18-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 18 &middot; 18b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 18 &middot; Module 18b</p>
+        <h1>Inspecting &amp; Experimenting with Terminal Settings (<code>stty</code>)</h1>
+        <p>
+          Decoding every section of <code>stty -a</code>, understanding special editing and job-control keys, recovering a garbled terminal, and testing how <code>icrnl</code> and <code>onlcr</code> transform carriage returns and newlines.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 18 modules">
+          <a href="module-a.html" data-module-id="part-18-a">18a</a>
+          <a href="module-b.html" class="active" data-module-id="part-18-b">18b</a>
+          <a href="module-c.html" data-module-id="part-18-c">18c</a>
+          <a href="module-d.html" data-module-id="part-18-d">18d</a>
+          <a href="module-e.html" data-module-id="part-18-e">18e</a>
+          <a href="module-f.html" data-module-id="part-18-f">18f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Think of <code>stty</code> as the control panel mounted directly onto the kernel's line discipline. Every flag in <code>stty -a</code> is a live switch or binding sitting inside the kernel: flip <code>-echo</code> and typed passwords vanish, flip <code>-icrnl</code> and pressing <code>ENTER</code> stops ending lines, and flip <code>-onlcr</code> and every newline drops straight down without returning to column 1.
+        </p>
+      </div>
+
+      <h2>1. Decoding <code>stty -a</code> Output</h2>
+      <p>
+        Searching section 1 man pages with <code>apropos -s1 terminal | grep -E 'setting|propert|attribute'</code> surfaces <code>stty(1)</code>, which both displays and modifies terminal driver settings. Running <code>stty -a</code> prints every setting in one of three syntactic forms:
+      </p>
+      <ul>
+        <li><strong><code>symbolic-value</code>:</strong> Multibit constants such as <code>cs8</code> (8-bit characters) or delay timers (<code>nl0</code>, <code>cr0</code>, <code>tab0</code>—legacy mechanical delays ignored by Linux 6.x).</li>
+        <li><strong><code>switch</code> or <code>-switch</code>:</strong> Boolean flags (absent hyphen = on, leading <code>-</code> = off). Toggle via <code>stty -echo</code> and <code>stty echo</code>.</li>
+        <li><strong><code>variable = value</code> (or <code>variable value</code>):</strong> Non-Boolean attributes like <code>rows 24; columns 79; line = 0;</code> (line discipline <code>0</code> = TTY, <code>2</code> = PPP), <code>min = 1; time = 0;</code>, and special character bindings such as <code>intr = ^C</code> and <code>erase = ^?</code>.</li>
+      </ul>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Two lifesavers before experimenting with <code>stty</code>: (1) If you scramble your terminal (for instance disabling <code>echo</code> or <code>icrnl</code>), type <code>stty sane</code>—or if even <code>ENTER</code> is broken, type <code>&lt;Ctrl-J&gt;reset&lt;Ctrl-J&gt;</code> slowly, because <code>Ctrl-J</code> sends a raw linefeed (<code>\n</code>) directly. (2) Modern shells like <code>bash</code> manage their own readline terminal mode at the prompt; launch <code>bash --no-editing</code> when testing raw <code>stty</code> behavior!
+        </p>
+      </div>
+
+      <h2>2. Categories of Terminal Attributes &amp; Special Characters</h2>
+      <p>
+        All settings reported by <code>stty -a</code> fall into seven functional groups (notice input switches start with <code>i</code> and output switches start with <code>o</code>):
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Examples in <code>stty -a</code></th>
+            <th>What It Governs</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Special characters</strong></td>
+            <td><code>intr=^C</code>, <code>quit=^\</code>, <code>erase=^?</code>, <code>werase=^W</code>, <code>kill=^U</code>, <code>eof=^D</code>, <code>lnext=^V</code>, <code>susp=^Z</code>, <code>stop=^S</code>, <code>start=^Q</code></td>
+            <td>Signal generation, line/word editing, literal quoting (<code>^V^C</code>), job control, XON/XOFF flow control</td>
+          </tr>
+          <tr>
+            <td><strong>Special settings</strong></td>
+            <td><code>rows</code>, <code>columns</code>, <code>speed</code>, <code>min</code>, <code>time</code></td>
+            <td>Window geometry, baud rate, noncanonical <code>read()</code> thresholds</td>
+          </tr>
+          <tr>
+            <td><strong>Input flags</strong></td>
+            <td><code>icrnl</code>, <code>ixon</code>, <code>istrip</code>, <code>igncr</code>, <code>iutf8</code></td>
+            <td>Preprocessing bytes arriving from the keyboard</td>
+          </tr>
+          <tr>
+            <td><strong>Output flags</strong></td>
+            <td><code>opost</code>, <code>onlcr</code>, <code>ocrnl</code>, <code>tab0</code>..<code>tab3</code></td>
+            <td>Postprocessing bytes sent to the screen</td>
+          </tr>
+          <tr>
+            <td><strong>Control flags</strong></td>
+            <td><code>cs8</code>, <code>parenb</code>, <code>cstopb</code>, <code>cread</code></td>
+            <td>Hardware framing, parity, and bit width</td>
+          </tr>
+          <tr>
+            <td><strong>Local flags</strong></td>
+            <td><code>isig</code>, <code>icanon</code>, <code>echo</code>, <code>echoe</code>, <code>echok</code>, <code>tostop</code></td>
+            <td>Internal line discipline behavior (canonical mode, echoing, signals)</td>
+          </tr>
+          <tr>
+            <td><strong>Combination modes</strong></td>
+            <td><code>sane</code>, <code>cooked</code>, <code>raw</code></td>
+            <td>Bundled presets setting multiple categories at once</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        Notice one classic surprise: <code>erase = ^?</code> does <strong>not</strong> mean pressing <code>Ctrl-?</code> erases characters! Rather, <code>^?</code> is ASCII <code>127</code> (<code>DEL</code>), the byte emitted by your keyboard's Backspace key (some systems emit <code>^H</code>, ASCII <code>8</code>). You can test changing it live with <code>stty erase X</code>—typing <code>helloX</code> erases <code>o</code>, while Backspace echoes <code>^?</code>—before restoring <code>stty erase ^?</code>.
+      </p>
+
+      <h2>3. Experimenting with <code>icrnl</code> and <code>onlcr</code></h2>
+      <p>
+        Two switches explain why terminal line endings behave so differently from raw disk files:
+      </p>
+      <ul>
+        <li><strong><code>icrnl</code> (Input CR &rarr; NL):</strong> Pressing <code>ENTER</code> sends ASCII <code>13</code> (<code>\r</code>, displayed as <code>^M</code>), not <code>\n</code> (ASCII <code>10</code>, <code>Ctrl-J</code>). With <code>icrnl</code> active, the line discipline translates <code>\r</code> into <code>\n</code> so canonical <code>read()</code> returns a clean newline-terminated line.</li>
+        <li><strong><code>onlcr</code> (Output NL &rarr; CR-NL):</strong> Printing <code>"Hello\n"</code> emits only <code>\n</code>, which moves the cursor down one row without resetting column position. With <code>onlcr</code> active, the line discipline expands every outgoing <code>\n</code> into <code>\r\n</code>.</li>
+      </ul>
+
+      <pre><code>$ stty -icrnl
+$ ./upcopychars2 &gt; out2
+abcde^Mfgh^Mij^J
+z^M^D
+$ od -a out2
+0000000   A   B   C   D   E  cr   F   G   H  cr   I   J  nl   Z  cr
+$ cat out2
+IJHDE</code></pre>
+
+      <p>
+        Why did <code>cat out2</code> print <code>IJHDE</code>? Because with <code>-icrnl</code>, <code>ENTER</code> stored literal carriage returns (<code>cr</code>) into <code>out2</code>, forcing <code>FGH</code> to overwrite <code>ABC</code> (<code>FGHDE</code>), <code>IJ</code> to overwrite <code>FG</code> (<code>IJHDE</code>), and the final <code>cr</code> after <code>Z</code> to let the shell prompt overwrite <code>Z</code>! Meanwhile, disabling output translation with <code>stty -onlcr</code> leaves <code>cat out1</code> cascading down the screen in a diagonal staircase:
+      </p>
+
+      <pre><code>$ stty -onlcr
+$ cat out1
+ABCDE
+     FGH
+        IJ
+          Z
+           $</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.3</span>
+        <h3>Exploring Literal Quoting with <code>lnext</code></h3>
+        <p>
+          Under <code>bash --no-editing</code>, run <code>./upcopychars2 &gt; lit.out</code>, type <code>abc</code>, then press <code>Ctrl-V</code> followed by <code>Ctrl-C</code>, then <code>ENTER</code> and <code>Ctrl-D</code>. Inspect <code>lit.out</code> with <code>od -a lit.out</code> and explain why <code>upcopychars2</code> was not killed by <code>SIGINT</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>Ctrl-V</code> is the default <code>lnext</code> ("literal next") special character (active when <code>iexten</code> is enabled). It tells the line discipline not to interpret the very next character as a control/signal command, placing literal ASCII <code>3</code> (<code>etx</code>, displayed as <code>^C</code>) straight into the input queue instead of generating <code>SIGINT</code>!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.4</span>
+        <h3>Comparing <code>echoctl</code> and <code>-echo</code></h3>
+        <p>
+          Test <code>stty -echoctl</code> while running <code>./upcopychars2</code> and entering <code>Ctrl-V</code> + <code>Ctrl-G</code> (bell) or <code>Ctrl-V</code> + <code>Ctrl-C</code>, then re-enable <code>stty echoctl</code>. What changes visually on screen, and what happens to the bytes delivered to the program?
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            With <code>echoctl</code> enabled (the default), control characters other than tab, newline, <code>START</code>, and <code>STOP</code> echo visibly as two characters (<code>^G</code>, <code>^C</code>). With <code>-echoctl</code>, the raw control byte itself echoes back (sounding the terminal bell for <code>^G</code> without printing <code>^G</code>), while the actual bytes delivered to <code>read()</code> remain completely unchanged!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 18a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 18c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

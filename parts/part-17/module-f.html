@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>17f: Multiplexed I/O with select() &amp; Building select_demo.c — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Monitoring multiple descriptors simultaneously with select(), comparing select/pselect/poll/epoll, fd_set management and Select Law, PIPE_BUF write readiness, building select_demo.c, and the self-pipe trick."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-17-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 17 &middot; 17f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 17 &middot; Module 17f</p>
+        <h1>Multiplexed I/O with <code>select()</code> &amp; Building <code>select_demo.c</code></h1>
+        <p>
+          Asking the kernel to watch many pipes and terminals in a single syscall: mastering <code>fd_set</code> bitmasks, Linux <code>PIPE_BUF</code> write semantics, building <code>select_demo.c</code>, and unifying signals with the self-pipe trick.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 17 modules">
+          <a href="module-a.html" data-module-id="part-17-a">17a</a>
+          <a href="module-b.html" data-module-id="part-17-b">17b</a>
+          <a href="module-c.html" data-module-id="part-17-c">17c</a>
+          <a href="module-d.html" data-module-id="part-17-d">17d</a>
+          <a href="module-e.html" data-module-id="part-17-e">17e</a>
+          <a href="module-f.html" class="active" data-module-id="part-17-f">17f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Polling six pipes in sequence wastes CPU, while wiring up six separate asynchronous signal handlers invites race conditions. <strong>I/O multiplexing</strong> hands a single checklist of file descriptors to the kernel and says: "Put me to sleep until <em>any</em> one of these is ready for reading or writing, then circle the ones that are ready."
+        </p>
+      </div>
+
+      <h2>1. Comparing Multiplexing Facilities</h2>
+      <p>
+        Linux exposes four kernel mechanisms for monitoring multiple descriptors at once (<code>apropos multiplex</code>):
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Facility</th>
+            <th>Standard</th>
+            <th>Trigger Mode</th>
+            <th>Scaling &amp; Key Limitation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>select()</code></td>
+            <td>POSIX.1-2001 (4.2BSD)</td>
+            <td>Level-triggered</td>
+            <td><code>O(maxfd)</code> scan; capped at <code>FD_SETSIZE</code> (1024); modifies sets in place</td>
+          </tr>
+          <tr>
+            <td><code>pselect()</code></td>
+            <td>POSIX.1-2001</td>
+            <td>Level-triggered</td>
+            <td>Same as <code>select()</code>, plus atomic signal mask swap (<code>sigmask</code>)</td>
+          </tr>
+          <tr>
+            <td><code>poll()</code></td>
+            <td>POSIX.1-2001</td>
+            <td>Level-triggered</td>
+            <td><code>O(n)</code> over <code>struct pollfd</code> array; no <code>FD_SETSIZE</code> cap; fast on sparse high FDs</td>
+          </tr>
+          <tr>
+            <td><code>epoll()</code></td>
+            <td>Linux 2.6+ only</td>
+            <td>Level or edge</td>
+            <td><code>O(ready)</code> event queue; fastest at C10K scale, non-portable</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>2. Mastering the <code>select()</code> System Call</h2>
+      <pre><code>#include &lt;sys/select.h&gt;
+
+int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
+           struct timeval *timeout);
+
+void FD_ZERO(fd_set *set);
+void FD_SET(int fd, fd_set *set);
+void FD_CLR(int fd, fd_set *set);
+int  FD_ISSET(int fd, fd_set *set);</code></pre>
+
+      <p>
+        Five subtle rules govern safe <code>select()</code> usage (summarized from <code>select(2)</code> and <code>select_tut(2)</code> "Select Law"):
+      </p>
+      <ul>
+        <li><strong><code>nfds</code> must be <code>maxfd + 1</code>:</strong> Because descriptors are zero-based, the kernel scans <code>0</code> through <code>nfds - 1</code>. Passing <code>maxfd</code> alone silently ignores the highest descriptor!</li>
+        <li><strong><code>select()</code> overwrites your sets:</strong> On return, <code>readfds</code> and <code>writefds</code> are cleared except for ready descriptors. Keep master masks (<code>readfds</code>, <code>writefds</code>) and pass fresh copies (<code>readcopy = readfds</code>) before every call.</li>
+        <li><strong>Read readiness includes EOF:</strong> A readable pipe or terminal at end-of-file does not block—<code>select()</code> marks it ready so your subsequent <code>read()</code> sees <code>0</code>.</li>
+        <li><strong>Linux <code>PIPE_BUF</code> write rule:</strong> On Linux, the write end of a pipe is marked writable only when at least <code>PIPE_BUF</code> bytes (4096 bytes) of free space exist, guaranteeing an atomic <code>PIPE_BUF</code>-byte <code>write()</code> will not block.</li>
+        <li><strong><code>timeout</code> modes:</strong> Pass <code>NULL</code> to wait indefinitely (recommended by Select Law whenever feasible), <code>{0, 0}</code> to poll immediately without blocking, or a positive <code>struct timeval</code> to bound waiting. Also, only add descriptors you intend to inspect with <code>FD_ISSET()</code> after <code>select()</code> returns.</li>
+      </ul>
+
+      <h2>3. Multi-Process Server Model: <code>select_demo.c</code> (Listings 17-5 &amp; 17-6)</h2>
+      <p>
+        To exercise both read and write multiplexing simultaneously, <code>select_demo.c</code> forks <strong>6 sender children</strong> (writing timestamped <code>message</code> structs at staggered intervals into 6 pipes), <strong>1 receiver child</strong> (slowly draining 512-byte chunks from a receiver pipe after the parent pre-fills it to capacity with <code>fillpipe()</code>), and watches <code>STDIN_FILENO</code> so pressing <code>q</code> + <code>ENTER</code> terminates all children cleanly (Figure 17-8):
+      </p>
+
+      <pre><code>/* select_demo.c (complete integrated program from Listings 17-5 &amp; 17-6) */
+#define _POSIX_C_SOURCE 200809L
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;limits.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/select.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+#define READ_END   0
+#define WRITE_END  1
+#define RECV_DELAY 4
+#define NSENDERS   6
+
+typedef struct {
+    struct timespec gen_time;
+    char content[32];
+} message;
+
+static void timespec_diff(struct timespec end, struct timespec start,
+                          struct timespec *diff)
+{
+    if (end.tv_nsec &lt; start.tv_nsec) {
+        diff-&gt;tv_sec  = end.tv_sec - start.tv_sec - 1;
+        diff-&gt;tv_nsec = 1000000000L + end.tv_nsec - start.tv_nsec;
+    } else {
+        diff-&gt;tv_sec  = end.tv_sec - start.tv_sec;
+        diff-&gt;tv_nsec = end.tv_nsec - start.tv_nsec;
+    }
+}
+
+static void format_time(struct timespec ts, int elapsed, char *out, size_t sz)
+{
+    if (elapsed) {
+        long h = ts.tv_sec / 3600;
+        long m = (ts.tv_sec % 3600) / 60;
+        long s = ts.tv_sec % 60;
+        snprintf(out, sz, "%02ld:%02ld:%02ld.%09ld", h, m, s, ts.tv_nsec);
+    } else {
+        struct tm tm;
+        localtime_r(&amp;ts.tv_sec, &amp;tm);
+        snprintf(out, sz, "%02d:%02d:%02d.%09ld",
+                 tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec);
+    }
+}
+
+static void fillpipe(int write_fd)
+{
+    char byte = 'x';
+    int flags = fcntl(write_fd, F_GETFL);
+    fcntl(write_fd, F_SETFL, flags | O_NONBLOCK);
+    while (write(write_fd, &amp;byte, 1) == 1) {}
+    fcntl(write_fd, F_SETFL, flags); /* Restore blocking mode */
+}
+
+static void sender(int *pipefd, int delay)
+{
+    message msg;
+    close(pipefd[READ_END]);
+    memset(&amp;msg, 0, sizeof(msg));
+    snprintf(msg.content, sizeof(msg.content), "Hello from process %d.", getpid());
+    for (;;) {
+        sleep((unsigned)delay);
+        clock_gettime(CLOCK_REALTIME, &amp;msg.gen_time);
+        if (write(pipefd[WRITE_END], &amp;msg, sizeof(msg)) &lt;= 0)
+            break;
+    }
+    _exit(EXIT_SUCCESS);
+}
+
+static void receiver(int *pipefd, int delay)
+{
+    const size_t bufsize = PIPE_BUF / 8; /* 512 bytes */
+    char buf[PIPE_BUF / 8];
+    useconds_t base_us = (useconds_t)delay * 100000U;
+    close(pipefd[WRITE_END]);
+    for (;;) {
+        usleep(base_us + (useconds_t)(rand() % 250000));
+        if (read(pipefd[READ_END], buf, bufsize) &lt;= 0)
+            break;
+    }
+    _exit(EXIT_SUCCESS);
+}
+
+static void manager(int sndpipe[NSENDERS][2], const pid_t *senders,
+                    int *recvpipe, pid_t recvpid)
+{
+    fd_set readfds, writefds, readcopy, wrcopy;
+    char fill[PIPE_BUF];
+    char line[512], tr_str[64], gen_str[64], wr_msg[128];
+    message child_msg;
+    struct timespec ts, diff;
+    int maxfd = recvpipe[WRITE_END];
+
+    memset(fill, '0', sizeof(fill));
+    for (int i = 0; i &lt; NSENDERS; i++)
+        close(sndpipe[i][WRITE_END]);
+    close(recvpipe[READ_END]);
+
+    FD_ZERO(&amp;readfds);
+    FD_SET(STDIN_FILENO, &amp;readfds);
+    FD_ZERO(&amp;writefds);
+    FD_SET(recvpipe[WRITE_END], &amp;writefds);
+
+    for (int i = 0; i &lt; NSENDERS; i++) {
+        FD_SET(sndpipe[i][READ_END], &amp;readfds);
+        if (sndpipe[i][READ_END] &gt; maxfd)
+            maxfd = sndpipe[i][READ_END];
+    }
+
+    fillpipe(recvpipe[WRITE_END]);
+    readcopy = readfds;
+    wrcopy   = writefds;
+
+    while (select(maxfd + 1, &amp;readcopy, &amp;wrcopy, NULL, NULL) &gt; 0) {
+        if (FD_ISSET(recvpipe[WRITE_END], &amp;wrcopy)) {
+            ssize_t n = write(recvpipe[WRITE_END], fill, PIPE_BUF);
+            if (n &gt; 0) {
+                int len = snprintf(wr_msg, sizeof(wr_msg),
+                                   "Wrote %zd bytes to receiver pipe.\n\n", n);
+                write(STDOUT_FILENO, wr_msg, (size_t)len);
+            }
+        }
+        if (FD_ISSET(STDIN_FILENO, &amp;readcopy)) {
+            char ch;
+            if (read(STDIN_FILENO, &amp;ch, 1) &gt; 0 &amp;&amp; ch == 'q')
+                break;
+        }
+        for (int i = 0; i &lt; NSENDERS; i++) {
+            if (FD_ISSET(sndpipe[i][READ_END], &amp;readcopy)) {
+                if (read(sndpipe[i][READ_END], &amp;child_msg, sizeof(child_msg))
+                    == (ssize_t)sizeof(child_msg)) {
+                    clock_gettime(CLOCK_REALTIME, &amp;ts);
+                    timespec_diff(ts, child_msg.gen_time, &amp;diff);
+                    format_time(diff, 1, tr_str, sizeof(tr_str));
+                    format_time(child_msg.gen_time, 0, gen_str, sizeof(gen_str));
+                    int len = snprintf(line, sizeof(line),
+                        "Message from sender %d (transit-time = %s):\n"
+                        "  Content = \"%s\" Sent at time %s\n\n",
+                        i, tr_str, child_msg.content, gen_str);
+                    write(STDOUT_FILENO, line, (size_t)len);
+                }
+            }
+        }
+        readcopy = readfds;
+        wrcopy   = writefds;
+    }
+
+    for (int i = 0; i &lt; NSENDERS; i++)
+        kill(senders[i], SIGINT);
+    kill(recvpid, SIGINT);
+    while (waitpid(-1, NULL, 0) &gt; 0) {}
+}
+
+int main(void)
+{
+    int pipefd[NSENDERS][2], recvpipefd[2];
+    pid_t senderpid[NSENDERS], recvpid;
+
+    srand((unsigned)time(NULL));
+    for (int i = 0; i &lt; NSENDERS; i++) {
+        if (pipe(pipefd[i]) == -1) return EXIT_FAILURE;
+        if ((senderpid[i] = fork()) == 0) {
+            srand((unsigned)(time(NULL) ^ getpid()));
+            sender(pipefd[i], (i + 1) * (1 + (rand() % 10)));
+        }
+    }
+    if (pipe(recvpipefd) == -1) return EXIT_FAILURE;
+    if ((recvpid = fork()) == 0)
+        receiver(recvpipefd, RECV_DELAY);
+
+    manager(pipefd, senderpid, recvpipefd, recvpid);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Look at the measured transit times in <code>select_demo.c</code>: roughly <code>0.0001 s</code> (~100 &mu;s) from child <code>write()</code> to parent <code>read()</code>, because <code>select()</code> wakes immediately without polling delays. Also note two subtle cleanup details: (1) parent closes every unused sender write-end and receiver read-end so pipe references stay accurate, and (2) using blocking <code>waitpid(-1, NULL, 0)</code> after sending <code>SIGINT</code> guarantees every child is reaped before <code>manager()</code> exits (<code>WNOHANG</code> alone could leave orphans if children haven't exited yet).
+        </p>
+      </div>
+
+      <h2>4. The Self-Pipe Trick &amp; Sub-Second Sleeps</h2>
+      <p>
+        Two classic Unix idioms round out <code>select()</code> mastery:
+      </p>
+      <ul>
+        <li><strong>The self-pipe trick:</strong> Before <code>pselect()</code> existed—or wherever portable signal+I/O waiting is needed—create an internal pipe whose read end is nonblocking and included in <code>readfds</code>. When a signal handler runs (e.g., for <code>SIGINT</code>), it writes 1 byte to the nonblocking write end, waking <code>select()</code> reliably with zero signal-before-wait race conditions!</li>
+        <li><strong>Fine-grained sleeps:</strong> Before <code>usleep()</code> and <code>nanosleep()</code> existed, Unix programs called <code>select(0, NULL, NULL, NULL, &amp;tv)</code> to sleep with microsecond resolution.</li>
+      </ul>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.11</span>
+        <h3>Multiplexing Terminal Quit with a POSIX Message Queue (Chapter Ex 2)</h3>
+        <p>
+          Modify Chapter 12's <code>mqrecv_demo.c</code> so the user can press <code>q</code> + <code>ENTER</code> to quit cleanly instead of killing it with a signal. Because POSIX message queues are not ordinary file descriptors on all systems and cannot portably sit in <code>select()</code>, fork a child process that synchronously receives messages via <code>mq_receive()</code> and forwards each <code>(priority, message)</code> pair over a shared pipe to the parent's <code>select()</code> loop.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define a fixed packet struct <code>struct mq_pkt { unsigned int prio; ssize_t len; char text[MSG_MAX]; };</code>. The child blocks on <code>mq_receive()</code> and writes a <code>struct mq_pkt</code> into <code>pipefd[WRITE_END]</code>. The parent watches <code>STDIN_FILENO</code> and <code>pipefd[READ_END]</code> in <code>select()</code>: on pipe readiness, it prints the received message and priority; on <code>'q'</code> from standard input, it breaks out, sends <code>SIGTERM</code>/<code>SIGINT</code> to the child, calls <code>waitpid()</code>, and closes the message queue.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.12</span>
+        <h3>Catching <code>SIGINT</code> Safely with the Self-Pipe Trick (Chapter Ex 4)</h3>
+        <p>
+          Write a program that uses <code>select()</code> to watch <code>STDIN_FILENO</code> for user input (exiting only when <code>'q'</code> is entered) while catching <code>SIGINT</code> (<code>Ctrl-C</code>). Inside the <code>SIGINT</code> handler, write 1 byte to a nonblocking self-pipe; when <code>select()</code> reports the self-pipe's read end ready, drain it and print <code>CTRL-C received</code> without exiting.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Mark <em>both</em> ends of the self-pipe <code>O_NONBLOCK</code> (so neither the signal handler nor the drain loop can ever block), set <code>SA_RESTART</code> on <code>SIGINT</code>, and include <code>selfpipe[0]</code> alongside <code>STDIN_FILENO</code> in <code>readfds</code>. If <code>select()</code> returns <code>-1 &amp;&amp; errno == EINTR</code>, simply restore <code>readcopy = readfds</code> and <code>continue;</code>—the byte written by the handler will immediately trigger readiness on the next iteration (or wake <code>select()</code> directly).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.13</span>
+        <h3>Emulating <code>usleep()</code> with <code>select()</code> (Chapter Ex 5)</h3>
+        <p>
+          Implement <code>int select_usleep(unsigned long usec)</code> using <code>select()</code> with empty descriptor sets and a <code>struct timeval</code> timeout. Convert arbitrary microsecond values (including values &ge; 1,000,000 &mu;s) cleanly into <code>tv_sec</code> and <code>tv_usec</code>, handle <code>EINTR</code> if interrupted, and verify timing accuracy against <code>clock_gettime(CLOCK_MONOTONIC, ...)</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Set <code>tv.tv_sec = (time_t)(usec / 1000000UL);</code> and <code>tv.tv_usec = (suseconds_t)(usec % 1000000UL);</code>, then call <code>select(0, NULL, NULL, NULL, &amp;tv)</code>. Note that on Linux, <code>select()</code> updates <code>tv</code> to reflect remaining unslept time if interrupted by a signal (though POSIX does not require this on all Unixes), matching the prompt's "unless interrupted by a signal" specification.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 17e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-18/module-a.html" data-next-link>Next: 18a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

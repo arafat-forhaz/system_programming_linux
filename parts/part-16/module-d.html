@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>16d: Barrier Synchronization &amp; Parallel Reduction (vmem_usage) — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Stage-synchronized parallel algorithms, pthread_barrier_t API and PTHREAD_BARRIER_SERIAL_THREAD, logarithmic parallel sum reduction, and building vmem_usage.c across /proc/[pid]/stat."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-16-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 16 &middot; 16d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 16 &middot; Module 16d</p>
+        <h1>Barrier Synchronization &amp; Parallel Reduction (<code>vmem_usage</code>)</h1>
+        <p>
+          Synchronizing multi-stage parallel algorithms at a starting gate with <code>pthread_barrier_t</code>, folding partial results in <code>O(log p)</code> steps via tree reduction, and summing live <code>/proc</code> memory statistics.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 16 modules">
+          <a href="module-a.html" data-module-id="part-16-a">16a</a>
+          <a href="module-b.html" data-module-id="part-16-b">16b</a>
+          <a href="module-c.html" data-module-id="part-16-c">16c</a>
+          <a href="module-d.html" class="active" data-module-id="part-16-d">16d</a>
+          <a href="module-e.html" data-module-id="part-16-e">16e</a>
+          <a href="module-f.html" data-module-id="part-16-f">16f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A <strong>barrier</strong> is a tour guide at a museum doorway—or a horse-race starting gate. Early arrivals wait at the line until the very last member of the <code>count</code>-thread team steps up; the instant the final thread checks in, the gate swings open for everyone simultaneously and resets automatically for the next stage.
+        </p>
+      </div>
+
+      <h2>1. Pthreads Barriers (<code>pthread_barrier_t</code>)</h2>
+      <p>
+        Multi-phase computations—such as Conway's Game of Life, Floyd–Warshall shortest paths, or iterative matrix solvers—require every worker to finish phase <em>k</em> before any worker reads results for phase <em>k + 1</em>. Emulating a reusable barrier manually using two condition variables and mutexes adds heavy serialization and subtle lap-around races (Figure 16-4). Pthreads provides a built-in barrier primitive instead:
+      </p>
+
+      <pre><code>#include &lt;pthread.h&gt;
+
+int pthread_barrier_init(pthread_barrier_t *restrict barrier,
+                         const pthread_barrierattr_t *restrict attr,
+                         unsigned count);
+int pthread_barrier_wait(pthread_barrier_t *barrier);
+int pthread_barrier_destroy(pthread_barrier_t *barrier);</code></pre>
+
+      <p>
+        After initializing <code>barrier</code> with a positive thread <code>count</code>, each calling thread blocks inside <code>pthread_barrier_wait(&amp;barrier)</code> until <code>count</code> threads have entered. When the <code>count</code>-th thread arrives, all threads wake up and the barrier immediately resets for reuse! Exactly one arbitrary thread receives <code>PTHREAD_BARRIER_SERIAL_THREAD</code> while all others receive <code>0</code>—handy if one thread should perform a post-phase summary before the next round. Any other return value is an error code.
+      </p>
+
+      <h2>2. Parallel Tree Reduction in <code>O(N/p + log p)</code> Time</h2>
+      <p>
+        Suppose <code>p</code> threads want to sum <code>N</code> numbers. Locking a global mutex per addition runs slower than sequential code; computing local partial sums and adding them under one mutex still takes <code>O(p)</code> sequential steps at the end.
+      </p>
+      <p>
+        Because addition is associative, a <strong>parallel reduction</strong> combines <code>partial_sum[0 .. p-1]</code> in <code>ceil(log2(p))</code> stages (Figure 16-5, Listing 16-7): in each stage, every thread <code>tid</code> in the lower half <code>[0, half/2 - 1]</code> waits at a barrier and adds its upper-half mate <code>partial_sum[tid + half/2]</code> into <code>partial_sum[tid]</code>. When <code>half</code> is odd, thread <code>0</code> folds the unmated tail element <code>partial_sum[half - 1]</code> first. After <code>log2(p)</code> rounds, <code>partial_sum[0]</code> holds the total!
+      </p>
+
+      <h2>3. Building <code>vmem_usage.c</code> (Listings 16-8 to 16-12)</h2>
+      <p>
+        The <code>vmem_usage</code> utility combines Chapter 7's <code>scandir()</code> and Chapter 10's <code>/proc/[pid]/stat</code> parsing to sum virtual memory (23rd field, in bytes converted to KiB) across every running process using <code>num_threads</code> workers:
+      </p>
+
+      <pre><code>/* vmem_usage.c (adapted from Listings 16-8 to 16-12 with fixes) */
+#define _POSIX_C_SOURCE 200809L
+#include &lt;ctype.h&gt;
+#include &lt;dirent.h&gt;
+#include &lt;limits.h&gt;
+#include &lt;pthread.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+
+#define MAX_LINE 512
+
+typedef struct {
+    int   first;
+    int   last;
+    int   task_id;
+    int   num_threads;
+    long *data;
+} task_data;
+
+static long *partial_sum = NULL;
+static pthread_barrier_t barrier;
+
+static int numeric_dir_filter(const struct dirent *d)
+{
+    for (const char *p = d-&gt;d_name; *p; p++)
+        if (!isdigit((unsigned char)*p))
+            return 0;
+    return 1;
+}
+
+static void extract_vmsize_from_buffer(const char *buf, long *vsize)
+{
+    /* Field 2 (comm) may contain spaces inside (...), so jump past last ')' */
+    const char *p = strrchr(buf, ')');
+    *vsize = 0;
+    if (p == NULL) return;
+    p++; /* Now at space before field 3 (state); skip 20 fields to reach field 23 */
+    int field = 3;
+    while (*p &amp;&amp; field &lt; 23) {
+        while (*p == ' ') p++;
+        while (*p &amp;&amp; *p != ' ') p++;
+        field++;
+    }
+    while (*p == ' ') p++;
+    *vsize = strtol(p, NULL, 10);
+}
+
+static void get_vmsize(const struct dirent *direntp, int idx, long *vmdata)
+{
+    char pathname[PATH_MAX];
+    char *buf = calloc(MAX_LINE, 1);
+    size_t len = MAX_LINE;
+
+    snprintf(pathname, sizeof(pathname), "/proc/%s/stat", direntp-&gt;d_name);
+    FILE *fp = fopen(pathname, "r");
+    if (fp != NULL) {
+        if (getline(&amp;buf, &amp;len, fp) != -1) {
+            long vsize = 0;
+            extract_vmsize_from_buffer(buf, &amp;vsize);
+            vmdata[idx] = vsize / 1024; /* Convert bytes to KiB */
+        }
+        fclose(fp); /* Prevent FILE* descriptor leak */
+    }
+    free(buf);
+}
+
+static void *sum_reduce(void *arg)
+{
+    task_data *td = (task_data *)arg;
+    int tid = td-&gt;task_id;
+
+    partial_sum[tid] = 0;
+    for (int k = td-&gt;first; k &lt;= td-&gt;last; k++)
+        partial_sum[tid] += td-&gt;data[k];
+
+    int half = td-&gt;num_threads;
+    while (half &gt; 1) {
+        int rc = pthread_barrier_wait(&amp;barrier);
+        if (rc != PTHREAD_BARRIER_SERIAL_THREAD &amp;&amp; rc != 0)
+            return NULL;
+        if ((half % 2 == 1) &amp;&amp; tid == 0)
+            partial_sum[0] += partial_sum[half - 1];
+        half /= 2;
+        if (tid &lt; half)
+            partial_sum[tid] += partial_sum[tid + half];
+    }
+    return NULL;
+}
+
+static long compute_sum(long *values, int size, int num_threads)
+{
+    if (size &lt;= 0) return 0;
+    if (num_threads &gt; size) num_threads = size;
+
+    pthread_t *threads = calloc((size_t)num_threads, sizeof(pthread_t));
+    task_data *td      = calloc((size_t)num_threads, sizeof(task_data));
+    partial_sum        = calloc((size_t)num_threads, sizeof(long));
+
+    pthread_barrier_init(&amp;barrier, NULL, (unsigned)num_threads);
+    for (int t = 0; t &lt; num_threads; t++) {
+        td[t].first       = (t * size) / num_threads;
+        td[t].last        = ((t + 1) * size) / num_threads - 1;
+        td[t].task_id     = t;
+        td[t].num_threads = num_threads;
+        td[t].data        = values;
+        pthread_create(&amp;threads[t], NULL, sum_reduce, &amp;td[t]);
+    }
+    for (int t = 0; t &lt; num_threads; t++)
+        pthread_join(threads[t], NULL);
+
+    pthread_barrier_destroy(&amp;barrier);
+    long total = partial_sum[0];
+    free(partial_sum);
+    free(td);
+    free(threads);
+    return total;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice three important fixes applied above compared to the textbook's partial snippets: (1) <code>partial_sum</code> is allocated with <code>sizeof(long)</code> (matching its <code>long *</code> type rather than <code>sizeof(double)</code>), (2) <code>get_vmsize()</code> calls <code>fclose(fp)</code> so <code>/proc</code> handles don't leak, and (3) clamping <code>num_threads &lt;= size</code> guarantees no worker receives an empty <code>first &gt; last</code> slice while every thread still enters the barrier cleanly! On small <code>/proc</code> arrays (~200 processes), spawning 64 threads costs slightly more than 1 thread; parallel speedups shine on multi-million-element arrays.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.7</span>
+        <h3>Extending <code>vmem_usage.c</code> with <code>-u</code>, <code>-k</code>, and <code>-r</code> Metrics (Chapter Ex 1)</h3>
+        <p>
+          Modify <code>vmem_usage.c</code> to accept <code>-u</code> (total user-mode CPU time, field 14 of <code>/proc/[pid]/stat</code>), <code>-k</code> (total kernel-mode CPU time, field 15), and <code>-r</code> (total resident set size in pages, field 24) via <code>getopt()</code>, defaulting to virtual memory size when no flag is supplied and printing one labeled metric per line when multiple flags are combined.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Store a <code>struct proc_stats { long vsize_kb; long utime; long stime; long rss_pages; }</code> (or extract the 4 fields in a single pass inside <code>extract_stats_from_buffer()</code> after jumping past <code>strrchr(buf, ')')</code>!). Then run <code>compute_sum()</code> for each requested metric (or reduce all 4 fields inside one barrier loop!) and print labeled lines like <code>User mode CPU time: 14280 ticks</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.8</span>
+        <h3>Parallelizing <code>get_all_vmsizes()</code> &amp; Benchmarking Large Arrays (Chapter Ex 2)</h3>
+        <p>
+          Update <code>get_all_vmsizes()</code> so it spawns <code>min(get_nprocs(), nprocs_found)</code> worker threads to read <code>/proc/[pid]/stat</code> files concurrently into <code>(*array)[i]</code>. Then also write a quick test driver generating <code>50,000,000</code> random integers to measure real speedup across 1, 2, 4, and 8 threads with <code>compute_sum()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because <code>scandir()</code> produces an indexed array <code>namelist[0 .. n - 1]</code> and each worker writes only to its disjoint slice <code>(*array)[first .. last]</code>, zero locks are needed while reading <code>/proc</code> in parallel! Remember to pass <code>namelist</code> and <code>*array</code> inside a per-thread struct and free <code>namelist[i]</code> only after joining all reader threads. On 50M integers, 4–8 threads cut real wall-clock time roughly linearly up to the number of physical CPU cores.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 16c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 16e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

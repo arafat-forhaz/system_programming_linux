@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>19c: Foundations of ncurses: Screens, Refreshing, Naming &amp; Basic I/O — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="History of BSD curses, terminfo, XSI Curses, and ncurses; SCREEN, WINDOW, stdscr, curscr, and newscr; virtual-to-physical screen refreshing; compiling with -lncurses and unsetenv(LINES/COLUMNS); function naming conventions; and configuration/input/output APIs."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-19-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 19 &middot; 19c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 19 &middot; Module 19c</p>
+        <h1>Foundations of <code>ncurses</code>: Screens, Refreshing, Naming &amp; Basic I/O</h1>
+        <p>
+          Replacing raw non-portable ANSI escape codes with the terminal-independent XSI Curses API: virtual-to-physical refreshing, initialization, naming prefixes, and core input/output routines.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 19 modules">
+          <a href="module-a.html" data-module-id="part-19-a">19a</a>
+          <a href="module-b.html" data-module-id="part-19-b">19b</a>
+          <a href="module-c.html" class="active" data-module-id="part-19-c">19c</a>
+          <a href="module-d.html" data-module-id="part-19-d">19d</a>
+          <a href="module-e.html" data-module-id="part-19-e">19e</a>
+          <a href="module-f.html" data-module-id="part-19-f">19f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Hardcoding ANSI escape sequences breaks on incompatible terminals and forces you to manage cursor bookkeeping, resize quirks, and partial screen redraws by hand. <code>ncurses</code> treats the terminal as a double-buffered matrix canvas: your code draws into an in-memory virtual window, and <code>refresh()</code> diffs and transmits only the minimal terminal commands needed to update the visible screen.
+        </p>
+      </div>
+
+      <h2>1. History, Standards &amp; Building <code>ncurses</code> Programs</h2>
+      <p>
+        Around 1980, Ken Arnold created BSD <code>curses</code> ("cursor optimization") atop <code>termcap</code> for the dungeon game <code>rogue</code>. Mary Ann Horton later created <code>terminfo</code> for AT&amp;T SVR2–SVR4, and Pavel Curtis plus UC Berkeley developers unified everything under The Open Group's <strong>X/Open Curses Issue 7</strong> (XSI Curses) standard—implemented on Linux as <code>libncurses</code>.
+      </p>
+      <p>
+        Always include <code>&lt;curses.h&gt;</code> (<code>&lt;ncurses.h&gt;</code> is a symlink) and link with <code>-lncurses</code>. Note that the standard 8-bit library stores attributed characters in <code>chtype</code>, while the wide-character <code>ncursesw</code> variant adds <code>_w</code> functions for multibyte text. Two critical calls belong right before <code>initscr()</code>:
+      </p>
+      <pre><code>#include &lt;locale.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;curses.h&gt;
+
+setlocale(LC_ALL, ""); /* Enable process locale instead of ISO-8859-1 fallback */
+unsetenv("LINES");     /* Prevent inherited env vars from breaking resize handling */
+unsetenv("COLUMNS");
+initscr();</code></pre>
+
+      <h2>2. Objects, Coordinates &amp; Two-Stage Screen Refreshing</h2>
+      <p>
+        <code>ncurses</code> defines four main abstractions—whose historical names can mislead you:
+      </p>
+      <ul>
+        <li><strong><code>TERMINAL</code> &amp; <code>SCREEN</code>:</strong> Opaque types for the logical I/O device and the physical display (note: <code>newterm()</code> creates a new <code>SCREEN</code>, not a <code>TERMINAL</code>!).</li>
+        <li><strong><code>WINDOW</code>:</strong> A 2D cell array storing character/attribute pairs (<code>chtype</code>), origin, size, cursor position, and a dirty ("touched") flag. Calling <code>initscr()</code> creates <code>stdscr</code> (a <code>WINDOW *</code> sized to <code>LINES &times; COLS</code>), <code>newscr</code> (the internal virtual screen), and <code>curscr</code> (mirroring the physical screen).</li>
+        <li><strong>Pad:</strong> An off-screen window larger than the physical terminal that can be panned into view.</li>
+      </ul>
+      <p>
+        Coordinates are matrix-style <strong><code>(y, x)</code></strong> (row first, column second), starting at <code>(0, 0)</code> in the top-left corner and ending at <code>(LINES - 1, COLS - 1)</code>. Writing calls such as <code>addstr("Hello")</code> update only the <code>stdscr</code> struct; calling <code>refresh()</code> (or <code>wrefresh(win)</code> for custom windows) maps changes into <code>newscr</code>, diffs <code>newscr</code> against <code>curscr</code>, and emits minimal terminal updates to the physical display. Call <code>touchwin(win)</code> when you need to force a complete redraw of a window.
+      </p>
+
+      <h2>3. First Program (Listing 19-3) &amp; the Naming Convention</h2>
+      <p>
+        Listing 19-3 demonstrates the minimal lifecycle—remembering that <code>initscr()</code> activates the terminal's alternate screen and <code>endwin()</code> restores the original terminal state (if a crash skips <code>endwin()</code>, run <code>reset</code> at the shell prompt):
+      </p>
+
+      <pre><code>/* Adapted from curses_demo1.c (Listing 19-3) */
+int main(void)
+{
+    const char epoch[] = "January 1, 1970, the start of the UNIX Epoch";
+
+    initscr();
+    move(LINES / 2, (COLS - (int)strlen(epoch)) / 2);
+    addstr(epoch);
+    move(LINES - 1, 0); /* Park cursor in bottom row */
+    addstr("Type any char to quit:");
+    refresh();
+    getch();
+    endwin();
+    return 0;
+}</code></pre>
+
+      <p>
+        Every base Curses function supports up to eight systematic variants via prefixes: <code>w</code> (explicit <code>WINDOW *</code>), <code>p</code> (<code>pad</code>), <code>mv</code> (move to <code>y, x</code> first), <code>mvw</code> (window + move), and <code>n</code> (process at most <code>n</code> characters):
+      </p>
+      <pre><code>addstr(str);               addnstr(str, n);
+waddstr(win, str);         waddnstr(win, str, n);
+mvaddstr(y, x, str);       mvaddnstr(y, x, str, n);
+mvwaddstr(win, y, x, str); mvwaddnstr(win, y, x, str, n);</code></pre>
+
+      <h2>4. Core Configuration, Input &amp; Output Functions</h2>
+      <p>
+        A typical interactive program starts with a five-line configuration block (adding <code>nodelay(stdscr, TRUE)</code> only if polling without blocking):
+      </p>
+      <pre><code>initscr();                /* Initialize Curses &amp; stdscr */
+cbreak();                 /* Disable line buffering, keep ISIG &amp; IXON */
+noecho();                 /* Do not echo getch() input */
+intrflush(stdscr, FALSE); /* Keep output queue intact on Ctrl-C so screen tracking stays valid */
+keypad(stdscr, TRUE);     /* Decode arrow/function keys into KEY_UP, KEY_DOWN, KEY_LEFT, ... */</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Functions</th>
+            <th>Key Semantics</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Input</strong></td>
+            <td><code>getch()</code>, <code>getstr(s)</code>, <code>scanw(fmt, ...)</code></td>
+            <td><code>getch()</code> reads 1 key (returns <code>ERR</code> if <code>nodelay</code> + empty); <code>getstr()</code> loops <code>getch()</code> until <code>\n</code>/<code>\r</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Overwrite</strong></td>
+            <td><code>addch(ch)</code>, <code>addstr(s)</code>, <code>printw(fmt, ...)</code>, <code>addchstr(chstr)</code></td>
+            <td><code>addch()</code>/<code>addstr()</code> advance &amp; wrap; <code>addchstr()</code> takes attributed <code>const chtype *</code>, neither moves cursor nor expands <code>^</code>-escapes.</td>
+          </tr>
+          <tr>
+            <td><strong>Insert / Delete</strong></td>
+            <td><code>insch(ch)</code>, <code>insstr(s)</code>, <code>delch()</code>, <code>deleteln()</code></td>
+            <td>Shift characters right on insert (clipping rightmost cell) or delete at cursor without advancing.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Calling <code>getch()</code> on a window that has unrefreshed changes implicitly triggers a <code>refresh()</code> first, and <code>getstr_demo.c</code> works even in <code>cbreak()</code> mode because <code>getstr()</code> keeps calling <code>getch()</code> internally until you press <code>ENTER</code> (though in production always prefer bounded <code>getnstr(str, n)</code> to prevent buffer overflows!).
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.5</span>
+        <h3>Exploring <code>keypad()</code>, <code>getnstr()</code> &amp; <code>chtype</code> Attributes</h3>
+        <p>
+          Write an interactive <code>ncurses</code> key-inspector that sets <code>setlocale(LC_ALL, "")</code>, <code>cbreak()</code>, <code>noecho()</code>, and <code>keypad(stdscr, TRUE)</code>, then loops on <code>getch()</code> displaying whether the key was an arrow/function key (<code>KEY_UP</code>, <code>KEY_DOWN</code>, <code>KEY_LEFT</code>, <code>KEY_RIGHT</code>, <code>KEY_F(1)</code>) or an ASCII character, highlighting the header line using <code>A_BOLD | A_REVERSE</code> on a <code>chtype</code> array with <code>addchstr()</code> until <code>'q'</code> is pressed.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Store the return value of <code>getch()</code> in an <code>int</code> (never <code>char</code>!), because constants like <code>KEY_UP</code> (&gt; 255) and <code>ERR</code> (<code>-1</code>) do not fit in an 8-bit <code>char</code>. To build a <code>chtype</code> banner for <code>mvaddchstr(0, 0, banner)</code>, loop over your string and assign <code>banner[i] = (chtype)(unsigned char)text[i] | A_REVERSE | A_BOLD;</code> terminated with <code>(chtype)0</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.6</span>
+        <h3>Conway's Game of Life in <code>ncurses</code> (Chapter Ex 8)</h3>
+        <p>
+          Write an <code>ncurses</code> simulation of Conway's Game of Life using <code>x</code> for filled cells and spaces for empty cells across an 8-neighbor grid. Accept an optional command-line filename listing initial <code>row col</code> coordinates (one per line), update generations at a steady interval using <code>nodelay(stdscr, TRUE)</code> + <code>usleep()</code> (or <code>timeout()</code>), and exit cleanly when the user presses <code>'q'</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Maintain <strong>two</strong> 2D grids (<code>cur[LINES][COLS]</code> and <code>next[LINES][COLS]</code> allocated dynamically after <code>initscr()</code>): neighbor counts must be evaluated solely against <code>cur</code> while writing births/survivals into <code>next</code>, then swapping pointers. Alternatively, you can even read existing cells with <code>mvinch(r, c) &amp; A_CHARTEXT</code>, though a clean 2D byte array is faster. Rules per cell: live cell survives iff neighbor count is <code>2</code> or <code>3</code>; dead cell becomes live iff neighbor count is exactly <code>3</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 19b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 19d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

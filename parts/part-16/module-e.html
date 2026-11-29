@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>16e: Read-Write Locks: Semantics, Starvation, Kernel Locks &amp; Seqlocks — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Categorical mutual exclusion with pthread_rwlock_t: shared read vs. exclusive write locks, rdlock/wrlock/timed variants, reader vs. writer starvation, recursive read lock pitfalls, Linux kernel rwlocks, and lockless seqlock readers."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-16-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 16 &middot; 16e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 16 &middot; Module 16e</p>
+        <h1>Read-Write Locks: Semantics, Starvation, Kernel Locks &amp; Seqlocks</h1>
+        <p>
+          Boosting read-heavy concurrency with categorical mutual exclusion (<code>pthread_rwlock_t</code>), preventing reader/writer starvation, avoiding edge-case deadlocks, and understanding Linux kernel seqlocks.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 16 modules">
+          <a href="module-a.html" data-module-id="part-16-a">16a</a>
+          <a href="module-b.html" data-module-id="part-16-b">16b</a>
+          <a href="module-c.html" data-module-id="part-16-c">16c</a>
+          <a href="module-d.html" data-module-id="part-16-d">16d</a>
+          <a href="module-e.html" class="active" data-module-id="part-16-e">16e</a>
+          <a href="module-f.html" data-module-id="part-16-f">16f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Think of a read-write lock as a museum gallery with a guard at the door: any number of visitors (readers) can walk in and admire the paintings simultaneously without interfering with each other, but the moment a curator (writer) needs to rehang a canvas, the room must be cleared so nobody sees a half-finished wall!
+        </p>
+      </div>
+
+      <h2>1. Categorical Mutual Exclusion &amp; the Read-Write Lock API</h2>
+      <p>
+        A plain mutex allows only one thread inside a critical section even when 99% of threads only read shared data (such as routing tables, locale catalogs, or cached configs). A <strong>read-write lock</strong> (<code>pthread_rwlock_t</code>) supports three states—<strong>unlocked</strong>, <strong>read-locked</strong> (shared by many readers simultaneously), and <strong>write-locked</strong> (exclusive to one writer):
+      </p>
+
+      <pre><code>#include &lt;pthread.h&gt;
+
+pthread_rwlock_t rwlock = PTHREAD_RWLOCK_INITIALIZER;
+int pthread_rwlock_init(pthread_rwlock_t *restrict rwlock,
+                        const pthread_rwlockattr_t *restrict attr);
+int pthread_rwlock_destroy(pthread_rwlock_t *rwlock);
+
+int pthread_rwlock_rdlock(pthread_rwlock_t *rwlock);
+int pthread_rwlock_tryrdlock(pthread_rwlock_t *rwlock);
+int pthread_rwlock_timedrdlock(pthread_rwlock_t *restrict rwlock,
+                             const struct timespec *restrict abstime);
+
+int pthread_rwlock_wrlock(pthread_rwlock_t *rwlock);
+int pthread_rwlock_trywrlock(pthread_rwlock_t *rwlock);
+int pthread_rwlock_timedwrlock(pthread_rwlock_t *restrict rwlock,
+                             const struct timespec *restrict abstime);
+
+int pthread_rwlock_unlock(pthread_rwlock_t *rwlock); /* Releases read OR write lock */</code></pre>
+
+      <p>
+        Notice that <code>pthread_rwlock_timedrdlock()</code> and <code>pthread_rwlock_timedwrlock()</code> take an <strong>absolute</strong> <code>CLOCK_REALTIME</code> timestamp in <code>abstime</code> (failing immediately only if blocking is required and <code>abstime</code> has already passed), while a single <code>pthread_rwlock_unlock()</code> releases whichever mode the caller holds.
+      </p>
+
+      <h2>2. Starvation Policies &amp; Subtle Edge Cases</h2>
+      <p>
+        Imagine readers are currently inside the room and writers are queued outside when another reader arrives (Figure 16-6):
+      </p>
+      <ul>
+        <li><strong>Reader preference:</strong> If the guard lets arriving readers walk right in while readers remain inside, an overlapping stream of readers can starve queued writers indefinitely!</li>
+        <li><strong>Writer preference:</strong> If the guard forces arriving readers to queue behind waiting writers (as POSIX's optional <em>Thread Execution Scheduling</em> / <code>SCHED_FIFO</code> / <code>SCHED_RR</code> rules mandate when higher-priority writers wait), a heavy stream of writers can conversely starve readers.</li>
+      </ul>
+      <p>
+        Keep five tricky POSIX edge cases in mind whenever using <code>pthread_rwlock_t</code>:
+      </p>
+      <ul>
+        <li><strong>Recursive read locks:</strong> A thread already holding a read lock may acquire another read lock, provided it calls <code>pthread_rwlock_unlock()</code> the exact same number of times (this is why glibc disables writer-preference if recursive read locks are possible!).</li>
+        <li><strong>Upgrading or double-writing:</strong> Calling <code>pthread_rwlock_wrlock()</code> while already holding a read lock (or write lock on most systems) deadlocks or fails with <code>EDEADLK</code>.</li>
+        <li><strong>Thread exit while locked:</strong> Exiting a thread while holding a write lock permanently deadlocks every future waiter; always unlock on every exit path.</li>
+        <li><strong>Destroying while waiting:</strong> Waiters blocked on a destroyed lock may receive <code>EDESTROYED</code> (or undefined behavior on some platforms—never destroy an in-use lock).</li>
+      </ul>
+
+      <h2>3. Kernel Locks &amp; Lockless <code>seqcount_t</code> (Seqlocks)</h2>
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Inside the Linux kernel, user-space Pthreads primitives do not exist; instead, subsystems choose among <strong>sleeping locks</strong> (<code>rw_semaphore</code>, read-optimized <code>percpu_rw_semaphore</code>), <strong>spinning locks</strong> (<code>rwlock_t</code>), and <strong>CPU-local locks</strong>. For rarely updated global state like kernel timekeeping, Linux also uses <strong>seqlocks</strong> (<code>seqcount_t</code>): a single writer increments an atomic sequence counter from even to odd before writing and increments (or subtracts 1) back to even afterward, while lockless readers spin-retry whenever the counter is odd or changed during their read!
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.9</span>
+        <h3>Implementing Lockless Readers with a Seqlock (Chapter Ex 5)</h3>
+        <p>
+          Using C11 <code>&lt;stdatomic.h&gt;</code>, implement a single-writer, multiple-reader program modeled on Linux's <code>seqcount_t</code> / seqlock: a writer thread periodically updates a shared struct (for example two coordinated integers <code>a</code> and <code>b = a * 2</code>) at random intervals while multiple reader threads read both values lock-free and verify <code>b == a * 2</code> is never torn.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Maintain <code>_Atomic unsigned seq = 0;</code> (or follow the prompt's even/odd protocol: increment by 1 before writing, increment/decrement back to even after writing; standard Linux <code>seqcount</code> monotonically increments <code>+1</code> before and <code>+1</code> after so wraparound ABA is avoided!). The writer runs <code>atomic_fetch_add(&amp;seq, 1); /* write a, b */ atomic_fetch_add(&amp;seq, 1);</code> with <code>memory_order_release</code>. Each reader loops: <code>do { s1 = atomic_load_explicit(&amp;seq, memory_order_acquire); if (s1 &amp; 1) continue; a_copy = shared.a; b_copy = shared.b; atomic_thread_fence(memory_order_acquire); s2 = atomic_load_explicit(&amp;seq, memory_order_relaxed); } while ((s1 &amp; 1) || s1 != s2);</code>—guaranteeing zero torn reads and zero writer starvation!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.10</span>
+        <h3>Testing <code>pthread_rwlock_timedwrlock()</code> &amp; Self-Upgrade <code>EDEADLK</code></h3>
+        <p>
+          Write a short diagnostic program that tests two behaviors of <code>pthread_rwlock_t</code> on your Linux system: (a) a reader holds a read lock for 2 seconds while a writer calls <code>pthread_rwlock_timedwrlock()</code> with a 500 ms <code>CLOCK_REALTIME</code> deadline; (b) a single thread holding a read lock attempts to upgrade via <code>pthread_rwlock_trywrlock()</code> vs. <code>pthread_rwlock_wrlock()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            In test (a), <code>pthread_rwlock_timedwrlock()</code> returns <code>ETIMEDOUT</code> cleanly after 500 ms without blocking indefinitely. In test (b), <code>pthread_rwlock_trywrlock()</code> immediately returns <code>EBUSY</code>, whereas blocking <code>pthread_rwlock_wrlock()</code> either returns <code>EDEADLK</code> on glibc or self-deadlocks—illustrating why you must always release the read lock first and re-validate state after acquiring the write lock.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 16d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 16f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

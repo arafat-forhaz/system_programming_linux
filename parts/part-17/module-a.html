@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>17a: Nonblocking I/O (O_NONBLOCK) &amp; Polling Trade-Offs — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Why blocking I/O stalls interactive and multi-source programs, overview of the four alternative I/O models, enabling O_NONBLOCK with fcntl(), nonblock_demo1.c, and polling CPU overhead."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-17-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 17 &middot; 17a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 17 &middot; Module 17a</p>
+        <h1>Nonblocking I/O (<code>O_NONBLOCK</code>) &amp; Polling Trade-Offs</h1>
+        <p>
+          Moving beyond single-source blocking I/O: surveying the four alternative I/O strategies, flipping <code>O_NONBLOCK</code> via <code>fcntl()</code>, building <code>nonblock_demo1.c</code>, and measuring why tight polling burns kernel CPU time.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 17 modules">
+          <a href="module-a.html" class="active" data-module-id="part-17-a">17a</a>
+          <a href="module-b.html" data-module-id="part-17-b">17b</a>
+          <a href="module-c.html" data-module-id="part-17-c">17c</a>
+          <a href="module-d.html" data-module-id="part-17-d">17d</a>
+          <a href="module-e.html" data-module-id="part-17-e">17e</a>
+          <a href="module-f.html" data-module-id="part-17-f">17f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Blocking I/O puts your process to sleep beside a single mailbox until a letter drops in. Nonblocking I/O turns that into peeking inside the slot and walking away immediately if it is empty—letting your program keep working, at the cost of having to walk back and check again (<em>polling</em>) unless a smarter notification mechanism alerts you.
+        </p>
+      </div>
+
+      <h2>1. Where Blocking I/O Breaks Down</h2>
+      <p>
+        Most Unix command-line filters assume a simple synchronous model: a blocking <code>read()</code> suspends the process until bytes reach its address space, and a blocking <code>write()</code> suspends until bytes copy into a kernel buffer (usually imperceptibly fast). That model fails in two classic situations:
+      </p>
+      <ul>
+        <li><strong>Interactive programs:</strong> An animation loop, monitor, or game must keep updating output while reacting promptly to rare, unpredictable keystrokes. Blocking on <code>STDIN_FILENO</code> freezes the entire program while waiting for the user.</li>
+        <li><strong>Multiple intermittent sources:</strong> A server or coordinator reading from several pipes, FIFOs, or terminals cannot block on descriptor A while data sits unread in descriptor B.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr>
+            <th>I/O Method</th>
+            <th>Core Mechanism</th>
+            <th>Supported Descriptors</th>
+            <th>Standardization</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Nonblocking I/O</strong></td>
+            <td><code>O_NONBLOCK</code> flag via <code>open()</code> / <code>fcntl()</code></td>
+            <td>All (regular files still briefly sleep)</td>
+            <td>POSIX</td>
+          </tr>
+          <tr>
+            <td><strong>Signal-driven I/O</strong></td>
+            <td><code>O_ASYNC</code> flag + <code>SIGIO</code> (or RT signal)</td>
+            <td>Terminals, PTYs, sockets, pipes, FIFOs</td>
+            <td>Linux &amp; BSD only</td>
+          </tr>
+          <tr>
+            <td><strong>POSIX AIO</strong></td>
+            <td><code>struct aiocb</code> + <code>aio_read()</code> / <code>aio_write()</code></td>
+            <td>All, including disk files</td>
+            <td>POSIX.1-2024</td>
+          </tr>
+          <tr>
+            <td><strong>Multiplexed I/O</strong></td>
+            <td><code>select()</code>, <code>pselect()</code>, <code>poll()</code>, <code>epoll</code></td>
+            <td>Pipes, FIFOs, terminals, sockets</td>
+            <td>POSIX (<code>epoll</code> Linux)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>2. Enabling <code>O_NONBLOCK</code> with <code>fcntl()</code></h2>
+      <p>
+        With <code>O_NONBLOCK</code> enabled, calling <code>read()</code> when no data is ready returns <code>-1</code> immediately with <code>errno</code> set to <code>EAGAIN</code> (or <code>EWOULDBLOCK</code>, identical on Linux). Symmetrically, <code>write()</code> returns <code>-1</code> if a full pipe or busy terminal driver cannot accept data immediately.
+      </p>
+      <p>
+        We previously used <code>O_NONBLOCK</code> in Chapters 12&ndash;14 when opening FIFOs and message queues to prevent premature blocks or deadlocks. On an already open descriptor—such as standard input inherited from a shell—enable <code>O_NONBLOCK</code> via the three-step <code>fcntl()</code> read-modify-write sequence:
+      </p>
+
+      <pre><code>#include &lt;fcntl.h&gt;
+
+void set_non_block(int fd)
+{
+    int flagset = fcntl(fd, F_GETFL);        /* 1. Fetch existing status flags */
+    if (flagset == -1)
+        fatal_error(errno, "fcntl F_GETFL");
+    flagset |= O_NONBLOCK;                   /* 2. Bitwise-OR O_NONBLOCK */
+    if (fcntl(fd, F_SETFL, flagset) == -1)   /* 3. Write updated flags back */
+        fatal_error(errno, "fcntl F_SETFL");
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          As the <code>open(2)</code> manual page cautions, <code>O_NONBLOCK</code> has <strong>no effect on regular files and block devices</strong>. Reading a non-empty disk file either succeeds immediately from the kernel page cache or places the process into a brief <em>noninterruptible sleep</em> while the storage driver fetches blocks—regardless of whether <code>O_NONBLOCK</code> is set.
+        </p>
+      </div>
+
+      <h2>3. Polling Input in <code>nonblock_demo1.c</code> (Listing 17-1)</h2>
+      <p>
+        To observe nonblocking terminal input in action, <code>nonblock_demo1.c</code> sets <code>O_NONBLOCK</code> on <code>STDIN_FILENO</code> and loops up to 500 times, sleeping <code>delay</code> microseconds per iteration (default 500,000 &mu;s = 0.5 s) before attempting a 1-byte <code>read()</code>:
+      </p>
+
+      <pre><code>/* nonblock_demo1.c (adapted from Listing 17-1) */
+#define _DEFAULT_SOURCE
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;unistd.h&gt;
+
+static void set_non_block(int fd)
+{
+    int flagset = fcntl(fd, F_GETFL);
+    if (flagset == -1) {
+        perror("fcntl F_GETFL");
+        exit(EXIT_FAILURE);
+    }
+    if (fcntl(fd, F_SETFL, flagset | O_NONBLOCK) == -1) {
+        perror("fcntl F_SETFL");
+        exit(EXIT_FAILURE);
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    char ch;
+    int count = 0, failedcount = 0;
+    char str[128];
+    useconds_t delay = 500000;
+
+    if (argc &gt; 1)
+        delay = (useconds_t)strtoul(argv[1], NULL, 0);
+
+    set_non_block(STDIN_FILENO);
+
+    while (count &lt; 500) {
+        count++;
+        if (usleep(delay) == -1) {
+            perror("usleep");
+            return EXIT_FAILURE;
+        }
+        ssize_t n = read(STDIN_FILENO, &amp;ch, 1);
+        if (n &gt; 0) {
+            if (ch == 'q')
+                break;
+            if (ch != '\n') {
+                int len = snprintf(str, sizeof(str), "\rUser entered %c\n", ch);
+                write(STDOUT_FILENO, str, (size_t)len);
+            }
+        } else if (n == 0) {
+            break; /* EOF */
+        } else {
+            failedcount++;
+            int len = snprintf(str, sizeof(str),
+                               "\rNo input; number of unsatisfied reads = %d\n",
+                               failedcount);
+            write(STDOUT_FILENO, str, (size_t)len);
+        }
+    }
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Notice two terminal behaviors when running <code>./nonblock_demo1 250000</code>. First, typing <code>abcd</code> produces nothing until you press <code>ENTER</code>—default canonical mode buffers an entire line inside the kernel tty driver until a newline arrives (which we will reconfigure in Chapter 18). Second, prefixing outputs with <code>\r</code> moves the cursor back to column 1 of the current line, overwriting echoed characters as new status lines print. A companion program, <code>nonblock_demo2.c</code>, adds ANSI cursor-positioning escapes so the display stays fixed in three terminal lines instead of scrolling.
+      </p>
+
+      <h2>4. Why Polling Wastes Kernel Resources</h2>
+      <p>
+        Repeatedly calling a nonblocking <code>read()</code> inside a loop is called <strong>polling I/O</strong>, and it traps you in a direct trade-off between latency and CPU waste:
+      </p>
+      <ul>
+        <li><strong>Long polling delay:</strong> Input sits waiting in the kernel buffer until the next iteration wakes up, creating sluggish interactive response.</li>
+        <li><strong>Short polling delay:</strong> Responsiveness improves, but almost every <code>read()</code> fails with <code>EAGAIN</code>—executing thousands of expensive user-to-kernel syscall transitions per second for zero useful data.</li>
+      </ul>
+      <p>
+        Timing 500 iterations with <code>delay = 100000</code> (50 s wall time) versus <code>delay = 20000</code> (10 s wall time) confirms that total <code>sys</code> CPU time stays virtually identical (~<code>0.010s</code>–<code>0.012s</code>) regardless of whether you typed 0 characters or 20—because the kernel executed the same 500 <code>read()</code> system calls either way!
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.1</span>
+        <h3>Measuring Pure Polling CPU Burn</h3>
+        <p>
+          Modify <code>nonblock_demo1.c</code> to accept a <code>-n</code> flag that skips <code>usleep(delay)</code> altogether and runs for 2,000,000 iterations (or until <code>'q'</code> + <code>ENTER</code>). Run both <code>./nonblock_demo1 50000</code> and <code>./nonblock_demo1 -n</code> under <code>time</code> without typing anything, and compare <code>real</code>, <code>user</code>, and <code>sys</code> times.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Without <code>usleep()</code>, the process stays runnable 100% of the time, executing 2,000,000 kernel traps in a tight loop and pinning an entire CPU core near 100% (mostly <code>sys</code> time inside <code>tty_read</code> returning <code>-EAGAIN</code>). Comparing that against <code>sys</code> time with sleep illustrates why busy-polling scales terribly on battery-powered devices and multi-tenant servers.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.2</span>
+        <h3>Distinguishing <code>EAGAIN</code> from Real Errors &amp; EOF</h3>
+        <p>
+          Notice Listing 17-1 treats any <code>read() &lt;= 0</code> identically as "no data available." What happens if <code>STDIN_FILENO</code> is redirected from <code>/dev/null</code> or closed via <code>Ctrl-D</code>? Update the <code>else</code> branch to distinguish <code>n == 0</code> (EOF), <code>errno == EAGAIN || errno == EWOULDBLOCK</code> (would block), and genuine I/O errors (printing <code>perror</code> and exiting with failure).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Test <code>./nonblock_demo1 &lt; /dev/null</code> with the original logic: it spins through all 500 iterations falsely counting EOF as "unsatisfied reads." Checking <code>if (n == 0) break;</code> cleanly exits on end-of-file, while <code>if (errno == EAGAIN || errno == EWOULDBLOCK)</code> handles empty nonblocking buffers and any other negative return reports a real read failure.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-16/module-f.html" data-prev-link>&larr; Prev: 16f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 17b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

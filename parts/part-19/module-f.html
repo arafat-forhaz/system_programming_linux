@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>19f: Designing spl_top (Part 2): /proc Metrics, loadprocs() &amp; Main Loop — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Reading summary metrics from /proc/uptime, utmpx, /proc/loadavg, /proc/stat, and /proc/meminfo; extracting VmSize/VmRSS/RssFile/RssShmem from /proc/[pid]/status; single-pass scandir() and delta CPU calculation in loadprocs(); print_procs(); and spl_top.c main()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-19-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 19 &middot; 19f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 19 &middot; Module 19f</p>
+        <h1>Designing <code>spl_top</code> (Part 2): <code>/proc</code> Metrics, <code>loadprocs()</code> &amp; Main Loop</h1>
+        <p>
+          Populating the five-line system summary from kernel pseudofiles and <code>utmpx</code>, computing per-refresh CPU percentages across changing process lists, filtering and scrolling rows in <code>print_procs()</code>, and completing the interactive loop.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 19 modules">
+          <a href="module-a.html" data-module-id="part-19-a">19a</a>
+          <a href="module-b.html" data-module-id="part-19-b">19b</a>
+          <a href="module-c.html" data-module-id="part-19-c">19c</a>
+          <a href="module-d.html" data-module-id="part-19-d">19d</a>
+          <a href="module-e.html" data-module-id="part-19-e">19e</a>
+          <a href="module-f.html" class="active" data-module-id="part-19-f">19f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Both global CPU bars (<code>%Cpu(s)</code>) and per-process <code>%CPU</code> measure activity <em>since the previous refresh</em>, not cumulative uptime since boot. That means <code>spl_top</code> must cache previous tick counters—using a tiny static array for the 8 global CPU states and a saved <code>(pid, cputime)</code> table across <code>loadprocs()</code> calls so newly spawned and exited PIDs never corrupt percentages.
+        </p>
+      </div>
+
+      <h2>1. Five-Line Summary Window Data Sources</h2>
+      <p>
+        Every line in <code>summary_win</code> pulls live kernel or accounting data documented in <code>proc(5)</code> and <code>top(1)</code>:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Summary Line</th>
+            <th>Source(s)</th>
+            <th>Key Implementation Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Line 1:</strong> Time, uptime, users, load</td>
+            <td><code>localtime()</code>, <code>/proc/uptime</code>, <code>utmpx</code>, <code>/proc/loadavg</code></td>
+            <td>Use a hash table over <code>USER_PROCESS</code> records in <code>utmpx</code> to count <em>unique</em> logged-in users; <code>fscanf</code> 3 floats from <code>/proc/loadavg</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Line 2:</strong> Tasks &amp; states</td>
+            <td><code>proctab[]</code> (from <code>/proc/[pid]/stat</code>)</td>
+            <td>Tally <code>R</code> (running), <code>S</code>/<code>I</code>/<code>D</code> (sleeping), <code>T</code> (stopped), and <code>Z</code> (zombie).</td>
+          </tr>
+          <tr>
+            <td><strong>Line 3:</strong> <code>%Cpu(s)</code> breakdown</td>
+            <td>First line of <code>/proc/stat</code></td>
+            <td>Diff 8 counters against <code>static prev_cpustate[8]</code>; note <code>top</code> prints <code>sy</code> (index 2) before <code>ni</code> (index 1)!</td>
+          </tr>
+          <tr>
+            <td><strong>Lines 4–5:</strong> RAM &amp; Swap</td>
+            <td><code>/proc/meminfo</code></td>
+            <td>Scan labels (<code>MemTotal:</code>, <code>MemFree:</code>, <code>MemAvailable:</code>, <code>SwapTotal:</code>, <code>SwapFree:</code>) with <code>getline()</code> + <code>sscanf()</code>, dividing kB by <code>1024</code> for MiB.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>/* Delta CPU percentage calculation for Line 3 */
+static void show_summary_line3(WINDOW *win)
+{
+    int cpustate[8];
+    static int prev_cpustate[8] = {0};
+    double df[8], sum = 0.0;
+
+    mvwaddstr(win, 2, 0, "%Cpu(s): ");
+    if (get_cpustates(cpustate) != 8) {
+        waddstr(win, "Could not get cpu state information");
+    } else {
+        for (int i = 0; i &lt; 8; i++) {
+            df[i] = (double)(cpustate[i] - prev_cpustate[i]);
+            sum += df[i];
+        }
+        for (int i = 0; i &lt; 8; i++) {
+            df[i] = (sum &gt; 0.0) ? (100.0 * df[i] / sum) : 0.0;
+            prev_cpustate[i] = cpustate[i];
+        }
+        wprintw(win, " %2.1f us, %2.1f sy, %2.1f ni, %2.1f id,"
+                     " %2.1f wa, %2.1f hi, %2.1f si, %2.1f st",
+                df[0], df[2], df[1], df[3], df[4], df[5], df[6], df[7]);
+    }
+    wrefresh(win);
+}</code></pre>
+
+      <h2>2. Per-Process Memory &amp; Single-Pass <code>loadprocs()</code></h2>
+      <p>
+        Per-process memory attributes come from <code>/proc/[pid]/status</code>: <code>VmSize:</code> yields <code>vsize</code>, <code>VmRSS:</code> yields <code>rss</code>, and <code>RssFile: + RssShmem:</code> yields <code>shared</code>. Inside <code>loadprocs()</code>, calling <code>scandir("/proc", &amp;namelist, isprocdir, NULL)</code> avoids scanning <code>/proc</code> twice, while handling two subtle realities:
+      </p>
+      <ul>
+        <li><strong>Ephemeral processes:</strong> A process listed by <code>scandir()</code> may exit before <code>stat("/proc/&lt;pid&gt;/")</code> or <code>fopen()</code> runs—always skip vanished entries gracefully and track actual live count <code>j</code>.</li>
+        <li><strong>Delta CPU matching:</strong> Snapshot each previous process's <code>(pid, utime + stime)</code> before freeing the old table, match matching PIDs (computing <code>cpu_pct = 100.0 * diff[i] / (delaysecs * ticks)</code>), and sum total RSS (or divide by system RAM) for <code>mem_pct</code>.</li>
+      </ul>
+
+      <h2>3. Filtered/Scrolled Rendering &amp; <code>spl_top.c</code> Main Loop (Listing 19-6)</h2>
+      <p>
+        <code>print_procs()</code> starts iterating at <code>i = start</code>, skips entries unless <code>filter == (uid_t)-1 || proclist[i].uid == filter</code>, formats via <code>print_one_proc()</code>, and writes at most <code>COLS</code> characters per row using <code>mvwaddnstr()</code> so wide command names never wrap onto the next line:
+      </p>
+
+      <pre><code>/* Main loop adapted from spl_top.c (Listing 19-6) */
+setup_curses();
+create_windows(&amp;summary_win, &amp;heading_win, &amp;content_win);
+configure_windows(summary_win, heading_win, content_win);
+printtopheadings(fieldtab, printfields, heading);
+mvwaddstr(heading_win, 0, 0, heading);
+wrefresh(heading_win);
+
+loadprocs(&amp;procarray, &amp;numprocs); /* Initial baseline */
+ticks = get_hertz();
+delaysecs = 3;
+delay.tv_sec = delaysecs;
+delay.tv_nsec = 0;
+
+while (!done) {
+    show_summary(summary_win, procarray, numprocs);
+    wclear(content_win);
+    loadprocs(&amp;procarray, &amp;numprocs);
+    sortprocs(procarray, numprocs, fieldtab[sortfield].sortfunc, sortdir);
+    contentlines = getmaxy(content_win);
+    print_procs(content_win, procarray, numprocs, contentlines, startline,
+                filter_uid, printfields);
+    wrefresh(content_win);
+
+    if (iowait(&amp;delay) &gt; 0) {
+        switch (wgetch(content_win)) {
+            case 'q': done = true; break;
+            case 'm': sortfield = MEM;  sortdir = false; startline = 0; break;
+            case 'c': sortfield = CPU;  sortdir = false; startline = 0; break;
+            case 't': sortfield = TIME; sortdir = false; startline = 0; break;
+            case 'p': sortfield = PID;  sortdir = false; startline = 0; break;
+            case 'u': sortfield = USER; sortdir = false; startline = 0; break;
+            case 'r': sortdir = !sortdir;                startline = 0; break;
+            case 'U': filter_uid = pick_user(summary_win, username);
+                      startline = 0; break;
+            case KEY_DOWN:
+                if (startline &lt; numprocs - contentlines) startline++;
+                break;
+            case KEY_UP:
+                if (startline &gt; 0) startline--;
+                break;
+        }
+        wrefresh(heading_win);
+    }
+}
+endwin();</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <strong>Clean Filtering Bug Check:</strong> In the textbook's <code>print_procs()</code> sketch, checking <code>count &lt; numprintlines + start</code> together with row <code>count - start</code> works when <code>filter == -1</code> and <code>count</code> starts at <code>0</code>? Wait: if <code>count</code> starts at <code>0</code> and increments up to <code>numprintlines + start</code>, it tries to draw more lines than <code>win_lines</code>! Maintaining <code>printed = 0</code> (with screen row <code>printed</code> and loop bound <code>printed &lt; win_lines</code>) guarantees filtered views never exceed the content window height and handle scrolling cleanly.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.11</span>
+        <h3>Interactive Column Removal Menu in <code>spl_top.c</code> (Chapter Ex 6)</h3>
+        <p>
+          Extend <code>spl_top.c</code> so pressing <code>C</code> opens a temporary window displaying numbered columns <code>(1) PID</code> through <code>(12) COMMAND</code> and prompts <code>CHOICE:</code> with visible cursor and echo. Entering <code>1..12</code> clears that column's bit in <code>printfields</code> (e.g., <code>printfields &amp;= ~fieldtab[choice - 1].mask</code>), whereas <code>0</code> cancels; afterward delete the popup window, rebuild <code>heading_win</code>, and redraw.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Allocate a temporary modal window <code>WINDOW *col_win = newwin(15, 30, 2, 4)</code>, enable <code>echo(); curs_set(1);</code>, print the 12 choices, and read an integer with <code>wgetnstr()</code> + <code>strtol()</code> (better than unbounded <code>scanw()</code>). Restore <code>noecho(); curs_set(0);</code>, call <code>werase(col_win); delwin(col_win);</code>, call <code>touchwin(summary_win); touchwin(heading_win); touchwin(content_win);</code> so underlying tiled windows repaint over the popup's area, and regenerate <code>heading_win</code> with <code>printtopheadings(fieldtab, printfields, heading)</code>!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.12</span>
+        <h3>Adding <code>-d</code> Refresh Interval &amp; Live <code>SIGWINCH</code> Resize to <code>spl_top</code></h3>
+        <p>
+          Complete <code>spl_top.c</code> with a <code>-d seconds</code> command-line option (defaulting to <code>3</code>, rejecting non-positive intervals) and upgrade <code>SIGWINCH</code> handling so resizing the terminal dynamically tears down and recreates the three tiled windows at the new <code>LINES &times; COLS</code> instead of terminating.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Call <code>unsetenv("LINES"); unsetenv("COLUMNS");</code> before <code>setup_curses()</code>, and handle <code>SIGWINCH</code> via a <code>volatile sig_atomic_t resized = 0;</code> flag rather than terminating inside <code>iowait()</code>! When <code>resized</code> is set after <code>pselect()</code> returns <code>EINTR</code>, reset <code>resized = 0</code>, run <code>endwin(); refresh(); initscr();</code>, delete and recreate the three windows via <code>delwin()</code> + <code>create_windows()</code> + <code>configure_windows()</code>, and clamp <code>startline</code> to the new <code>contentlines</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 19e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../../index.html" data-next-link>Course Index &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

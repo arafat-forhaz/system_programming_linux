@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>17b: Edge vs. Level Triggering &amp; Signal-Driven I/O (O_ASYNC) — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Edge-triggered vs. level-triggered readiness notifications, signal-driven I/O via O_ASYNC and F_SETOWN, draining nonblocking descriptors in sigio_counter.c, and real-time queued signals with F_SETSIG."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-17-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 17 &middot; 17b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 17 &middot; Module 17b</p>
+        <h1>Edge vs. Level Triggering &amp; Signal-Driven I/O (<code>O_ASYNC</code>)</h1>
+        <p>
+          Understanding edge-triggered versus level-triggered readiness, configuring Linux/BSD signal-driven I/O with <code>F_SETOWN</code> and <code>O_ASYNC</code>, tracing signals in <code>sigio_counter.c</code>, and upgrading to real-time signals.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 17 modules">
+          <a href="module-a.html" data-module-id="part-17-a">17a</a>
+          <a href="module-b.html" class="active" data-module-id="part-17-b">17b</a>
+          <a href="module-c.html" data-module-id="part-17-c">17c</a>
+          <a href="module-d.html" data-module-id="part-17-d">17d</a>
+          <a href="module-e.html" data-module-id="part-17-e">17e</a>
+          <a href="module-f.html" data-module-id="part-17-f">17f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Imagine a mailbox with two notification lights. A <strong>level-triggered</strong> light stays lit as long as at least one letter sits inside; an <strong>edge-triggered</strong> chime rings once only when an empty box goes from zero letters to non-empty. Signal-driven I/O uses an edge-triggered chime: if you grab half the mail and leave the rest behind, the chime will not ring again even when more mail arrives!
+        </p>
+      </div>
+
+      <h2>1. Edge-Triggered vs. Level-Triggered Notification</h2>
+      <p>
+        In Linux, an input operation is complete only when bytes move from the device driver into a kernel buffer and then into your process's address space. Before receiving readiness alerts from the kernel, you must distinguish two notification models borrowed from digital electronics:
+      </p>
+      <ul>
+        <li><strong>Edge-triggered notification:</strong> Fires <em>once</em> when a descriptor transitions state (for example, from empty to readable). Suppose 100 bytes arrive in an empty pipe: one notification fires. If you read only 50 bytes—leaving 50 unread—and 100 more bytes arrive later, <em>no new notification fires</em> because the pipe never transitioned out of the readable state.</li>
+        <li><strong>Level-triggered notification:</strong> Fires whenever the descriptor currently satisfies the readiness condition ("has data to read" or "has buffer space to write"). As long as those 50 bytes remain in the pipe, any wait call returns immediately.</li>
+      </ul>
+
+      <h2>2. How Signal-Driven I/O Works (and Why It Is Semi-Asynchronous)</h2>
+      <p>
+        With <strong>signal-driven I/O</strong>, your process asks the kernel to send a signal (<code>SIGIO</code> by default) whenever I/O becomes possible on an open file descriptor—including end-of-file on terminals. Despite the flag name <code>O_ASYNC</code>, this is <strong>only semi-asynchronous</strong>:
+      </p>
+      <ol>
+        <li>The device driver transfers arriving bytes into the kernel buffer while your process continues other work.</li>
+        <li>The kernel delivers <code>SIGIO</code> to notify your process that bytes are waiting in kernel space.</li>
+        <li>Your process still must execute synchronous <code>read()</code> calls to copy those bytes into its own address space (Figures 17-1 and 17-2).</li>
+      </ol>
+      <p>
+        Signal-driven I/O works only on terminals, pseudoterminals, sockets, pipes, and FIFOs (terminals do not support signal-driven output), and it is specific to Linux and BSD—having been dropped from POSIX after early POSIX.1g drafts.
+      </p>
+
+      <h2>3. The Five-Step Setup &amp; Why <code>O_NONBLOCK</code> Is Mandatory</h2>
+      <p>
+        Enabling signal-driven reading safely requires a strict order of operations:
+      </p>
+      <ol>
+        <li><strong>Install the signal handler first</strong> for <code>SIGIO</code> via <code>sigaction()</code> so no early signal hits the default termination disposition.</li>
+        <li><strong>Assign signal ownership</strong> via <code>fcntl(fd, F_SETOWN, getpid())</code> so the kernel knows which process receives signals for <code>fd</code>.</li>
+        <li><strong>Enable <code>O_ASYNC</code> and <code>O_NONBLOCK</code></strong> together using <code>fcntl(fd, F_SETFL, flagset | O_ASYNC | O_NONBLOCK)</code>.</li>
+        <li><strong>Run normal work</strong> until the signal handler sets a flag.</li>
+        <li><strong>Drain all available data</strong> in a loop until <code>read()</code> fails with <code>EAGAIN</code>.</li>
+      </ol>
+
+      <pre><code>static void setup_fd(int fd)
+{
+    int flagset = fcntl(fd, F_GETFL);
+    if (flagset == -1)
+        fatal_error(errno, "fcntl F_GETFL");
+    if (fcntl(fd, F_SETFL, flagset | O_ASYNC | O_NONBLOCK) == -1)
+        fatal_error(errno, "fcntl F_SETFL");
+    if (fcntl(fd, F_SETOWN, getpid()) == -1)
+        fatal_error(errno, "fcntl F_SETOWN");
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Why combine <code>O_ASYNC</code> with <code>O_NONBLOCK</code>? Because <code>SIGIO</code> is <strong>edge-triggered</strong> and carries no byte count. You must loop calling <code>read()</code> until the kernel buffer is completely empty—otherwise future arrivals may not trigger another signal. Without <code>O_NONBLOCK</code>, the final <code>read()</code> that finds an empty buffer would block indefinitely, defeating signal-driven I/O!
+        </p>
+      </div>
+
+      <h2>4. Watching When Signals Fire: <code>sigio_counter.c</code> (Listing 17-2)</h2>
+      <p>
+        Listing 17-2 counts how many <code>SIGIO</code> signals arrive on <code>STDIN_FILENO</code> and prints each byte read. Notice how the main loop shields the non-async-signal-safe <code>printf()</code> inside the drain loop by blocking <code>SIGIO</code> with <code>sigprocmask()</code> while reading:
+      </p>
+
+      <pre><code>/* sigio_counter.c (adapted from Listing 17-2) */
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdbool.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;unistd.h&gt;
+
+static volatile sig_atomic_t input_ready = 0;
+static volatile sig_atomic_t sigio_count = 0;
+
+static void on_input(int signum)
+{
+    (void)signum;
+    input_ready = 1;
+    sigio_count++;
+}
+
+int main(void)
+{
+    struct sigaction sigact;
+    sigset_t blockedsigs;
+    char ch;
+    bool finished = false;
+
+    sigemptyset(&amp;blockedsigs);
+    sigaddset(&amp;blockedsigs, SIGIO);
+
+    sigact.sa_handler = on_input;
+    sigact.sa_flags = SA_RESTART;
+    sigemptyset(&amp;sigact.sa_mask);
+    if (sigaction(SIGIO, &amp;sigact, NULL) == -1) {
+        perror("sigaction");
+        return EXIT_FAILURE;
+    }
+
+    setup_fd(STDIN_FILENO);
+
+    while (!finished) {
+        pause();
+        if (input_ready) {
+            input_ready = 0;
+            sigprocmask(SIG_BLOCK, &amp;blockedsigs, NULL);
+            while (read(STDIN_FILENO, &amp;ch, 1) &gt; 0 &amp;&amp; !finished) {
+                if (ch == 'q')
+                    finished = true;
+                printf("SIGIO count = %d; current char = %c\n",
+                       (int)sigio_count, ch);
+            }
+            sigprocmask(SIG_UNBLOCK, &amp;blockedsigs, NULL);
+        }
+    }
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Typing <code>abc</code> followed by <code>ENTER</code> produces four lines of output (<code>a</code>, <code>b</code>, <code>c</code>, and <code>\n</code>), all stamped with <code>SIGIO count = 1</code>! Because the terminal starts in canonical mode, the kernel emits one <code>SIGIO</code> precisely when <code>ENTER</code> makes the entire line readable.
+      </p>
+
+      <h2>5. Real-Time Signals vs. Standard <code>SIGIO</code></h2>
+      <p>
+        Standard <code>SIGIO</code> has two serious limitations under heavy load or multi-descriptor servers:
+      </p>
+      <ul>
+        <li><strong>No queuing:</strong> Like any standard signal, multiple <code>SIGIO</code> deliveries arriving while <code>SIGIO</code> is blocked collapse into one pending signal—burst events can be lost.</li>
+        <li><strong>No descriptor identity:</strong> A standard <code>SIGIO</code> handler cannot tell <em>which</em> file descriptor became ready, forcing the program to inspect every open descriptor.</li>
+      </ul>
+      <p>
+        Linux solves both via the GNU extension <code>fcntl(fd, F_SETSIG, SIGRTMIN)</code> (requires <code>#define _GNU_SOURCE</code>). Real-time signals (<code>SIGRTMIN</code>..<code>SIGRTMAX</code>) are queued in FIFO order, and when caught with <code>SA_SIGINFO</code>, the kernel populates <code>siginfo_t</code> with <code>si-&gt;si_fd</code> (the exact ready descriptor) and <code>si-&gt;si_code</code> (such as <code>POLL_IN</code> or <code>POLL_OUT</code>).
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.3</span>
+        <h3>Real-Time Signal Delivery with <code>SIGRTMIN</code> &amp; <code>SA_SIGINFO</code> (Chapter Ex 1)</h3>
+        <p>
+          Modify <code>sigio_counter.c</code> to define <code>_GNU_SOURCE</code>, switch from <code>SIGIO</code> to <code>SIGRTMIN</code> using <code>fcntl(STDIN_FILENO, F_SETSIG, SIGRTMIN)</code>, convert <code>on_input</code> to a three-argument <code>SA_SIGINFO</code> handler, and record and print <code>si_fd</code> and <code>si_code</code> for each arriving signal.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Configure <code>sigact.sa_sigaction = on_input;</code> and <code>sigact.sa_flags = SA_RESTART | SA_SIGINFO;</code>, registering it on <code>SIGRTMIN</code> (and add <code>SIGRTMIN</code> to <code>blockedsigs</code>). Store <code>last_fd = si-&gt;si_fd;</code> and <code>last_code = si-&gt;si_code;</code> inside volatile <code>sig_atomic_t</code> globals inside the handler, then print them outside after <code>pause()</code> wakes up. Verify <code>si_fd == 0</code> (<code>STDIN_FILENO</code>) and <code>si_code == POLL_IN</code>!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.4</span>
+        <h3>Observing Edge-Triggered Stalls Without Draining</h3>
+        <p>
+          In <code>sigio_counter.c</code>, replace the inner <code>while (read(...))</code> loop with a single <code>if (read(STDIN_FILENO, &amp;ch, 1) &gt; 0)</code> call. Run the program, type <code>abc</code> + <code>ENTER</code>, then type <code>def</code> + <code>ENTER</code>. Explain why <code>b</code> and <code>c</code> are stranded until new lines arrive (or why only one byte drains per line).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because <code>O_ASYNC</code> is edge-triggered, reading only <code>'a'</code> leaves <code>'b'</code>, <code>'c'</code>, and <code>'\n'</code> inside the tty input queue—so the descriptor stays in the "readable" state. On Linux, subsequent lines either fail to re-trigger a rising edge or only advance one character per explicit event, leaving buffered characters behind unless every <code>SIGIO</code> handler loop drains until <code>EAGAIN</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 17a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 17c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

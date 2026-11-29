@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>19e: Designing spl_top (Part 1): Architecture, pselect() &amp; Table-Driven Sorting — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing spl_top.c: requirements, three tiled ncurses windows (summary_win, heading_win with wstandout, content_win with scrollok FALSE), race-free signal handling and refresh timing via pselect() in iowait(), extending procstat, fieldtab[], and reentrant qsort_r()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-19-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 19 &middot; 19e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 19 &middot; Module 19e</p>
+        <h1>Designing <code>spl_top</code> (Part 1): Architecture, <code>pselect()</code> &amp; Sorting</h1>
+        <p>
+          Synthesizing signals, <code>/proc</code> parsing, <code>pselect()</code> multiplexing, and tiled <code>ncurses</code> windows into our capstone utility—starting with window layout, race-free refresh timing, and table-driven column sorting.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 19 modules">
+          <a href="module-a.html" data-module-id="part-19-a">19a</a>
+          <a href="module-b.html" data-module-id="part-19-b">19b</a>
+          <a href="module-c.html" data-module-id="part-19-c">19c</a>
+          <a href="module-d.html" data-module-id="part-19-d">19d</a>
+          <a href="module-e.html" class="active" data-module-id="part-19-e">19e</a>
+          <a href="module-f.html" data-module-id="part-19-f">19f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Unlike <code>spl_ps</code>, which streamed each <code>/proc/[pid]</code> straight to standard output in one pass, <code>spl_top</code> must <strong>separate collection, sorting, and rendering</strong>—refreshing every 3 seconds while responding instantly to sort keys (<code>c</code>, <code>m</code>, <code>p</code>, <code>t</code>, <code>u</code>, <code>r</code>), user filters (<code>U</code>), and scrolling (<code>KEY_UP</code>/<code>KEY_DOWN</code>) without ever dropping a terminating signal mid-redraw.
+        </p>
+      </div>
+
+      <h2>1. Three-Window Tiled Layout &amp; Configuration</h2>
+      <p>
+        Matching the layout of Linux's <code>top</code>, <code>spl_top</code> hides <code>stdscr</code> completely beneath three non-overlapping horizontal windows spanning full width <code>COLS</code>:
+      </p>
+      <ul>
+        <li><strong><code>summary_win</code> (rows <code>0..5</code>, <code>SUMMARY_HEIGHT = 6</code>):</strong> Displays system uptime/load, task counts, CPU %, memory, swap, and reserves line 6 for interactive prompts (<code>Enter a username (blank for all):</code>).</li>
+        <li><strong><code>heading_win</code> (row <code>6</code>, 1 line):</strong> Displays the reverse-video column header bar via <code>wstandout(heading_win)</code>.</li>
+        <li><strong><code>content_win</code> (rows <code>7..LINES-1</code>):</strong> Displays sorted processes, with <code>scrollok(cnt_win, FALSE)</code> (so our program controls scrolling, not Curses) and <code>keypad(cnt_win, TRUE)</code> (for arrow keys).</li>
+      </ul>
+
+      <pre><code>#define SUMMARY_HEIGHT 6
+
+static void setup_curses(void)
+{
+    initscr();
+    cbreak();
+    noecho();
+    curs_set(0); /* Hide cursor globally (except when prompting username) */
+}
+
+static void create_windows(WINDOW **sum_win, WINDOW **head_win, WINDOW **cnt_win)
+{
+    if (!(*sum_win = newwin(SUMMARY_HEIGHT, COLS, 0, 0)))
+        cleanup_exit(-1, "Could not create summary window.");
+    if (!(*head_win = newwin(1, COLS, SUMMARY_HEIGHT, 0)))
+        cleanup_exit(-1, "Could not create heading window.");
+    if (!(*cnt_win = newwin(LINES - SUMMARY_HEIGHT - 1, COLS, SUMMARY_HEIGHT + 1, 0)))
+        cleanup_exit(-1, "Could not create content window.");
+}
+
+static void configure_windows(WINDOW *sum_win, WINDOW *head_win, WINDOW *cnt_win)
+{
+    scrollok(sum_win, FALSE);
+    wstandout(head_win);
+    scrollok(cnt_win, FALSE);
+    keypad(cnt_win, TRUE);
+}</code></pre>
+
+      <h2>2. Race-Free Input + Periodic Refresh with <code>pselect()</code> (Listing 19-5)</h2>
+      <p>
+        Instead of polling or setting an interval timer with <code>SIGALRM</code>, <code>spl_top</code> blocks all terminating signals with <code>sigprocmask(SIG_BLOCK, &amp;sigmask, NULL)</code> outside the wait point, then passes an <em>empty</em> mask to <code>pselect(1, &amp;fds, NULL, NULL, ts, &amp;empty_mask)</code> inside <code>iowait()</code>. That single call solves three problems simultaneously:
+      </p>
+      <ul>
+        <li><strong>Atomic signal safety:</strong> Caught signals only ever run while blocked inside <code>pselect()</code>, never while updating Curses data structures or heap arrays.</li>
+        <li><strong>Instant key responsiveness:</strong> When <code>STDIN_FILENO</code> becomes readable, <code>pselect()</code> returns <code>&gt; 0</code> immediately.</li>
+        <li><strong>Free 3-second refresh timer:</strong> If no key arrives before <code>ts</code> expires, <code>pselect()</code> returns <code>0</code> and the loop refreshes the screen cleanly!</li>
+      </ul>
+
+      <pre><code>/* Adapted from iowait() (Listing 19-5 context) */
+static int iowait(struct timespec *ts)
+{
+    fd_set fds;
+    sigset_t empty_mask;
+    char mssge[32];
+
+    FD_ZERO(&amp;fds);
+    FD_SET(STDIN_FILENO, &amp;fds);
+    sigemptyset(&amp;empty_mask);
+
+    int rc = pselect(STDIN_FILENO + 1, &amp;fds, NULL, NULL, ts, &amp;empty_mask);
+    if (rc &lt; 0) {
+        if (errno != EINTR)
+            cleanup_exit(errno, "pselect");
+        if (caught_signal) { /* volatile sig_atomic_t set by signal handler */
+            snprintf(mssge, sizeof(mssge), "Caught signal %d", (int)sigcaught);
+            cleanup_exit(-1, mssge);
+        }
+        return 0; /* Non-fatal EINTR (e.g., SIGSTOP/SIGCONT) */
+    }
+    return rc;
+}</code></pre>
+
+      <h2>3. Table-Driven Columns, Bitmasks &amp; <code>qsort_r()</code></h2>
+      <p>
+        We extend <code>procstat</code> from Part 10 with <code>long rss</code>, <code>long shared</code>, <code>double cpu_pct</code>, and <code>double mem_pct</code>, and describe all 12 columns (<code>PID</code> through <code>COMMAND</code>) inside one descriptor table <code>fieldtab[]</code> indexed by <code>enum field_t</code>. Each column carries its format specifier, heading string, bitmask (<code>F_PID = 1 &lt;&lt; PID</code>, ..., <code>F_ALL = 07777</code>), and comparator pointer for GNU's reentrant <code>qsort_r()</code>—whose <code>void *arg</code> parameter passes the ascending/descending boolean flag without global state:
+      </p>
+
+      <pre><code>typedef int (*compar_t)(const void *, const void *, void *);
+typedef int fieldmask;
+
+typedef struct {
+    const char *name;
+    fieldmask   mask;
+    const char *fmt;
+    const char *colheading;
+    const char *headingfmt;
+    int         width;
+    compar_t    sortfunc;
+} field;
+
+enum field_t { PID, USER, PR, NI, VIRT, RES, SHR, S, CPU, MEM, TIME, COMMAND };
+#define F_PID     (1 &lt;&lt; PID)
+/* ... F_USER .. F_COMMAND ... */
+#define F_ALL     07777
+
+/* Print active column headings in order using bitmask fmask */
+static void printtopheadings(const field *ftab, fieldmask fmask, char *buf)
+{
+    buf[0] = '\0';
+    for (int i = PID; i &lt;= COMMAND; i++) {
+        if (fmask &amp; ftab[i].mask)
+            sprintf(buf + strlen(buf), ftab[i].headingfmt, ftab[i].colheading);
+    }
+}</code></pre>
+
+      <p>
+        With <code>fieldtab[sortfield].sortfunc</code> populated for sortable fields (<code>pid_cmp</code>, <code>user_cmp</code>, <code>vsize_cmp</code>, <code>cpu_pct_cmp</code>, <code>mem_pct_cmp</code>, <code>time_cmp</code>), sorting by any column in either direction takes one line:
+      </p>
+      <pre><code>static void sortprocs(procstat *procarray, int nprocs, compar_t cmpfunc, bool increasing)
+{
+    qsort_r(procarray, (size_t)nprocs, sizeof(procstat), cmpfunc, &amp;increasing);
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <strong>Comparator Pitfall:</strong> Notice that a naive C expression like <code>(a-&gt;cpu_pct &gt; b-&gt;cpu_pct)</code> only returns <code>0</code> or <code>1</code> (never <code>-1</code>!), which violates strict weak ordering in <code>qsort_r()</code>! Always write proper three-way float comparisons: <code>int cmp = (pa-&gt;cpu_pct &gt; pb-&gt;cpu_pct) - (pa-&gt;cpu_pct &lt; pb-&gt;cpu_pct); return increasing ? cmp : -cmp;</code>, and likewise avoid signed subtraction overflow on large integer fields like <code>vsize</code>.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.9</span>
+        <h3>Implementing Strict-Ordering <code>qsort_r()</code> Comparators</h3>
+        <p>
+          Write all six <code>compar_t</code> functions for <code>fieldtab[]</code>—<code>pid_cmp</code>, <code>user_cmp</code>, <code>vsize_cmp</code>, <code>cpu_pct_cmp</code>, <code>mem_pct_cmp</code>, and <code>time_cmp</code>—guaranteeing strict <code>{-1, 0, +1}</code> weak ordering, zero integer overflow on <code>unsigned long</code> virtual sizes, and stable tie-breaking by <code>pid</code> when primary keys match.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Define helper macros or inline comparisons: for numbers, <code>int r = (x &gt; y) - (x &lt; y);</code> gives exact <code>-1</code>, <code>0</code>, or <code>+1</code> without overflow. For <code>time_cmp</code>, compare total ticks <code>(utime + stime)</code>. Apply <code>bool asc = *(const bool *)dir;</code> and return <code>asc ? r : -r</code> (falling back to <code>pid</code> tie-breaking if <code>r == 0</code>).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.10</span>
+        <h3>Horizontal Scrolling in <code>spl_top.c</code> (Chapter Ex 5)</h3>
+        <p>
+          Add horizontal scrolling to <code>spl_top.c</code>: pressing <code>KEY_LEFT</code> shifts the heading and every process line left by one column (revealing long <code>COMMAND</code> names while space-padding the right edge if needed), and pressing <code>KEY_RIGHT</code> shifts them back right until column offset <code>0</code> is reached (beyond which <code>KEY_RIGHT</code> has no effect).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Wait—read the textbook's coordinate phrasing carefully! Maintaining an integer <code>int hoffset = 0;</code> (number of leftmost characters skipped from each formatted row buffer) makes both windows trivial: on <code>KEY_LEFT</code>, increment <code>hoffset++</code> (if shorter lines than <code>COLS</code> remain); on <code>KEY_RIGHT</code>, if <code>hoffset &gt; 0</code> decrement <code>hoffset--</code>. When rendering <code>heading</code> and <code>psline</code>, pass <code>(len &gt; hoffset) ? line + hoffset : ""</code> to <code>mvwaddnstr(..., COLS)</code> after clearing each row!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 19d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 19f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

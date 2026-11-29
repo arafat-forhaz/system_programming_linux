@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>15b: Pthreads Overview &amp; Lifecycle (create, exit, join) — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Overview of the POSIX threads library, Pthreads primitive mapping, compiling with -pthread, pthread_create(), pthread_exit() vs. exit(), and collecting exit statuses safely with pthread_join()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-15-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 15 &middot; 15b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 15 &middot; Module 15b</p>
+        <h1>Pthreads Overview &amp; Lifecycle (<code>create</code>, <code>exit</code>, <code>join</code>)</h1>
+        <p>
+          Navigating the four Pthreads function groups, compiling with <code>-pthread</code>, starting threads with <code>pthread_create()</code>, avoiding fatal <code>exit()</code> traps, and reaping threads cleanly with <code>pthread_join()</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 15 modules">
+          <a href="module-a.html" data-module-id="part-15-a">15a</a>
+          <a href="module-b.html" class="active" data-module-id="part-15-b">15b</a>
+          <a href="module-c.html" data-module-id="part-15-c">15c</a>
+          <a href="module-d.html" data-module-id="part-15-d">15d</a>
+          <a href="module-e.html" data-module-id="part-15-e">15e</a>
+          <a href="module-f.html" data-module-id="part-15-f">15f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Whereas <code>fork()</code> clones the caller mid-function and leaves both parent and child running the exact same lines after the call, <code>pthread_create()</code> launches a fresh thread directly into a dedicated C function <code>start_routine(arg)</code>—much closer to hiring a specialist for one named task and waiting for their report with <code>pthread_join()</code>.
+        </p>
+      </div>
+
+      <h2>1. The Pthreads API Landscape &amp; Build Flags</h2>
+      <p>
+        POSIX defines more than 100 <code>pthread_*</code> functions divided across four functional groups: <strong>thread management</strong> (creation, joining, detaching, attributes, scheduling), <strong>mutexes</strong> (mutual exclusion locks), <strong>condition variables</strong> (event signaling between threads), and <strong>synchronization primitives</strong> (read-write locks and barriers). Every source file using Pthreads includes <code>&lt;pthread.h&gt;</code> and must be compiled and linked with <code>-pthread</code> (rather than legacy <code>-lpthread</code>, because <code>-pthread</code> enables both thread-safe preprocessor macros like <code>_REENTRANT</code> and the thread runtime).
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Process Primitive</th>
+            <th>Pthreads Equivalent</th>
+            <th>Role</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>fork()</code></td>
+            <td><code>pthread_create()</code></td>
+            <td>Creates a new execution flow running a start function</td>
+          </tr>
+          <tr>
+            <td><code>exit()</code></td>
+            <td><code>pthread_exit()</code></td>
+            <td>Terminates only the calling thread (not peer threads)</td>
+          </tr>
+          <tr>
+            <td><code>waitpid()</code></td>
+            <td><code>pthread_join()</code></td>
+            <td>Blocks until a specific joinable thread exits and collects its status</td>
+          </tr>
+          <tr>
+            <td><code>getpid()</code></td>
+            <td><code>pthread_self()</code></td>
+            <td>Returns the calling thread's <code>pthread_t</code> identifier</td>
+          </tr>
+          <tr>
+            <td><code>kill()</code></td>
+            <td><code>pthread_cancel()</code></td>
+            <td>Requests cancellation/termination of another thread</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        POSIX also introduces opaque data types (typically exposed via <code>&lt;sys/types.h&gt;</code> and <code>&lt;pthread.h&gt;</code>), including <code>pthread_t</code> (thread handle), <code>pthread_attr_t</code>, <code>pthread_mutex_t</code>, <code>pthread_cond_t</code>, <code>pthread_rwlock_t</code>, <code>pthread_barrier_t</code>, and <code>pthread_spinlock_t</code>.
+      </p>
+
+      <h2>2. Creating, Exiting &amp; Joining Threads</h2>
+      <pre><code>#include &lt;pthread.h&gt;
+
+int  pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                    void *(*start_routine)(void *), void *arg);
+void pthread_exit(void *retval);
+int  pthread_join(pthread_t thread, void **retval);</code></pre>
+
+      <p>
+        Passing <code>NULL</code> for <code>attr</code> selects default thread attributes (joinable, default stack size). Notice the signature of <code>start_routine</code>: it accepts one <code>void *</code> argument (<code>arg</code>) and returns a <code>void *</code>.
+      </p>
+      <p>
+        A thread terminates either by returning from its start function or by calling <code>pthread_exit(retval)</code>—which triggers any thread cleanup handlers registered with <code>pthread_cleanup_push()</code> in LIFO order and frees thread-private resources (without closing process-shared descriptors or mutexes). Be careful never to return or pass a pointer to a local stack variable inside <code>retval</code>, because that thread's stack becomes invalid the instant it exits; store results in a global, heap allocation, or cast integer value.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <strong>Two critical Pthreads rules:</strong> (1) Unlike POSIX syscalls that return <code>-1</code> and set <code>errno</code>, <code>pthread_*()</code> functions return <code>0</code> on success and a positive error code directly (<code>strerror(rc)</code>)—checking <code>errno</code> after a failed <code>pthread_create()</code> reads stale garbage! (2) Calling <code>exit()</code> in <em>any</em> thread—or returning from <code>main()</code>—kills the entire process and every running worker thread; calling <code>pthread_exit(NULL)</code> in <code>main()</code> terminates only the main thread so workers keep running until the last thread exits.
+        </p>
+      </div>
+
+      <p>
+        Unless created detached, every finished thread lingers as a <strong>zombie thread</strong> consuming kernel resources until another thread reaps it with <code>pthread_join(thread, &amp;status)</code>. Unlike <code>waitpid(-1, ...)</code>, <code>pthread_join()</code> cannot wait for "any" thread—you must supply the exact target <code>pthread_t</code>, avoid joining a detached thread or joining the same thread twice, and never call <code>pthread_join(pthread_self(), ...)</code>.
+      </p>
+
+      <h2>3. First Pthreads Program: <code>pthread_create_demo.c</code> (Listing 15-1)</h2>
+      <pre><code>/* pthread_create_demo.c (adapted from Listing 15-1) */
+#include &lt;pthread.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+
+static void *hello_world(void *world)
+{
+    intptr_t exit_value = 0;
+    printf("Hello world from %s!\n", (const char *)world);
+    pthread_exit((void *)exit_value);
+}
+
+int main(void)
+{
+    pthread_t newthread;
+    void *status = NULL;
+    int rc;
+
+    rc = pthread_create(&amp;newthread, NULL, hello_world, "Pluto");
+    if (rc != 0) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+        return EXIT_FAILURE;
+    }
+
+    rc = pthread_join(newthread, &amp;status);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_join: %s\n", strerror(rc));
+        return EXIT_FAILURE;
+    }
+
+    printf("Child exited with status %ld\n", (long)(intptr_t)status);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Notice how clean <code>void *status</code> plus <code>intptr_t</code> is under ISO C strict aliasing rules compared to passing <code>(void **)(&amp;long_var)</code>: <code>pthread_join()</code> writes a <code>void *</code> cleanly into <code>status</code>, which we then convert back via <code>(intptr_t)status</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.3</span>
+        <h3>Returning Heap Results vs. Stack Corruption</h3>
+        <p>
+          Write a program where a worker thread computes the sum of integers from <code>1</code> to <code>N</code> (passed via <code>arg</code>), allocates an <code>int *res = malloc(sizeof(int))</code> on the heap, stores the sum there, and returns <code>res</code> via <code>pthread_exit(res)</code>. Join the thread in <code>main()</code>, print the value, and <code>free(res)</code>. Then observe under AddressSanitizer (<code>-fsanitize=address</code>) what happens if the thread mistakenly returns the address of a stack-local <code>int</code> instead.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Compile with <code>gcc -Wall -Wextra -pthread -fsanitize=address</code>. Passing <code>(void *)(intptr_t)N</code> in <code>pthread_create()</code> avoids allocating input memory, while allocating <code>int *res = malloc(sizeof(*res))</code> inside the worker keeps the result alive after the thread's stack vanishes. If you return <code>&amp;local_sum</code> instead, the compiler warns about returning a stack address and AddressSanitizer flags a <code>stack-use-after-return</code> or corrupted read once <code>main()</code> dereferences <code>*status</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.4</span>
+        <h3>Observing <code>return</code> vs. <code>pthread_exit()</code> in <code>main()</code></h3>
+        <p>
+          Modify <code>pthread_create_demo.c</code> so <code>hello_world()</code> sleeps for 2 seconds before printing its greeting, remove <code>pthread_join()</code>, and compare running <code>main()</code> with <code>return EXIT_SUCCESS;</code> versus <code>pthread_exit(NULL);</code> at the end of <code>main()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            With <code>return EXIT_SUCCESS;</code> in <code>main()</code>, the C runtime calls <code>exit(0)</code> immediately, tearing down the entire process before <code>hello_world()</code> ever wakes from <code>sleep(2)</code>—nothing is printed! Replacing <code>return</code> with <code>pthread_exit(NULL);</code> exits only the main thread while keeping the process alive until <code>hello_world()</code> finishes its 2-second sleep, prints <code>Hello world from Pluto!</code>, and exits cleanly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 15a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 15c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

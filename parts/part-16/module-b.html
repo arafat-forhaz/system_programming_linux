@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>16b: Condition Variables: Avoiding Busy-Waits, Spurious Wake-Ups &amp; Timed Waits — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Why polling under a mutex wastes CPU, condition variable internals (queue + bound mutex), pthread_cond_wait() atomicity, spurious wake-ups requiring while loops, lost signals, and pthread_condattr_t."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-16-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 16 &middot; 16b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 16 &middot; Module 16b</p>
+        <h1>Condition Variables: Avoiding Busy-Waits, Spurious Wake-Ups &amp; Timed Waits</h1>
+        <p>
+          How threads sleep cleanly until shared state changes: atomic unlock-and-sleep in <code>pthread_cond_wait()</code>, why predicates must always sit in a <code>while</code> loop, and configuring timed or process-shared waits.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 16 modules">
+          <a href="module-a.html" data-module-id="part-16-a">16a</a>
+          <a href="module-b.html" class="active" data-module-id="part-16-b">16b</a>
+          <a href="module-c.html" data-module-id="part-16-c">16c</a>
+          <a href="module-d.html" data-module-id="part-16-d">16d</a>
+          <a href="module-e.html" data-module-id="part-16-e">16e</a>
+          <a href="module-f.html" data-module-id="part-16-f">16f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Polling a shared buffer with only a mutex is like walking up to a bakery window every two milliseconds to check if bread is ready—burning energy and blocking the baker from stocking the shelf! A <strong>condition variable</strong> lets the customer hand back the shop key and nap on a bench until the baker rings a bell when fresh bread arrives.
+        </p>
+      </div>
+
+      <h2>1. Why Mutexes Alone Waste CPU Cycles</h2>
+      <p>
+        Suppose a consumer thread shares a ring buffer with a producer under <code>buf_mutex</code>. Using only a mutex, the consumer can lock the mutex, check <code>if (count &gt; 0)</code>, find it empty, and unlock—repeating millions of times per second in a hot spin loop that steals CPU time and contends with the producer!
+      </p>
+      <p>
+        A <strong>condition variable</strong> (<code>pthread_cond_t</code>) solves this cleanly by binding two conceptual pieces together (Figure 16-3): a <strong>queue of waiting threads</strong> and a reference to <strong>one associated mutex</strong> that guards the Boolean predicate (for example, <code>count &gt; 0</code> or <code>count &lt; BUF_SIZE</code>). The programmer—not the library—maintains the invariant linking that predicate, its mutex, and the condition variable.
+      </p>
+
+      <h2>2. Condition Variable API &amp; Atomic Wait Semantics</h2>
+      <pre><code>#include &lt;pthread.h&gt;
+
+pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+int pthread_cond_init(pthread_cond_t *restrict cond,
+                      const pthread_condattr_t *restrict attr);
+int pthread_cond_destroy(pthread_cond_t *cond);
+
+int pthread_cond_wait(pthread_cond_t *restrict cond,
+                      pthread_mutex_t *restrict mutex);
+int pthread_cond_timedwait(pthread_cond_t *restrict cond,
+                           pthread_mutex_t *restrict mutex,
+                           const struct timespec *restrict abstime);
+
+int pthread_cond_signal(pthread_cond_t *cond);     /* Wake at least 1 waiter */
+int pthread_cond_broadcast(pthread_cond_t *cond);  /* Wake all waiters */</code></pre>
+
+      <p>
+        Before calling <code>pthread_cond_wait(&amp;cond, &amp;mutex)</code>, the calling thread <strong>must already own <code>mutex</code></strong>. Inside <code>pthread_cond_wait()</code>, the library atomically (1) unlocks <code>mutex</code> and (2) places the thread asleep on <code>cond</code>'s wait queue—preventing any window where another thread could acquire the mutex, change the state, and fire <code>pthread_cond_signal()</code> before the waiter went to sleep!
+      </p>
+      <p>
+        When another thread calls <code>pthread_cond_signal()</code> (waking one waiter) or <code>pthread_cond_broadcast()</code> (waking all waiters, which then compete to reacquire the lock one by one), the awakened thread automatically <strong>reacquires <code>mutex</code> before <code>pthread_cond_wait()</code> returns</strong>. Meanwhile, <code>pthread_cond_timedwait()</code> behaves identically except it returns <code>ETIMEDOUT</code> if the absolute timestamp <code>abstime</code> passes first.
+      </p>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <strong>Three unbreakable condition variable rules:</strong>
+          (1) <strong>Always wait inside a <code>while</code> loop</strong>, never an <code>if</code> statement! POSIX explicitly permits <em>spurious wake-ups</em> (a waiter returning from <code>pthread_cond_wait()</code> even though the condition is still false or another thread consumed the item first).
+          (2) <strong>Signals are not saved:</strong> calling <code>pthread_cond_signal()</code> when zero threads are waiting does nothing—a thread that calls <code>pthread_cond_wait()</code> afterward stays blocked until a future signal arrives.
+          (3) <strong>One mutex per condition variable:</strong> while threads are blocked on <code>cond</code>, every waiter must pass the exact same <code>mutex</code>.
+        </p>
+      </div>
+
+      <h2>3. Canonical Wait/Signal Idiom &amp; Attributes</h2>
+      <pre><code>/* Waiting safely for a predicate */
+pthread_mutex_lock(&amp;buf_mutex);
+while (count == BUF_SIZE)
+    pthread_cond_wait(&amp;space_available, &amp;buf_mutex);
+/* Predicate (count &lt; BUF_SIZE) is guaranteed true while holding buf_mutex */
+add_item(item);
+pthread_cond_signal(&amp;data_available);
+pthread_mutex_unlock(&amp;buf_mutex);</code></pre>
+
+      <p>
+        Notice that signaling while holding <code>buf_mutex</code> ensures deterministic scheduling (no race on condition teardown), while unlocking right afterward lets the awakened consumer immediately reacquire <code>buf_mutex</code>.
+      </p>
+      <p>
+        If you need <code>pthread_cond_timedwait()</code> without jumping forward or backward on wall-clock NTP adjustments, configure a <code>pthread_condattr_t</code> to use <code>CLOCK_MONOTONIC</code> via <code>pthread_condattr_setclock(&amp;cattr, CLOCK_MONOTONIC)</code>—or set <code>PTHREAD_PROCESS_SHARED</code> with <code>pthread_condattr_setpshared()</code> when placing a condition variable inside shared memory (Chapter 12). Never destroy a condition variable while any thread remains blocked on it.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.3</span>
+        <h3>Demonstrating Lost Signals vs. State Predicates</h3>
+        <p>
+          Write a two-thread program with a <code>ready</code> integer flag, a mutex, and a condition variable. First, deliberately have Thread A call <code>pthread_cond_signal()</code> <em>before</em> Thread B sleeps for 100 ms and calls <code>pthread_cond_wait()</code> without checking <code>while (!ready)</code>—and observe the deadlock. Then fix it using the canonical <code>while (!ready)</code> predicate loop.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Without testing <code>while (!ready)</code> under the mutex, Thread B calls <code>pthread_cond_wait()</code> after Thread A's signal has already vanished into thin air, hanging forever. When Thread A sets <code>ready = 1;</code> under the mutex before signaling and Thread B loops <code>while (!ready) pthread_cond_wait(&amp;cond, &amp;mtx);</code>, Thread B sees <code>ready == 1</code> immediately and skips waiting altogether—no signal can ever be lost!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.4</span>
+        <h3>Monotonic Timed Wait with <code>pthread_cond_timedwait()</code></h3>
+        <p>
+          Initialize a <code>pthread_cond_t</code> using <code>pthread_condattr_setclock(&amp;cattr, CLOCK_MONOTONIC)</code>, compute an absolute deadline 1.5 seconds in the future with <code>clock_gettime(CLOCK_MONOTONIC, &amp;ts)</code> (normalizing <code>tv_nsec &gt;= 1000000000L</code>), and call <code>pthread_cond_timedwait()</code> when no producer signals, verifying it returns <code>ETIMEDOUT</code> cleanly after 1.5 seconds.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Add <code>1</code> to <code>ts.tv_sec</code> and <code>500000000L</code> to <code>ts.tv_nsec</code>; if <code>ts.tv_nsec &gt;= 1000000000L</code>, carry <code>1</code> into <code>ts.tv_sec</code> and subtract <code>1000000000L</code>. Remember that if you omit <code>pthread_condattr_setclock(&amp;cattr, CLOCK_MONOTONIC)</code>, <code>pthread_cond_timedwait()</code> interprets <code>abstime</code> against <code>CLOCK_REALTIME</code>—which would cause an immediate <code>ETIMEDOUT</code> if you passed a monotonic timestamp!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 16a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 16c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

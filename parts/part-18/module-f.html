@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>18f: Low-Level Terminal Control with ioctl() — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="The variadic ioctl() system call, ioctl_tty(2) terminal request codes (TCGETS, TCSETS, TIOCGWINSZ, TIOCINQ, TIOCSTI), input injection security risks in fakeinput_demo.c, and monitoring live queue depth with watchtty.c and fillqueue.c."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-18-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 18 &middot; 18f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 18 &middot; Module 18f</p>
+        <h1>Low-Level Terminal Control with <code>ioctl()</code></h1>
+        <p>
+          Dropping below the POSIX <code>termios</code> wrapper to talk directly to device drivers: terminal <code>ioctl_tty(2)</code> requests, why <code>TIOCSTI</code> is disabled on hardened systems, and watching live input queue depth with <code>TIOCINQ</code>.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 18 modules">
+          <a href="module-a.html" data-module-id="part-18-a">18a</a>
+          <a href="module-b.html" data-module-id="part-18-b">18b</a>
+          <a href="module-c.html" data-module-id="part-18-c">18c</a>
+          <a href="module-d.html" data-module-id="part-18-d">18d</a>
+          <a href="module-e.html" data-module-id="part-18-e">18e</a>
+          <a href="module-f.html" class="active" data-module-id="part-18-f">18f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          POSIX's universal <code>read()</code>/<code>write()</code> model treats every file as a stream of bytes, which cannot express "tell me the terminal window's width in rows and columns" or "rewind the tape drive." The <code>ioctl()</code> system call is the kernel's universal escape hatch for device-specific commands—and on Linux, most <code>termios(3)</code> functions are thin wrappers calling <code>ioctl()</code> underneath.
+        </p>
+      </div>
+
+      <h2>1. The Variadic <code>ioctl()</code> Interface</h2>
+      <p>
+        Introduced in System 7 Unix (1979), <code>ioctl()</code> ("input/output control") lets user-space processes issue driver-specific commands across terminals, tape drives, optical media, and network interfaces. POSIX standardized terminal settings into <code>termios(3)</code> precisely to avoid <code>ioctl()</code>'s unstandardized complexity, so prefer <code>termios</code> whenever portable—and reach for <code>ioctl()</code> when <code>termios</code> has no equivalent (such as window dimensions or queue byte counts):
+      </p>
+
+      <pre><code>#include &lt;sys/ioctl.h&gt;  /* Pulls in asm/ioctls.h / asm-generic/ioctls.h */
+
+int ioctl(int fd, unsigned long request, ...);</code></pre>
+
+      <p>
+        Request codes are prefixed by device class—terminal requests use <code>TIO*</code> or <code>TC*</code> (documented in <code>ioctl_tty(2)</code>), while magnetic tape requests use <code>MTIO*</code> (<code>&lt;sys/mtio.h&gt;</code>):
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th><code>ioctl</code> Request</th>
+            <th>Third Argument Type</th>
+            <th>Action Performed</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>TCGETS</code></td>
+            <td><code>struct termios *</code></td>
+            <td>Equivalent to <code>tcgetattr(fd, argp)</code></td>
+          </tr>
+          <tr>
+            <td><code>TCSETS</code></td>
+            <td><code>const struct termios *</code></td>
+            <td>Equivalent to <code>tcsetattr(fd, TCSANOW, argp)</code></td>
+          </tr>
+          <tr>
+            <td><code>TCFLSH</code></td>
+            <td><code>int</code> (<code>TCIFLUSH</code>, etc.)</td>
+            <td>Equivalent to <code>tcflush(fd, arg)</code></td>
+          </tr>
+          <tr>
+            <td><code>TIOCGWINSZ</code> / <code>TIOCSWINSZ</code></td>
+            <td><code>struct winsize *</code></td>
+            <td>Get or set terminal rows, columns, and pixel dimensions</td>
+          </tr>
+          <tr>
+            <td><code>TIOCINQ</code> / <code>TIOCOUTQ</code></td>
+            <td><code>int *</code></td>
+            <td>Count bytes currently queued in input or output buffer</td>
+          </tr>
+          <tr>
+            <td><code>TIOCSTI</code></td>
+            <td><code>const char *</code></td>
+            <td>Inject ("fake") one byte into the terminal input queue</td>
+          </tr>
+          <tr>
+            <td><code>TIOCSCTTY</code></td>
+            <td><code>int</code></td>
+            <td>Assign terminal as caller's controlling terminal</td>
+          </tr>
+          <tr>
+            <td><code>TIOCGPGRP</code></td>
+            <td><code>pid_t *</code></td>
+            <td>Retrieve foreground process group ID on terminal</td>
+          </tr>
+          <tr>
+            <td><code>TIOCGETD</code> / <code>TIOCSETD</code></td>
+            <td><code>int *</code> / <code>const int *</code></td>
+            <td>Get or change the terminal's line discipline ID</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>2. Why <code>TIOCSTI</code> Is Dangerous: <code>fakeinput_demo.c</code></h2>
+      <p>
+        The <code>TIOCSTI</code> request pushes an arbitrary byte straight into the controlling terminal's input queue as if the user typed it. Disabling <code>ECHO</code>, pushing a shell command plus <code>'\n'</code>, and restoring <code>ECHO</code> causes the parent shell to execute that command the instant the program exits!
+      </p>
+
+      <pre><code>/* fakeinput_demo.c (adapted from Chapter 18) */
+#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/ioctl.h&gt;
+#include &lt;termios.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void)
+{
+    const char cmd[] = "/bin/echo 'Injected via TIOCSTI!'";
+    const char nl = '\n';
+    struct termios tt;
+
+    tcgetattr(STDIN_FILENO, &amp;tt);
+    tt.c_lflag &amp;= ~ECHO;
+    tcsetattr(STDIN_FILENO, TCSANOW, &amp;tt);
+
+    for (size_t i = 0; i &lt; strlen(cmd); i++) {
+        if (ioctl(STDIN_FILENO, TIOCSTI, &amp;cmd[i]) == -1) {
+            perror("ioctl TIOCSTI");
+            break;
+        }
+    }
+    sleep(2);
+    ioctl(STDIN_FILENO, TIOCSTI, &amp;nl);
+
+    tt.c_lflag |= ECHO;
+    tcsetattr(STDIN_FILENO, TCSANOW, &amp;tt);
+    return 0;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Because a compromised child program (or background process before privilege drop) could exploit <code>TIOCSTI</code> to inject commands into an interactive shell session, modern Linux kernels (6.2+) disable unprivileged <code>TIOCSTI</code> by default via <code>CONFIG_LEGACY_TIOCSTI=n</code> / <code>sysctl dev.tty.legacy_tiocsti=0</code>, returning <code>EIO</code> unless <code>CAP_SYS_ADMIN</code> is held.
+        </p>
+      </div>
+
+      <h2>3. Watching Live Input Queue Depth with <code>TIOCINQ</code></h2>
+      <p>
+        One genuinely useful diagnostic request is <code>TIOCINQ</code>, which snapshots the exact number of unread bytes buffered inside any terminal owned by your user. Pairing <code>watchtty.c</code> (Listing 18-7) in one terminal with <code>fillqueue.c</code> (Listing 18-8) in a second noncanonical terminal (<code>stty -icanon ; ./fillqueue</code>) lets you watch the input queue climb to 100 bytes and drain back down to 0 in real time:
+      </p>
+
+      <pre><code>/* watchtty.c (Listing 18-7) */
+#define _DEFAULT_SOURCE
+#include &lt;fcntl.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;sys/ioctl.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(int argc, char *argv[])
+{
+    int count, fd;
+    if (argc != 2 || (fd = open(argv[1], O_RDONLY)) == -1) {
+        fprintf(stderr, "Usage: %s &lt;tty-device&gt;\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    for (;;) {
+        if (ioctl(fd, TIOCINQ, &amp;count) == -1) {
+            perror("ioctl TIOCINQ");
+            return EXIT_FAILURE;
+        }
+        printf("%d chars in queue\n", count);
+        usleep(100000); /* Poll every 0.1 s */
+    }
+}</code></pre>
+
+      <pre><code>/* fillqueue.c (Listing 18-8; run in target tty after stty -icanon) */
+#define _DEFAULT_SOURCE
+#include &lt;stdio.h&gt;
+#include &lt;sys/ioctl.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void)
+{
+    char ch = 'x', stop = 'z';
+    for (int i = 0; i &lt; 100; i++) {
+        if (ioctl(STDIN_FILENO, TIOCSTI, &amp;ch) == -1) {
+            perror("ioctl TIOCSTI");
+            break;
+        }
+        usleep(50000);
+    }
+    ioctl(STDIN_FILENO, TIOCSTI, &amp;stop);
+    while (read(STDIN_FILENO, &amp;ch, 1) &gt; 0 &amp;&amp; ch != stop)
+        usleep(50000);
+    return 0;
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.12</span>
+        <h3>Rewriting <code>fakelogin.c</code> Using Pure <code>ioctl()</code> (Chapter Ex 2)</h3>
+        <p>
+          Replace every <code>tcgetattr()</code>, <code>tcsetattr()</code>, and <code>tcflush()</code> call in <code>fakelogin.c</code> (Module 18c) with the corresponding <code>ioctl()</code> operations from <code>ioctl_tty(2)</code>—and check <code>TCSETSW</code> vs. <code>TCSETSF</code> for <code>TCSADRAIN</code>/<code>TCSAFLUSH</code> equivalence!
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Include <code>&lt;sys/ioctl.h&gt;</code>. Replace <code>tcgetattr(ttyfd, &amp;orig)</code> with <code>ioctl(ttyfd, TCGETS, &amp;orig)</code>, <code>tcsetattr(ttyfd, TCSANOW, &amp;noecho)</code> with <code>ioctl(ttyfd, TCSETS, &amp;noecho)</code>, <code>tcflush(ttyfd, TCIFLUSH)</code> with <code>ioctl(ttyfd, TCFLSH, TCIFLUSH)</code>, and restoring with <code>TCSAFLUSH</code> using <code>ioctl(ttyfd, TCSETSF, &amp;orig)</code> (<code>TCSETSW</code> matches <code>TCSADRAIN</code>).
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.13</span>
+        <h3>Porting <code>spl_stty.c</code> to <code>ioctl()</code> Requests (Chapter Ex 5)</h3>
+        <p>
+          Convert <code>spl_stty.c</code> (Modules 18d&ndash;18e) to use <code>ioctl(ttyfd, TCGETS, &amp;ttyinfo)</code> and <code>ioctl(ttyfd, TCSETS, &amp;ttyinfo)</code> instead of <code>tcgetattr()</code> and <code>tcsetattr()</code>, and verify with <code>strace ./spl_stty -a</code> that both versions emit the exact same underlying kernel <code>ioctl</code> syscall!
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            On Linux x86-64, <code>glibc</code>'s <code>tcgetattr()</code> literally invokes <code>ioctl(fd, TCGETS, ...)</code> under the hood, and <code>tcsetattr(..., TCSANOW, ...)</code> invokes <code>ioctl(fd, TCSETS, ...)</code>. Running <code>strace</code> on both binaries confirms identical kernel interactions—illustrating why POSIX wrapped these non-portable <code>ioctl</code>s inside the portable <code>termios(3)</code> library API.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 18e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-19/module-a.html" data-next-link>Next: 19a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

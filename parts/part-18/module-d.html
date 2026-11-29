@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>18d: Building spl_stty (Part 1): Data Maps &amp; Reading Attributes — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing spl_stty.c with sentinel-terminated lookup tables (maskmap, baudmap, dlymask_map), main() command dispatch, show_all(), control-character formatting, bitwise delay extraction (rshift), CSIZE decoding, and cfgetispeed/cfgetospeed."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-18-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 18 &middot; 18d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 18 &middot; Module 18d</p>
+        <h1>Building <code>spl_stty</code> (Part 1): Data Maps &amp; Reading Attributes</h1>
+        <p>
+          Turning dozens of <code>termios</code> bitmasks and special arrays into clean table-driven code: mapping names to masks, formatting control characters, and shifting out multibit delay and character-size fields.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 18 modules">
+          <a href="module-a.html" data-module-id="part-18-a">18a</a>
+          <a href="module-b.html" data-module-id="part-18-b">18b</a>
+          <a href="module-c.html" data-module-id="part-18-c">18c</a>
+          <a href="module-d.html" class="active" data-module-id="part-18-d">18d</a>
+          <a href="module-e.html" data-module-id="part-18-e">18e</a>
+          <a href="module-f.html" data-module-id="part-18-f">18f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Writing an <code>if</code>/<code>else</code> branch for every single <code>termios</code> switch, delay bit, and baud constant would produce hundreds of repetitive lines. Putting every flag name and bitmask into uniform sentinel-terminated lookup arrays lets <em>one</em> printing loop and <em>one</em> bit-flipping helper manage all four flagsets and every special character cleanly.
+        </p>
+      </div>
+
+      <h2>1. Command Interface &amp; Lookup Table Architecture</h2>
+      <p>
+        Our simplified <code>spl_stty</code> utility supports six command forms—ignoring standard input/output redirection by opening <code>/dev/tty</code> directly—while leaving combination presets (<code>sane</code>, <code>raw</code>) and multi-setting chains for later extensions:
+      </p>
+      <ul>
+        <li><code>spl_stty</code> &mdash; Print brief summary</li>
+        <li><code>spl_stty size | speed</code> &mdash; Print window dimensions or line speed</li>
+        <li><code>spl_stty -a</code> &mdash; Print all flags, special characters, delays, and window size</li>
+        <li><code>spl_stty [-]switch</code> or <code>delay-const</code> &mdash; Toggle a single flag or delay setting</li>
+        <li><code>spl_stty var value</code> &mdash; Assign a control character, <code>min</code>/<code>time</code>, <code>line</code>, or speed</li>
+      </ul>
+      <p>
+        Three compact table types power both display and mutation across the entire program:
+      </p>
+
+      <pre><code>typedef struct {
+    int         mask;   /* Bitmask or c_cc[] index (-1 sentinel) */
+    const char *name;   /* Command-line string name */
+} maskmap;
+
+typedef struct {
+    speed_t     baudval;/* Macro constant (B50, B9600, ...) */
+    const char *name;   /* Printable decimal rate */
+} baudmap;
+
+typedef struct {
+    int         value;  /* Specific delay constant (e.g., CR2) */
+    int         mask;   /* Enclosing multibit mask (e.g., CRDLY) */
+    const char *name;   /* Printable name ("cr2") */
+} dlymask_map;
+
+static const speed_t NO_SUCH_BAUD = (speed_t)9999;
+
+static const maskmap input_flags[] = {
+    {IGNBRK, "ignbrk"}, {BRKINT, "brkint"}, {IGNPAR, "ignpar"},
+    {PARMRK, "parmrk"}, {INPCK,  "inpck"},  {ISTRIP, "istrip"},
+    {INLCR,  "inlcr"},  {IGNCR,  "igncr"},  {ICRNL,  "icrnl"},
+    {IXON,   "ixon"},   {IXOFF,  "ixoff"},  {IXANY,  "ixany"},
+    {IMAXBEL,"imaxbel"},{IUTF8,  "iutf8"},  {-1, NULL}
+};
+
+static const maskmap cc_vars[] = {
+    {VINTR,  "intr"},  {VQUIT,  "quit"},  {VERASE, "erase"},
+    {VKILL,  "kill"},  {VEOF,   "eof"},   {VEOL,   "eol"},
+    {VLNEXT, "lnext"}, {VSTART, "start"}, {VSTOP,  "stop"},
+    {VSUSP,  "susp"},  {VWERASE,"werase"},{-1, NULL}
+};</code></pre>
+
+      <h2>2. Top-Level Dispatch in <code>main()</code> (Listing 18-3)</h2>
+      <p>
+        After opening <code>/dev/tty</code> and loading <code>ttyinfo</code> with <code>tcgetattr()</code>, <code>main()</code> inspects <code>argc</code> to route queries vs. updates, calling <code>tcsetattr(ttyfd, TCSANOW, &amp;ttyinfo)</code> whenever a setting helper returns <code>true</code>:
+      </p>
+
+      <pre><code>/* Excerpt of main() for spl_stty.c (adapted from Listing 18-3) */
+int main(int argc, char *argv[])
+{
+    struct termios ttyinfo;
+    int ttyfd, rows, cols;
+    char speedstr[16];
+
+    if ((ttyfd = open("/dev/tty", O_RDWR)) == -1) {
+        perror("open /dev/tty");
+        return EXIT_FAILURE;
+    }
+    if (tcgetattr(ttyfd, &amp;ttyinfo) == -1) {
+        perror("tcgetattr");
+        return EXIT_FAILURE;
+    }
+
+    if (argc == 1) {
+        show_brief(ttyinfo);
+    } else if (argc == 2) {
+        if (strcmp(argv[1], "-a") == 0) {
+            show_all(ttyfd, ttyinfo);
+        } else if (strcmp(argv[1], "speed") == 0) {
+            get_speed(ttyinfo, speedstr, sizeof(speedstr));
+            printf("%s\n", speedstr);
+        } else if (strcmp(argv[1], "size") == 0) {
+            if (get_window_size(ttyfd, &amp;rows, &amp;cols))
+                printf("%d %d\n", rows, cols);
+            else
+                printf("Unable to retrieve window size\n");
+        } else if (set_switch(&amp;ttyinfo, argv[1])) {
+            tcsetattr(ttyfd, TCSANOW, &amp;ttyinfo);
+        } else {
+            fprintf(stderr, "spl_stty: invalid argument '%s'\n", argv[1]);
+            return EXIT_FAILURE;
+        }
+    } else {
+        if (set_var(&amp;ttyinfo, argv[1], argv[2]))
+            tcsetattr(ttyfd, TCSANOW, &amp;ttyinfo);
+        else {
+            fprintf(stderr, "spl_stty: unable to modify '%s'\n", argv[1]);
+            return EXIT_FAILURE;
+        }
+    }
+    close(ttyfd);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <h2>3. Formatting Flags, Control Chars, Delays &amp; Speeds</h2>
+      <p>
+        Notice how cleanly four small display helpers decode every category inside <code>show_all()</code> (Listing 18-4):
+      </p>
+      <ul>
+        <li><strong>Single-bit flags (<code>show_flagset()</code>):</strong> Walks any <code>maskmap</code> until <code>mask &lt; 0</code>, printing <code>name</code> if <code>flags &amp; mask</code> is nonzero or <code>-name</code> otherwise.</li>
+        <li><strong>Control characters (<code>show_ccvars()</code>):</strong> Prints <code>&lt;undef&gt;</code> when a slot is <code>0</code> (<code>_POSIX_VDISABLE</code>), or maps control bytes (<code>1</code>..<code>31</code> and <code>127</code>) to <code>^A</code>..<code>^?</code> via <code>(ch - 1 + 'A') &amp; 0x7F</code> (equivalently <code>ch ^ 64</code>: e.g., <code>3 ^ 64 == 'C'</code>, <code>127 ^ 64 == '?'</code>!).</li>
+        <li><strong>Multibit delays &amp; character size (<code>rshift()</code>):</strong> Because constants like <code>TAB2</code> (<code>0010000</code> octal) sit at arbitrary bit offsets inside <code>c_oflag</code>, shifting right by the count of trailing zero bits in the mask (<code>rshift(TABDLY) == 11</code>, Figure 18-3) extracts the clean index <code>0..3</code>! For <code>CSIZE</code> (<code>0000060</code>), shifting right by <code>4</code> yields <code>0..3</code>, and adding <code>1 + cs_shift</code> produces <code>cs5</code>..<code>cs8</code>.</li>
+        <li><strong>Line speeds (<code>get_speed()</code>):</strong> Queries <code>cfgetospeed(&amp;tt)</code> and <code>cfgetispeed(&amp;tt)</code>, picks the smaller if they differ, and scans <code>baudrates[]</code> for the printable string.</li>
+      </ul>
+
+      <pre><code>static int rshift(unsigned int value)
+{
+    int zero_count = 0;
+    if (value == 0) return 0;
+    while ((~value) &amp; 1U) {
+        value &gt;&gt;= 1;
+        zero_count++;
+    }
+    return zero_count;
+}
+
+static void show_ccvars(struct termios tt)
+{
+    for (int i = 0; cc_vars[i].mask &gt;= 0; i++) {
+        unsigned char ch = tt.c_cc[cc_vars[i].mask];
+        if (ch &gt; 0)
+            printf("%s = ^%c; ", cc_vars[i].name, (ch - 1 + 'A') &amp; 0x7F);
+        else
+            printf("%s = &lt;undef&gt;; ", cc_vars[i].name);
+        if ((i + 1) % 6 == 0)
+            printf("\n");
+    }
+}
+
+static void show_odelays(struct termios tt)
+{
+    printf("bs%u ",  (tt.c_oflag &amp; BSDLY)  &gt;&gt; rshift(BSDLY));
+    printf("ff%u ",  (tt.c_oflag &amp; FFDLY)  &gt;&gt; rshift(FFDLY));
+    printf("cr%u ",  (tt.c_oflag &amp; CRDLY)  &gt;&gt; rshift(CRDLY));
+    printf("tab%u ", (tt.c_oflag &amp; TABDLY) &gt;&gt; rshift(TABDLY));
+    printf("nl%u ",  (tt.c_oflag &amp; NLDLY)  &gt;&gt; rshift(NLDLY));
+    printf("vt%u ",  (tt.c_oflag &amp; VTDLY)  &gt;&gt; rshift(VTDLY));
+}
+
+static void show_csize(struct termios tt)
+{
+    int cs_shift = rshift(CSIZE);
+    printf("cs%u ", 1 + cs_shift + ((tt.c_cflag &amp; CSIZE) &gt;&gt; cs_shift));
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice a subtle edge case in <code>show_ccvars()</code>: what if a user binds a printable ASCII character (such as <code>spl_stty erase X</code>)? Printing <code>(ch - 1 + 'A') &amp; 0x7F</code> works for control bytes (<code>1..31</code> and <code>127</code>), whereas printable characters (<code>32..126</code>) should print directly as <code>%c</code> without <code>^</code>! Checking <code>if (ch &lt; 32 || ch == 127)</code> before adding <code>^</code> makes <code>spl_stty -a</code> match real <code>stty -a</code> output cleanly.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.8</span>
+        <h3>Handling Printable Characters in <code>show_ccvars()</code></h3>
+        <p>
+          Fix <code>show_ccvars()</code> so control codes (<code>1..31</code> and <code>127</code>) print with caret notation (<code>^C</code>, <code>^?</code>), <code>0</code> prints <code>&lt;undef&gt;</code>, and printable ASCII bytes (<code>32..126</code>) print literally (e.g., <code>erase = X;</code>). Test it after running <code>stty erase X</code> (remembering to restore <code>stty erase ^?</code> afterward).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Inside the loop: <code>if (ch == 0) printf("%s = &lt;undef&gt;; ", name); else if (ch &lt; 32 || ch == 127) printf("%s = ^%c; ", name, (ch ^ 64)); else printf("%s = %c; ", name, ch);</code>. Testing with <code>ch = 'X'</code> (88) prints <code>erase = X;</code> instead of mangling it with <code>^</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 18.9</span>
+        <h3>Implementing <code>show_brief()</code> &amp; <code>show_window_size()</code></h3>
+        <p>
+          Implement the omitted <code>show_brief(struct termios tt)</code> and <code>get_window_size(int fd, int *rows, int *cols)</code> helpers so <code>./spl_stty</code> with zero arguments prints baud speed, line discipline, and only flags that differ from default sane values, matching <code>stty</code>'s concise output.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            For <code>get_window_size()</code>, include <code>&lt;sys/ioctl.h&gt;</code>, declare <code>struct winsize ws;</code>, call <code>ioctl(fd, TIOCGWINSZ, &amp;ws)</code>, and assign <code>*rows = ws.ws_row; *cols = ws.ws_col;</code>. For <code>show_brief()</code>, print <code>speed %s baud; line = %d;\n</code> followed by any non-default switch differences (such as <code>-echo</code> or <code>-icanon</code> when turned off, or <code>brkint imaxbel iutf8</code> when set).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 18c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 18e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

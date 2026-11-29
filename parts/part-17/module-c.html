@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>17c: Interactive Signal-Driven Applications: Building sigio_demo.c — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing interactive terminal applications with POSIX interval timers and signal-driven I/O, decoupling input state from display rendering in sigio_demo.c, ANSI cursor homing, and race-free flag coordination."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-17-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 17 &middot; 17c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 17 &middot; Module 17c</p>
+        <h1>Interactive Signal-Driven Applications: Building <code>sigio_demo.c</code></h1>
+        <p>
+          Coordinating an interval timer (<code>SIGUSR1</code>) with <code>SIGIO</code> keyboard input to animate a terminal sprite smoothly without blocking, polling, or introducing cursor race conditions.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 17 modules">
+          <a href="module-a.html" data-module-id="part-17-a">17a</a>
+          <a href="module-b.html" data-module-id="part-17-b">17b</a>
+          <a href="module-c.html" class="active" data-module-id="part-17-c">17c</a>
+          <a href="module-d.html" data-module-id="part-17-d">17d</a>
+          <a href="module-e.html" data-module-id="part-17-e">17e</a>
+          <a href="module-f.html" data-module-id="part-17-f">17f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          An interactive terminal app has two independent clocks: the steady heartbeat of screen frames and the unpredictable arrival of user commands. Instead of letting the input handler move the sprite directly—which could collide mid-redraw with the timer—have both signal handlers raise tiny flags and let a single <code>main()</code> event loop reconcile user adjustments cleanly right before each frame renders.
+        </p>
+      </div>
+
+      <h2>1. Two Interactive Event-Loop Patterns</h2>
+      <p>
+        When a program must refresh an animated screen on a regular cadence while responding immediately to user keystrokes, two clean event-loop architectures avoid busy-waiting:
+      </p>
+      <ul>
+        <li><strong>Pattern 1 (Sleep-driven loop):</strong> Set up signal-driven I/O, then loop: check input, sleep a fixed duration (interrupted early if <code>SIGIO</code> arrives), update the display, and repeat.</li>
+        <li><strong>Pattern 2 (Timer + <code>pause()</code> event loop):</strong> Arm a periodic POSIX interval timer alongside signal-driven I/O, then sleep in <code>pause()</code> until either <code>SIGIO</code> or the timer signal sets its flag.</li>
+      </ul>
+      <p>
+        Because Pattern 2 keeps frame cadence rock-steady—even if input arrives frequently—<code>sigio_demo.c</code> adopts Pattern 2, using <code>SIGUSR1</code> every <code>100 ms</code> (<code>100,000,000 ns</code>) for animation frames and <code>SIGIO</code> for terminal input.
+      </p>
+
+      <h2>2. Sprite Specification &amp; Terminal Geometry</h2>
+      <p>
+        Before writing a line of signal code, lock down the screen coordinate contract (row <code>1</code>, column <code>1</code> at top-left):
+      </p>
+      <ul>
+        <li><strong>Home cell <code>(1, 1)</code>:</strong> Reserved as the cursor's resting spot ("homing the cursor") so echoed user keystrokes appear in row 1 rather than scribbling over the sprite.</li>
+        <li><strong>Sprite bounds (<code>TOP_ROW = 2</code> to <code>numrows - 1</code>):</strong> A single <code>'O'</code> marches right one column per tick, wraps to column 1 of the next row down, and wraps back to <code>(2, 1)</code> rather than entering the forbidden bottom row <code>numrows</code>.</li>
+        <li><strong>Bottom status bar (<code>numrows</code>):</strong> Prints <code>You entered &lt;ch&gt;</code> for the last non-newline character entered, while clearing row 1 above <code>TOP_ROW</code> via ANSI <code>\033[1J</code>.</li>
+        <li><strong>User commands:</strong> <code>u</code> shifts the sprite up one row, <code>d</code> shifts it down one row, and <code>q</code> clears the screen and exits cleanly.</li>
+      </ul>
+
+      <h2>3. Complete <code>sigio_demo.c</code> Implementation</h2>
+      <p>
+        Notice how the input branch never mutates <code>row</code> or <code>col</code> directly; instead it accumulates a signed delta in <code>user_row_adjust</code>, and the timer branch clamps and applies that delta atomically right before erasing <code>(oldrow, oldcol)</code> and drawing <code>(row, col)</code>:
+      </p>
+
+      <pre><code>/* sigio_demo.c (complete integrated program from Chapter 17) */
+#define _POSIX_C_SOURCE 200809L
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdbool.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/ioctl.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+#define FREQ_NS 100000000L  /* 0.1 s refresh interval */
+#define TOP_ROW 2
+
+static volatile sig_atomic_t input_ready = 0;
+static volatile sig_atomic_t timer_expired = 0;
+
+static void on_input(int signum)  { (void)signum; input_ready = 1; }
+static void on_timer(int signum)  { (void)signum; timer_expired = 1; }
+
+static void moveto(int r, int c)
+{
+    char seq[32];
+    int n = snprintf(seq, sizeof(seq), "\033[%d;%dH", r, c);
+    write(STDOUT_FILENO, seq, (size_t)n);
+}
+
+static void home_cursor(void)
+{
+    moveto(1, 1);
+}
+
+static void get_window_size(int *rows, int *cols)
+{
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &amp;ws) == -1 || ws.ws_row &lt; 4) {
+        *rows = 24;
+        *cols = 80;
+    } else {
+        *rows = ws.ws_row;
+        *cols = ws.ws_col;
+    }
+}
+
+static void setup_fd(int fd)
+{
+    int flags = fcntl(fd, F_GETFL);
+    if (flags == -1 || fcntl(fd, F_SETFL, flags | O_ASYNC | O_NONBLOCK) == -1
+        || fcntl(fd, F_SETOWN, getpid()) == -1) {
+        perror("fcntl");
+        exit(EXIT_FAILURE);
+    }
+}
+
+int main(void)
+{
+    struct sigaction sigact;
+    struct sigevent sev;
+    struct itimerspec its;
+    timer_t timerid;
+    int numrows, numcols;
+    int row = TOP_ROW, oldrow = TOP_ROW;
+    int col = 1, oldcol = 1;
+    int user_row_adjust = 0;
+    bool finished = false;
+    char ch, msg[64];
+    const char sprite = 'O', blank = ' ';
+    const char CLEAR_SCREEN[] = "\033[2J";
+    const char CLEAR_ABOVE[]  = "\033[1J";
+
+    sigemptyset(&amp;sigact.sa_mask);
+    sigact.sa_flags = SA_RESTART;
+    sigact.sa_handler = on_input;
+    sigaction(SIGIO, &amp;sigact, NULL);
+    sigact.sa_handler = on_timer;
+    sigaction(SIGUSR1, &amp;sigact, NULL);
+
+    memset(&amp;sev, 0, sizeof(sev));
+    sev.sigev_notify = SIGEV_SIGNAL;
+    sev.sigev_signo  = SIGUSR1;
+    if (timer_create(CLOCK_MONOTONIC, &amp;sev, &amp;timerid) == -1) {
+        perror("timer_create");
+        return EXIT_FAILURE;
+    }
+    its.it_value.tv_sec     = 0;
+    its.it_value.tv_nsec    = FREQ_NS;
+    its.it_interval         = its.it_value;
+    if (timer_settime(timerid, 0, &amp;its, NULL) == -1) {
+        perror("timer_settime");
+        return EXIT_FAILURE;
+    }
+
+    get_window_size(&amp;numrows, &amp;numcols);
+    setup_fd(STDIN_FILENO);
+    write(STDOUT_FILENO, CLEAR_SCREEN, sizeof(CLEAR_SCREEN) - 1);
+    home_cursor();
+
+    while (!finished) {
+        if (input_ready) {
+            input_ready = 0;
+            user_row_adjust = 0;
+            home_cursor();
+            while (read(STDIN_FILENO, &amp;ch, 1) &gt; 0 &amp;&amp; !finished) {
+                switch (ch) {
+                case 'q': finished = true; break;
+                case 'd': user_row_adjust++; break;
+                case 'u': user_row_adjust--; break;
+                case '\n': continue;
+                default: break;
+                }
+                moveto(TOP_ROW - 1, 1);
+                write(STDOUT_FILENO, CLEAR_ABOVE, sizeof(CLEAR_ABOVE) - 1);
+                int len = snprintf(msg, sizeof(msg), "\rYou entered %c\r", ch);
+                moveto(numrows, 1);
+                write(STDOUT_FILENO, msg, (size_t)len);
+                home_cursor();
+            }
+        }
+        if (timer_expired) {
+            timer_expired = 0;
+            oldrow = row;
+            oldcol = col;
+            row += user_row_adjust;
+            if (row &lt; TOP_ROW || row &gt; numrows - 1)
+                row = TOP_ROW;
+            if (col &lt; numcols) {
+                col++;
+            } else {
+                row = (row &lt; numrows - 1) ? row + 1 : TOP_ROW;
+                col = 1;
+            }
+            moveto(oldrow, oldcol);
+            write(STDOUT_FILENO, &amp;blank, 1);
+            moveto(row, col);
+            write(STDOUT_FILENO, &amp;sprite, 1);
+            user_row_adjust = 0;
+            home_cursor();
+        }
+        if (!finished)
+            pause();
+    }
+
+    timer_delete(timerid);
+    write(STDOUT_FILENO, CLEAR_SCREEN, sizeof(CLEAR_SCREEN) - 1);
+    home_cursor();
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Two subtle flaws remain in <code>sigio_demo.c</code> that stem from default terminal settings (solved in Chapter 18 with <code>termios</code> and Chapter 19 with <code>ncurses</code>): (1) users still have to press <code>ENTER</code> before <code>SIGIO</code> fires, and (2) if the timer signal arrives right between a character being echoed and <code>home_cursor()</code> running, rapid typing at high refresh rates can scatter echoed characters or jump the cursor. Also note a classic signal subtlety: if <code>SIGIO</code> or <code>SIGUSR1</code> arrives <em>after</em> checking <code>input_ready</code>/<code>timer_expired</code> and <em>just before</em> <code>pause()</code>, <code>pause()</code> waits until the next 100 ms tick—<code>sigsuspend()</code> (Chapter 8) eliminates even that tiny race!
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.5</span>
+        <h3>Closing the Lost-Wakeup Window with <code>sigsuspend()</code></h3>
+        <p>
+          Identify the race condition if <code>SIGIO</code> arrives immediately after <code>if (input_ready)</code> evaluates to false and just before <code>pause()</code> executes. Replace <code>pause()</code> with a blocked signal mask (<code>SIGIO</code> + <code>SIGUSR1</code>) and <code>sigsuspend()</code> so no signal can be missed before sleeping.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Before entering <code>while (!finished)</code>, block both <code>SIGIO</code> and <code>SIGUSR1</code> via <code>sigprocmask(SIG_BLOCK, &amp;waitmask, &amp;origmask)</code>. Inside the loop, inspect and reset <code>input_ready</code> and <code>timer_expired</code> while signals are safely blocked, process input/frame updates (or copy flags locally), and at the bottom wait atomically with <code>while (!input_ready &amp;&amp; !timer_expired &amp;&amp; !finished) sigsuspend(&amp;origmask);</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.6</span>
+        <h3>Handling Terminal Resizes Dynamically with <code>SIGWINCH</code></h3>
+        <p>
+          Currently <code>sigio_demo.c</code> reads <code>numrows</code> and <code>numcols</code> once at startup. Add a <code>SIGWINCH</code> handler that sets a <code>resized</code> flag so the main loop re-queries <code>get_window_size()</code>, clears the screen, and clamps <code>row</code>/<code>col</code> inside the new terminal bounds when the user resizes their terminal window.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Register <code>on_winch</code> for <code>SIGWINCH</code> setting <code>volatile sig_atomic_t resized = 1;</code>. Inside the loop, when <code>resized</code> is set, reset it, call <code>get_window_size(&amp;numrows, &amp;numcols)</code>, clamp <code>if (row &gt; numrows - 1) row = TOP_ROW;</code> and <code>if (col &gt; numcols) col = 1;</code>, write <code>CLEAR_SCREEN</code>, redraw the sprite, and call <code>home_cursor()</code>.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 17b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 17d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

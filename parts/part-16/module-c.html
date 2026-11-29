@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>16c: Multi-Producer, Multi-Consumer Queue &amp; Thread-Shared Semaphores — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Building pthread_prodcons.c with multiple producer and consumer threads, circular buffer synchronization via space_available and data_available condition variables, graceful shutdown when all producers exit, and implementing a thread-shared semaphore."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-16-c">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 16 &middot; 16c</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 16 &middot; Module 16c</p>
+        <h1>Multi-Producer, Multi-Consumer Queue &amp; Thread-Shared Semaphores</h1>
+        <p>
+          Coordinating arbitrary numbers of producers and consumers on a bounded ring buffer with clean end-of-stream termination—and building a reusable thread-shared semaphore from a mutex and condition variable.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 16 modules">
+          <a href="module-a.html" data-module-id="part-16-a">16a</a>
+          <a href="module-b.html" data-module-id="part-16-b">16b</a>
+          <a href="module-c.html" class="active" data-module-id="part-16-c">16c</a>
+          <a href="module-d.html" data-module-id="part-16-d">16d</a>
+          <a href="module-e.html" data-module-id="part-16-e">16e</a>
+          <a href="module-f.html" data-module-id="part-16-f">16f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          In a multi-producer, multi-consumer factory, the trickiest moment is closing time: when the last producer clocks out, consumers still waiting beside an empty conveyor belt would sleep forever unless the final producer flips the "shop closed" broadcast so every consumer wakes up, checks that zero producers remain, and goes home.
+        </p>
+      </div>
+
+      <h2>1. Bounded Ring Buffer Architecture</h2>
+      <p>
+        In Chapter 12, multiple processes coordinated a ring buffer using shared memory and POSIX semaphores. Here we build a pure-thread version (<code>pthread_prodcons.c</code>, Listings 16-4 through 16-6) supporting configurable numbers of producers (<code>-p</code>), consumers (<code>-c</code>), and items per producer (<code>-m</code>).
+      </p>
+      <p>
+        Each producer with ID <code>tid</code> emits the unique sequence <code>tid * MaxItems + 1</code> through <code>(tid + 1) * MaxItems</code> into a 16-slot circular array. Two condition variables eliminate busy-waiting: <code>space_available</code> (paired with predicate <code>buf_count &lt; BUFFER_SIZE</code>) and <code>data_available</code> (paired with <code>buf_count &gt; 0 || producer_count == 0</code>).
+      </p>
+
+      <h2>2. Producer, Consumer &amp; Shutdown Synchronization (Listings 16-4 to 16-6)</h2>
+      <p>
+        Notice an essential locking nuance when tracking <code>producer_count</code>: in the textbook snippet, <code>producer_count</code> is guarded by <code>prodcount_mutex</code> during decrement, yet read by consumers while holding <code>buf_mutex</code>! To prevent a data race between a consumer checking <code>producer_count &gt; 0</code> and the last producer decrementing <code>producer_count</code> right before <code>pthread_cond_wait()</code> (which would lose the wake-up signal!), protecting <code>producer_count</code> under <code>buf_mutex</code>—or broadcasting <code>pthread_cond_broadcast(&amp;data_available)</code> while holding <code>buf_mutex</code>—makes shutdown 100% race-free:
+      </p>
+
+      <pre><code>/* pthread_prodcons.c (adapted from Listings 16-4, 16-5, 16-6) */
+#define _POSIX_C_SOURCE 200809L
+#include &lt;pthread.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;unistd.h&gt;
+
+#define MAX_ITEMS   20
+#define BUFFER_SIZE 16
+
+static pthread_mutex_t buf_mutex       = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t conscount_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  space_available = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  data_available  = PTHREAD_COND_INITIALIZER;
+
+static int  producer_count = 0;
+static int  consumer_count = 0;
+static int  max_items      = MAX_ITEMS;
+static int  front = 0, rear = 0, buf_count = 0;
+static long buffer[BUFFER_SIZE];
+
+static void add_buffer(long data)
+{
+    buffer[rear] = data;
+    rear = (rear + 1) % BUFFER_SIZE;
+    buf_count++;
+}
+
+static long get_buffer(void)
+{
+    long v = buffer[front];
+    front = (front + 1) % BUFFER_SIZE;
+    buf_count--;
+    return v;
+}
+
+static void *producer(void *data)
+{
+    long tid = (long)(intptr_t)data;
+    for (int i = 1; i &lt;= max_items; i++) {
+        pthread_mutex_lock(&amp;buf_mutex);
+        while (buf_count == BUFFER_SIZE)
+            pthread_cond_wait(&amp;space_available, &amp;buf_mutex);
+        add_buffer(tid * max_items + i);
+        pthread_cond_signal(&amp;data_available);
+        pthread_mutex_unlock(&amp;buf_mutex);
+    }
+
+    printf("Producer %ld is exiting\n", tid);
+    pthread_mutex_lock(&amp;buf_mutex);
+    producer_count--;
+    if (producer_count == 0)
+        pthread_cond_broadcast(&amp;data_available); /* Wake all remaining consumers */
+    pthread_mutex_unlock(&amp;buf_mutex);
+    return NULL;
+}
+
+static void *consumer(void *data)
+{
+    long tid = (long)(intptr_t)data;
+    for (;;) {
+        pthread_mutex_lock(&amp;buf_mutex);
+        while (buf_count == 0) {
+            if (producer_count &gt; 0) {
+                pthread_cond_wait(&amp;data_available, &amp;buf_mutex);
+            } else {
+                pthread_mutex_unlock(&amp;buf_mutex);
+                printf("Consumer %ld exiting because all producers left.\n", tid);
+                pthread_mutex_lock(&amp;conscount_mutex);
+                consumer_count--;
+                pthread_mutex_unlock(&amp;conscount_mutex);
+                return NULL;
+            }
+        }
+        long v = get_buffer();
+        printf("Consumer %ld received %ld from buffer; buffer size = %d\n",
+               tid, v, buf_count);
+        pthread_cond_signal(&amp;space_available);
+        pthread_mutex_unlock(&amp;buf_mutex);
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    int num_producers = 1, num_consumers = 1, opt;
+    while ((opt = getopt(argc, argv, "p:c:m:")) != -1) {
+        if (opt == 'p') num_producers = atoi(optarg);
+        else if (opt == 'c') num_consumers = atoi(optarg);
+        else if (opt == 'm') max_items = atoi(optarg);
+        else return EXIT_FAILURE;
+    }
+
+    pthread_t *pthreads = calloc((size_t)num_producers, sizeof(pthread_t));
+    pthread_t *cthreads = calloc((size_t)num_consumers, sizeof(pthread_t));
+    producer_count = num_producers;
+    consumer_count = num_consumers;
+
+    for (long i = 0; i &lt; num_consumers; i++)
+        pthread_create(&amp;cthreads[i], NULL, consumer, (void *)(intptr_t)i);
+    for (long i = 0; i &lt; num_producers; i++)
+        pthread_create(&amp;pthreads[i], NULL, producer, (void *)(intptr_t)i);
+
+    for (int i = 0; i &lt; num_producers; i++) pthread_join(pthreads[i], NULL);
+    for (int i = 0; i &lt; num_consumers; i++) pthread_join(cthreads[i], NULL);
+
+    free(pthreads);
+    free(cthreads);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          In the textbook's original Listing 16-4/16-5, producers guarded <code>producer_count--</code> with a separate <code>prodcount_mutex</code> while consumers inspected <code>producer_count</code> under <code>buf_mutex</code>—allowing a race where the last producer decremented <code>producer_count</code> and signaled <em>after</em> a consumer checked <code>producer_count &gt; 0</code> but <em>before</em> entering <code>pthread_cond_wait()</code>! Guarding <code>producer_count</code> with the same <code>buf_mutex</code> and calling <code>pthread_cond_broadcast(&amp;data_available)</code> closes that missed-wakeup window completely.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.5</span>
+        <h3>Implementing a Thread-Shared Semaphore from Mutex + Condvar (Chapter Ex 3a)</h3>
+        <p>
+          Using only Pthreads mutexes and condition variables, implement a thread-shared counting semaphore struct <code>_sem_t</code> containing <code>pthread_mutex_t lock</code>, <code>pthread_cond_t cond</code>, <code>int value</code> (<code>&gt;= 0</code>), and <code>bool avail</code>, supporting <code>spl_sem_init(_sem_t *sem, int init_value)</code>, <code>spl_sem_destroy()</code>, <code>spl_sem_wait()</code>, and <code>spl_sem_post()</code> (named with <code>spl_</code> prefix or guarded so they don't collide with POSIX <code>&lt;semaphore.h&gt;</code>).
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            In <code>init()</code>, verify <code>init_value &gt;= 0</code>, initialize <code>lock</code> and <code>cond</code>, set <code>sem-&gt;value = init_value</code>, and mark <code>sem-&gt;avail = true</code>. In <code>wait()</code>, lock <code>sem-&gt;lock</code>, check <code>if (!sem-&gt;avail)</code> (unlock &amp; return error), then loop <code>while (sem-&gt;value == 0 &amp;&amp; sem-&gt;avail) pthread_cond_wait(&amp;sem-&gt;cond, &amp;sem-&gt;lock);</code> before decrementing <code>sem-&gt;value--</code> and unlocking. In <code>post()</code>, lock, check <code>avail</code>, increment <code>sem-&gt;value++</code>, call <code>pthread_cond_signal(&amp;sem-&gt;cond)</code>, and unlock!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.6</span>
+        <h3>Porting <code>pthread_prodcons.c</code> to Your Semaphore (Chapter Ex 3b)</h3>
+        <p>
+          Modify <code>pthread_prodcons.c</code> so producers and consumers coordinate the bounded ring buffer using three instances of your <code>_sem_t</code> semaphore from Exercise 16.5 (<code>empty_slots</code> initialized to <code>BUFFER_SIZE</code>, <code>filled_slots</code> initialized to <code>0</code>, and <code>mutex_sem</code> initialized to <code>1</code>) instead of raw condition variables.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Each producer calls <code>wait(&amp;empty_slots)</code>, then <code>wait(&amp;mutex_sem)</code>, inserts into the ring buffer, calls <code>post(&amp;mutex_sem)</code>, and calls <code>post(&amp;filled_slots)</code>. Watch out for shutdown! When the last producer finishes, it can push <code>num_consumers</code> sentinel values (e.g., <code>-1</code>) or post <code>filled_slots</code> once per consumer after setting an atomic/locked <code>done</code> flag so every consumer unblocks from <code>wait(&amp;filled_slots)</code> and exits cleanly.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-b.html" data-prev-link>&larr; Prev: 16b</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-d.html" data-next-link>Next: 16d &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

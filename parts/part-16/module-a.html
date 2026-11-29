@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>16a: Correctness, Liveness &amp; Mutex Fundamentals — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Safety and liveness properties in multithreaded code, Pthreads mutex ownership vs. binary semaphores, threaded_progbar.c with thread-safe random() and sigwait(), and normal, error-checking, and recursive mutexes."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-16-a">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 16 &middot; 16a</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 16 &middot; Module 16a</p>
+        <h1>Correctness, Liveness &amp; Mutex Fundamentals</h1>
+        <p>
+          Evaluating concurrent programs with safety and liveness, protecting critical sections with <code>pthread_mutex_t</code>, building <code>threaded_progbar.c</code>, and choosing normal, error-check, or recursive mutexes.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 16 modules">
+          <a href="module-a.html" class="active" data-module-id="part-16-a">16a</a>
+          <a href="module-b.html" data-module-id="part-16-b">16b</a>
+          <a href="module-c.html" data-module-id="part-16-c">16c</a>
+          <a href="module-d.html" data-module-id="part-16-d">16d</a>
+          <a href="module-e.html" data-module-id="part-16-e">16e</a>
+          <a href="module-f.html" data-module-id="part-16-f">16f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A mutex is a restroom key hooked beside a single-occupancy door: whoever locks the door holds ownership of the key, anyone else arriving must wait outside until it returns, and no bystander can unlock the door on someone else's behalf. Keep what happens inside the locked room as short as possible so waiting threads do not form a traffic jam.
+        </p>
+      </div>
+
+      <h2>1. Safety, Liveness &amp; Why Timing Bugs Break Programs</h2>
+      <p>
+        Sharing global and heap memory across threads makes communication effortless—and makes race conditions effortless too. Leslie Lamport (1977) framed concurrent correctness around two distinct guarantees:
+      </p>
+      <ul>
+        <li><strong>Safety ("bad things don't happen"):</strong> The program produces valid results under <em>every</em> possible thread scheduling order; a program that corrupts data even once in ten thousand runs fails safety.</li>
+        <li><strong>Liveness ("good things do happen"):</strong> Progress actually occurs—threads are free from <strong>deadlock</strong> (mutual waiting cycles), <strong>starvation</strong> (a thread perpetually skipped), and <strong>livelock</strong> (two threads repeatedly retrying conflicting actions without advancing, like two pedestrians sidestepping in lockstep).</li>
+      </ul>
+
+      <h2>2. Mutex Lifecycle &amp; Ownership Semantics</h2>
+      <p>
+        A <strong>mutex</strong> (<em>mutual exclusion</em>) is a <code>pthread_mutex_t</code> lock guarding a critical section. Unlike a binary semaphore—where any thread can call <code>sem_post()</code>—a mutex enforces strict <strong>ownership</strong>: only the thread that locked a mutex may unlock it.
+      </p>
+
+      <pre><code>#include &lt;pthread.h&gt;
+
+/* Static (default attributes) vs. dynamic initialization */
+pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+int pthread_mutex_init(pthread_mutex_t *restrict mutex,
+                       const pthread_mutexattr_t *restrict attr);
+
+int pthread_mutex_lock(pthread_mutex_t *mutex);
+int pthread_mutex_trylock(pthread_mutex_t *mutex); /* Returns EBUSY if locked */
+int pthread_mutex_unlock(pthread_mutex_t *mutex);
+int pthread_mutex_destroy(pthread_mutex_t *mutex); /* Must be unlocked */</code></pre>
+
+      <p>
+        All mutex functions return <code>0</code> on success or a positive error number directly. Calling <code>pthread_mutex_lock()</code> blocks until the lock becomes free (resuming transparently if a signal handler interrupts the wait), whereas <code>pthread_mutex_trylock()</code> returns <code>EBUSY</code> immediately if held. Never destroy a locked mutex or touch a mutex after <code>pthread_mutex_destroy()</code> without reinitializing it.
+      </p>
+
+      <h2>3. Case Study: <code>threaded_progbar.c</code> (Listings 16-1 &amp; 16-2)</h2>
+      <p>
+        To see a normal mutex alongside Chapter 15's dedicated <code>sigwait()</code> thread (Figure 16-2), consider a multithreaded version of Chapter 9's progress bar. Four compute threads repeatedly compute random chunks of work, add them to shared <code>fraction_completed</code> inside a critical section, append their thread ID into an <code>O_APPEND</code> logfile (<code>./taskorder</code>), and sleep proportionally—while one <code>sig_thread</code> catches <code>SIGALRM</code> ticks and calls <code>refresh_progressbar()</code>.
+      </p>
+
+      <pre><code>/* Excerpt from threaded_progbar.c (adapted from Listings 16-1 &amp; 16-2) */
+#define NUMTHREADS 4
+static double fraction_completed = 0.0;
+static pthread_mutex_t frac_mutex = PTHREAD_MUTEX_INITIALIZER;
+static double computedby[NUMTHREADS];
+static pthread_t t[NUMTHREADS];
+
+typedef struct {
+    int  fd;
+    long id;
+} thread_data;
+
+static void *long_running_task(void *arg)
+{
+    double progress_rate = 1.0 / (20.0 * NUMTHREADS);
+    struct timespec diff, rem;
+    thread_data td = *(const thread_data *)arg;
+    char str[16];
+    snprintf(str, sizeof(str), "%ld,", td.id);
+
+    for (;;) {
+        pthread_mutex_lock(&amp;frac_mutex);
+        if (fraction_completed &gt;= 1.0) {
+            pthread_mutex_unlock(&amp;frac_mutex);
+            break;
+        }
+        double work = progress_rate * ((double)random() / (double)RAND_MAX);
+        fraction_completed += work;
+        if (fraction_completed &gt; 1.0) {
+            work -= (fraction_completed - 1.0);
+            fraction_completed = 1.0;
+        }
+        write(td.fd, str, strlen(str)); /* Inside lock so log matches lock order */
+        pthread_mutex_unlock(&amp;frac_mutex);
+
+        /* Sleep outside the mutex so peer threads run concurrently! */
+        diff.tv_sec = (time_t)(20.0 * NUMTHREADS * work);
+        diff.tv_nsec = (long)(((20.0 * NUMTHREADS * work) - (double)diff.tv_sec) * 1e9);
+        while (nanosleep(&amp;diff, &amp;rem) == -1 &amp;&amp; errno == EINTR)
+            diff = rem;
+
+        computedby[td.id] += work;
+    }
+    return NULL;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Two subtle threading rules appear in <code>threaded_progbar.c</code>: (1) Always inspect the <code>ATTRIBUTES</code> section of every man page you call—<code>drand48()</code> mutates unsynchronized global PRNG state, whereas <code>random()</code> is thread-safe. (2) Keep critical sections short and sweet: notice we check <code>fraction_completed &gt;= 1.0</code> <em>inside</em> the lock (checking it in an unlocked <code>while</code> condition is a data race!) and keep <code>nanosleep()</code> strictly <em>outside</em> the mutex so threads never serialize while sleeping.
+        </p>
+      </div>
+
+      <h2>4. Mutex Types: Normal, Error-Check &amp; Recursive (Listing 16-3)</h2>
+      <p>
+        Using a <code>pthread_mutexattr_t</code> object, <code>pthread_mutexattr_settype(&amp;attr, type)</code> configures one of four POSIX mutex behaviors before passing <code>&amp;attr</code> to <code>pthread_mutex_init()</code>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Mutex Type</th>
+            <th>Relocking Self</th>
+            <th>Unlocking Unowned/Unlocked</th>
+            <th>Best Use</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>PTHREAD_MUTEX_NORMAL</code> (<code>DEFAULT</code>)</td>
+            <td>Deadlocks immediately</td>
+            <td>Undefined behavior</td>
+            <td>Production code with clean lock discipline</td>
+          </tr>
+          <tr>
+            <td><code>PTHREAD_MUTEX_ERRORCHECK</code></td>
+            <td>Returns <code>EDEADLK</code></td>
+            <td>Returns <code>EPERM</code></td>
+            <td>Debugging &amp; catching locking bugs early</td>
+          </tr>
+          <tr>
+            <td><code>PTHREAD_MUTEX_RECURSIVE</code></td>
+            <td>Increments lock counter</td>
+            <td>Returns <code>EPERM</code></td>
+            <td>Recursive functions re-entering a locked section</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>/* recursive_mutex_demo.c (adapted from Listing 16-3) */
+#include &lt;pthread.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;time.h&gt;
+
+#define BOUND 4
+static pthread_mutex_t mutex;
+static struct timespec sleeptime = { 0, 250000000L };
+static int count = 0;
+
+static void up(long tid)
+{
+    pthread_mutex_lock(&amp;mutex);
+    printf("Thread %ld acquired lock in up(); count = %d\n", tid, count);
+    nanosleep(&amp;sleeptime, NULL);
+    if (++count &lt; BOUND) {
+        up(tid);
+    } else {
+        count = 0;
+        printf("Thread %ld returning from up(); count = %d\n", tid, count);
+    }
+    pthread_mutex_unlock(&amp;mutex); /* Must match every lock call */
+}
+
+static void *thread_routine(void *data)
+{
+    up((long)(intptr_t)data);
+    return NULL;
+}
+
+int main(void)
+{
+    pthread_t threads[2];
+    pthread_mutexattr_t attr;
+
+    pthread_mutexattr_init(&amp;attr);
+    pthread_mutexattr_settype(&amp;attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&amp;mutex, &amp;attr);
+    pthread_mutexattr_destroy(&amp;attr);
+
+    for (long t = 0; t &lt; 2; t++)
+        pthread_create(&amp;threads[t], NULL, thread_routine, (void *)(intptr_t)t);
+    for (int t = 0; t &lt; 2; t++)
+        pthread_join(threads[t], NULL);
+
+    pthread_mutex_destroy(&amp;mutex);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <p>
+        Because the recursive mutex counts how many times the owning thread locked it, one thread descends all 4 levels of <code>up()</code> and unwinds all 4 unlocks before the second thread ever enters!
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.1</span>
+        <h3>Catching Double-Locks with <code>PTHREAD_MUTEX_ERRORCHECK</code></h3>
+        <p>
+          Change <code>PTHREAD_MUTEX_RECURSIVE</code> in <code>recursive_mutex_demo.c</code> to <code>PTHREAD_MUTEX_ERRORCHECK</code>, check and print <code>strerror(rc)</code> on every <code>pthread_mutex_lock()</code> and <code>pthread_mutex_unlock()</code> call, and compare what happens against <code>PTHREAD_MUTEX_NORMAL</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            With <code>PTHREAD_MUTEX_NORMAL</code>, the first recursive call to <code>up()</code> immediately hangs in self-deadlock forever. With <code>PTHREAD_MUTEX_ERRORCHECK</code>, the second call to <code>pthread_mutex_lock(&amp;mutex)</code> returns <code>EDEADLK</code> ("Resource deadlock avoided") right away—pinpointing the exact bug during testing without hanging!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.2</span>
+        <h3>Measuring Mutex Contention Overhead</h3>
+        <p>
+          Build a small benchmark that increments a shared <code>long counter</code> 10,000,000 times total, split across <code>N</code> threads (for <code>N = 1, 2, 4, 8</code>), comparing: (a) locking/unlocking a mutex on <em>every single increment</em> vs. (b) accumulating into a thread-local variable and locking the mutex <em>once</em> per thread at the end. Measure wall and system time with <code>time</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Strategy (a) forces millions of serialized lock/unlock transitions and cache-line bouncing—making 4 or 8 threads dramatically <em>slower</em> than a single thread! Strategy (b) executes all increments in parallel registers with only <code>N</code> mutex acquisitions total, demonstrating why minimizing critical-section frequency and duration governs multithreaded scalability.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="../part-15/module-f.html" data-prev-link>&larr; Prev: 15f</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-b.html" data-next-link>Next: 16b &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>19d: Tiled Windows &amp; Porting sprite.c to sprite_curses.c — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Window creation and lifecycle (newwin, delwin, mvwin, putwin, getwin), cursor and size macros (getyx, getmaxyx, inch), tiled_windows.c avoiding stdscr overlap, the single physical cursor rule, and porting sprite.c to sprite_curses.c with SIGWINCH handling."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-19-d">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 19 &middot; 19d</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 19 &middot; Module 19d</p>
+        <h1>Tiled Windows &amp; Porting <code>sprite.c</code> to <code>sprite_curses.c</code></h1>
+        <p>
+          Partitioning a terminal screen into independent rectangular <code>WINDOW</code> regions, managing the single physical cursor across refreshes, and replacing all raw <code>termios</code> and ANSI escape logic in <code>sprite.c</code> with clean <code>ncurses</code> calls.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 19 modules">
+          <a href="module-a.html" data-module-id="part-19-a">19a</a>
+          <a href="module-b.html" data-module-id="part-19-b">19b</a>
+          <a href="module-c.html" data-module-id="part-19-c">19c</a>
+          <a href="module-d.html" class="active" data-module-id="part-19-d">19d</a>
+          <a href="module-e.html" data-module-id="part-19-e">19e</a>
+          <a href="module-f.html" data-module-id="part-19-f">19f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Full-screen utilities like <code>top</code> and <code>less</code> split the display into a fixed header/menu bar and a scrollable content area below it so long listings never push the header off the top. In <code>ncurses</code>, you accomplish this by <strong>tiling</strong> disjoint <code>WINDOW *</code> rectangles over the screen—never overlapping them with <code>stdscr</code> unless you add the separate <code>panel</code> library.
+        </p>
+      </div>
+
+      <h2>1. Window Management &amp; Query Macros</h2>
+      <p>
+        The <code>window(3NCURSES)</code> and <code>util(3NCURSES)</code> manual pages provide five core functions and three essential inspection macros:
+      </p>
+      <ul>
+        <li><strong><code>WINDOW *newwin(int nlines, int ncols, int y, int x)</code>:</strong> Allocates a new window of size <code>nlines &times; ncols</code> with its top-left corner at <code>(y, x)</code> (passing <code>0</code> for width/height stretches to the right/bottom edge).</li>
+        <li><strong><code>int delwin(WINDOW *win)</code>:</strong> Frees the window structure (call <code>werase(win)</code> or <code>wclear(win)</code> first if you want its pixels cleared from the display).</li>
+        <li><strong><code>int mvwin(WINDOW *win, int y, int x)</code>:</strong> Moves a window if all cells remain inside screen bounds; does not erase the old position.</li>
+        <li><strong><code>int putwin(WINDOW *win, FILE *fp)</code> / <code>WINDOW *getwin(FILE *fp)</code>:</strong> Serializes a window's contents and attributes to a <code>FILE *</code> stream and reconstructs it later.</li>
+        <li><strong><code>getyx(win, y, x)</code> &amp; <code>getmaxyx(win, y, x)</code> &amp; <code>inch()</code>:</strong> Notice that <code>getyx</code> and <code>getmaxyx</code> are C macros—pass integer variable names directly (<em>not</em> pointers <code>&amp;y, &amp;x</code>!). <code>getmaxyx</code> stores row/column counts (<code>LINES</code>/<code>COLS</code>-style dimensions of <code>win</code>), while <code>inch()</code> reads the <code>chtype</code> at the cursor.</li>
+      </ul>
+
+      <h2>2. Tiled Windows in <code>tiled_windows.c</code> (Listing 19-4)</h2>
+      <p>
+        A classic trap is creating one top <code>info_win</code> and keeping <code>stdscr</code> behind it as the content area. Plain <code>ncurses</code> does <em>not</em> manage overlapping windows (that requires <code>panel(3CURSES)</code>); refreshing <code>stdscr</code> overwrites <code>info_win</code>! Instead, divide the screen cleanly into two non-overlapping windows—<code>info_win</code> on rows <code>0..2</code> and <code>content_win</code> on rows <code>3..LINES-1</code>—and ignore <code>stdscr</code>:
+      </p>
+
+      <pre><code>/* Adapted from tiled_windows.c (Listing 19-4) */
+const char info_bar[] = "A menu and status information could be here.\n"
+                        "Type 's' to save the content area, or 'q' to quit:";
+
+initscr();
+cbreak();
+noecho();
+
+/* 1. Lower content window: rows 3 .. LINES-1 */
+WINDOW *content_win = newwin(LINES - 3, COLS, 3, 0);
+if (!content_win) { endwin(); fatal_error(-1, "Could not create content window."); }
+mvwaddstr(content_win, 1, 0, "This is a content area.");
+wrefresh(content_win);
+
+/* 2. Upper info window: rows 0 .. 2, bottom row (y=2) holds horizontal rule */
+WINDOW *info_win = newwin(3, COLS, 0, 0);
+if (!info_win) { endwin(); fatal_error(-1, "Could not create info window."); }
+mvwhline(info_win, 2, 0, ACS_HLINE, COLS);
+mvwaddstr(info_win, 0, 0, info_bar);
+wmove(info_win, 1, (int)strlen("Type 's' to save the content area, or 'q' to quit:"));
+wrefresh(info_win); /* Refresh last so the single physical cursor stays here! */
+
+int ch;
+while ((ch = wgetch(info_win)) != 'q') {
+    if (ch == 's')
+        putwin(content_win, fp);
+}
+endwin();</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          <strong>One Physical Cursor Per Terminal:</strong> Even if you allocate ten tiled windows, the terminal screen only has <em>one</em> physical cursor. Every <code>wrefresh(win)</code> moves the physical cursor to <code>win</code>'s logical cursor position—so always refresh the window where the user should see the cursor (and call <code>wgetch()</code> on that window, since <code>wgetch()</code> refreshes too) <em>last</em>!
+        </p>
+      </div>
+
+      <h2>3. Porting <code>sprite.c</code> to <code>sprite_curses.c</code></h2>
+      <p>
+        Rewriting <code>sprite.c</code> with <code>ncurses</code> shrinks the program dramatically: <code>save_tty()</code>, <code>restore_tty()</code>, <code>init_terminal()</code>, <code>moveto()</code>, <code>enter_alt_screen()</code>, <code>leave_alt_screen()</code>, and all ANSI strings disappear completely because <code>initscr()</code> and <code>endwin()</code> automate them. Note the four mechanical changes:
+      </p>
+      <ul>
+        <li><strong>Unset env dims before <code>initscr()</code>:</strong> Call <code>unsetenv("LINES"); unsetenv("COLUMNS");</code> before <code>initscr()</code>, then configure <code>cbreak(); noecho(); nodelay(stdscr, TRUE);</code> (and <code>curs_set(0);</code> if desired).</li>
+        <li><strong>0-based matrix coordinates:</strong> Top/left edges move from <code>1</code> to <code>0</code>; right/bottom edges move from <code>numcols</code>/<code>numrows - 1</code> to <code>COLS - 1</code> and <code>LINES - 2</code>; <code>init_sprite()</code> starts at <code>(LINES / 2, 0)</code>.</li>
+        <li><strong>Curses drawing &amp; nonblocking input:</strong> Replace <code>write()</code> with <code>move(r, c); addch(symbol);</code> and <code>mvaddstr()</code>, and check <code>if (ERR != (ch = getch()))</code>.</li>
+        <li><strong><code>SIGWINCH</code> resize trick:</strong> In <code>xterm</code>-compatible terminals, the simplest reliable resize handler tears down and reinitializes Curses and calls <code>getmaxyx(stdscr, lines, cols)</code> rather than trusting stale globals:</li>
+      </ul>
+
+      <pre><code>/* Portable xterm-style SIGWINCH resize handler &amp; cleanup for sprite_curses.c */
+static void on_resize(int signo)
+{
+    (void)signo;
+    int lines, cols;
+    endwin();   /* Exit curses state momentarily */
+    refresh();  /* Trigger cleanup &amp; re-query terminal dimensions */
+    initscr();  /* Reinitialize stdscr to new window size */
+    clear();
+    init_sprite(&amp;sprite_obj);
+    direction = RIGHT;
+    count = 0;
+    getmaxyx(stdscr, lines, cols);
+    if (cols &gt;= menu_length + 16)
+        show_menubar(0);
+    else {
+        move(lines - 1, 0);
+        show_moves(0);
+    }
+    refresh();
+}
+
+static void cleanup(int signum)
+{
+    (void)signum;
+    endwin();
+    raise(SIGTERM);
+}</code></pre>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.7</span>
+        <h3>Survival &amp; Boundary-Avoidance Scoring in <code>sprite_curses.c</code> (Chapter Ex 4)</h3>
+        <p>
+          Turn <code>sprite_curses.c</code> into an arcade survival game: award <code>+1</code> point for every elapsed second the game runs, deduct points (e.g., <code>-5</code>) each time the sprite hits a boundary wall, and display the live score in the bottom row alongside the menu and move count.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Track elapsed wall-clock seconds using <code>time(NULL)</code> (or <code>clock_gettime(CLOCK_MONOTONIC, ...)</code>) inside the main loop: whenever the current second exceeds <code>last_sec</code>, increment <code>score++</code> and update <code>last_sec</code>. Inside the boundary-turn <code>switch (on_boundary(...))</code>, when a nonzero boundary is hit, subtract the penalty (e.g., <code>score -= 5;</code>). Update <code>show_moves()</code> / <code>show_menubar()</code> to format both <code>moves</code> and <code>score</code> cleanly within <code>COLS</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 19.8</span>
+        <h3>Target-Chase Game Mode in <code>sprite_curses.c</code> (Chapter Ex 7)</h3>
+        <p>
+          Extend <code>sprite_curses.c</code> by spawning an <code>'o'</code> target at a random unoccupied screen cell inside the playable area (rows <code>0..LINES - 2</code>, cols <code>0..COLS - 1</code>). When the sprite lands on the target, award <code>100 - moves_since_last_target</code> points (floored at <code>0</code>), reset the move counter (or subtract penalty on wall hits), and spawn a new target until the user quits.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Seed <code>srand((unsigned)time(NULL))</code> once at startup, and pick target coordinates with <code>target.r = rand() % (LINES - 1); target.c = rand() % COLS;</code> (re-rolling if equal to the sprite's position). Draw <code>mvaddch(target.r, target.c, 'o')</code> each frame (or after <code>clear()</code> on resize) so the target remains visible. Because <code>sprite_curses.c</code> leaves a trail, you can either treat reaching the target before hitting any wall as the goal or clear the trail when advancing to the next target!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-c.html" data-prev-link>&larr; Prev: 19c</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-e.html" data-next-link>Next: 19e &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

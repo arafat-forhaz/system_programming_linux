@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>15f: Building the Multithreaded Concurrent Server (threaded_upcased) — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Converting Chapter 14's fork()-based upcased daemon to a multithreaded Pthreads server (Listings 15-5 &amp; 15-6): heap-copied client messages, thread-local descriptors, detached attributes, synchronous sigwait() cleanup, and stress testing."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-15-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 15 &middot; 15f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 15 &middot; Module 15f</p>
+        <h1>Building the Multithreaded Concurrent Server (<code>threaded_upcased</code>)</h1>
+        <p>
+          Refactoring Chapter 14's process-forking <code>upcased</code> server into a faster multithreaded daemon without touching <code>upcase.c</code> or <code>upcase.h</code>—and eliminating shared-state races along the way.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 15 modules">
+          <a href="module-a.html" data-module-id="part-15-a">15a</a>
+          <a href="module-b.html" data-module-id="part-15-b">15b</a>
+          <a href="module-c.html" data-module-id="part-15-c">15c</a>
+          <a href="module-d.html" data-module-id="part-15-d">15d</a>
+          <a href="module-e.html" data-module-id="part-15-e">15e</a>
+          <a href="module-f.html" class="active" data-module-id="part-15-f">15f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          When <code>fork()</code> created a child process in Chapter 14, the kernel automatically cloned global variables and the parent's <code>msg</code> struct into an isolated address space. Switching to <code>pthread_create()</code> removes that safety wall: if two worker threads share <code>&amp;msg</code> or global descriptors like <code>clientreadfd</code>, they immediately overwrite each other's client sessions!
+        </p>
+      </div>
+
+      <h2>1. Four Critical Changes from Process-Based to Multithreaded</h2>
+      <p>
+        The client program <code>upcase.c</code> and shared header <code>upcase.h</code> from Module 14e require <strong>zero</strong> modifications—clients talk to the same <code>/tmp/UPCASE_FIFO</code> connection protocol. Inside the server, however, replacing <code>fork()</code> with <code>pthread_create()</code> forces four structural upgrades:
+      </p>
+      <ol>
+        <li><strong>Heap-allocate each client's connection message:</strong> Passing <code>&amp;msg</code> from <code>main()</code> lets the listening loop overwrite <code>msg</code> as soon as the next client arrives. Instead, <code>main()</code> calls <code>malloc(sizeof(message))</code> + <code>memcpy()</code> per connection, and the worker thread frees it via <code>free(client_msg)</code> once finished.</li>
+        <li><strong>Make client descriptors and buffers thread-local:</strong> Global variables <code>clientwritefd</code> and <code>clientreadfd</code> become local variables inside <code>process_client()</code>, and the <code>PIPE_BUF</code> I/O buffer is allocated on the heap (<code>malloc(PIPE_BUF)</code>) so a 64 KiB thread stack never overflows.</li>
+        <li><strong>Detach every thread at creation:</strong> Configuring <code>PTHREAD_CREATE_DETACHED</code> and <code>pthread_attr_setstacksize(&amp;attr, 65536)</code> lets finished workers reclaim their resources immediately without accumulating zombie threads or forcing <code>main()</code> to track TIDs.</li>
+        <li><strong>Use a dedicated <code>sigwait()</code> thread:</strong> Before creating threads, <code>main()</code> blocks termination signals with <code>pthread_sigmask()</code> and sets <code>SIGPIPE</code> to <code>SIG_IGN</code> (so a broken client pipe returns <code>EPIPE</code> on <code>write()</code> rather than killing the daemon). One detached signal thread calls <code>sigwait(&amp;mask, &amp;sig)</code>, closes <code>dummyfd</code> and <code>publicfd</code>, unlinks <code>PUBLIC</code>, and calls <code>exit(EXIT_SUCCESS)</code> to shut down all threads cleanly.</li>
+      </ol>
+
+      <h2>2. Complete Multithreaded Server: <code>threaded_upcased.c</code> (Listings 15-5 &amp; 15-6)</h2>
+      <pre><code>/* threaded_upcased.c (complete server combining Listings 15-5 &amp; 15-6) */
+#define _POSIX_C_SOURCE 200809L
+#include "upcase.h"
+#include &lt;ctype.h&gt;
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;locale.h&gt;
+#include &lt;pthread.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdbool.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/stat.h&gt;
+#include &lt;syslog.h&gt;
+#include &lt;unistd.h&gt;
+
+#define MAXFD    64
+#define MAXTRIES 5
+#define WARNING  "NOTE: SERVER ** NEVER ** accessed private FIFO"
+
+static int  dummyfd   = -1;
+static int  publicfd  = -1;
+static bool is_daemon = false;
+
+static void log_and_exit_thread(const char *errmsg)
+{
+    if (is_daemon)
+        syslog(LOG_ERR, "%s", errmsg);
+    else
+        fprintf(stderr, "%s\n", errmsg);
+    pthread_exit(NULL);
+}
+
+static bool make_me_a_daemon(const char *pname)
+{
+    long max_fds;
+    pid_t pid;
+    struct sigaction sa = { .sa_handler = SIG_IGN };
+
+    if ((pid = fork()) == -1) return false;
+    if (pid != 0) _exit(EXIT_SUCCESS);
+
+    if (setsid() == -1) return false;
+    sigemptyset(&amp;sa.sa_mask);
+    sigaction(SIGHUP, &amp;sa, NULL);
+
+    if ((pid = fork()) == -1) return false;
+    if (pid != 0) _exit(EXIT_SUCCESS);
+
+    if (chdir("/") == -1) return false;
+    umask(0);
+
+    max_fds = sysconf(_SC_OPEN_MAX);
+    if (max_fds == -1) max_fds = MAXFD;
+    for (int fd = 0; fd &lt; (int)max_fds; fd++)
+        close(fd);
+
+    int nullfd = open("/dev/null", O_RDWR);
+    if (nullfd != -1) {
+        dup2(nullfd, STDIN_FILENO);
+        dup2(nullfd, STDOUT_FILENO);
+        dup2(nullfd, STDERR_FILENO);
+        if (nullfd &gt; STDERR_FILENO) close(nullfd);
+    }
+
+    openlog(pname, LOG_PID | LOG_CONS, LOG_LOCAL0);
+    is_daemon = true;
+    return true;
+}
+
+static void *sighandler(void *data)
+{
+    int sig = 0;
+    sigset_t mask = *(const sigset_t *)data;
+
+    if (sigwait(&amp;mask, &amp;sig) != 0) {
+        syslog(LOG_ERR, "sigwait failed");
+        exit(EXIT_FAILURE);
+    }
+    if (dummyfd != -1)  close(dummyfd);
+    if (publicfd != -1) close(publicfd);
+    unlink(PUBLIC);
+    exit(EXIT_SUCCESS); /* Terminates process and all worker threads */
+}
+
+static void *process_client(void *data)
+{
+    message *client_msg = (message *)data;
+    char *buffer = malloc(PIPE_BUF);
+    int clientwritefd = -1;
+    int clientreadfd  = -1;
+
+    if (buffer == NULL) {
+        free(client_msg);
+        log_and_exit_thread("malloc buffer failed");
+    }
+
+    if ((clientwritefd = open(client_msg-&gt;raw_text_fifo, O_RDONLY)) == -1) {
+        free(buffer);
+        free(client_msg);
+        log_and_exit_thread("Client did not open raw_text pipe for writing");
+    }
+
+    /* Note: setlocale() mutates process-wide state; prefer newlocale/toupper_l in production */
+    locale_t loc = newlocale(LC_CTYPE_MASK, client_msg-&gt;locale, (locale_t)0);
+
+    ssize_t nbytes;
+    while ((nbytes = read(clientwritefd, buffer, PIPE_BUF)) &gt; 0) {
+        for (ssize_t i = 0; i &lt; nbytes; i++) {
+            unsigned char ch = (unsigned char)buffer[i];
+            buffer[i] = (char)(loc ? toupper_l(ch, loc) : toupper(ch));
+        }
+
+        int tries = 0;
+        while (((clientreadfd = open(client_msg-&gt;upcased_fifo,
+                                     O_WRONLY | O_NONBLOCK)) == -1) &amp;&amp;
+               (tries &lt; MAXTRIES)) {
+            sleep(1);
+            tries++;
+        }
+        if (tries == MAXTRIES) {
+            if (loc) freelocale(loc);
+            close(clientwritefd);
+            free(buffer);
+            free(client_msg);
+            log_and_exit_thread(WARNING);
+        }
+
+        if (write(clientreadfd, buffer, (size_t)nbytes) == -1 &amp;&amp; errno == EPIPE) {
+            close(clientreadfd);
+            if (loc) freelocale(loc);
+            close(clientwritefd);
+            free(buffer);
+            free(client_msg);
+            log_and_exit_thread("EPIPE: Trying to write to client");
+        }
+
+        close(clientreadfd);
+        clientreadfd = -1;
+    }
+
+    if (loc) freelocale(loc);
+    close(clientwritefd);
+    free(buffer);
+    free(client_msg);
+    pthread_exit(NULL);
+}
+
+int main(void)
+{
+    message msg;
+    sigset_t mask;
+    struct sigaction sigact = { .sa_handler = SIG_IGN };
+    pthread_t child_thread, sig_thread;
+    pthread_attr_t attr;
+
+    if (mkfifo(PUBLIC, 0666) == -1) {
+        if (errno != EEXIST)
+            perror("mkfifo");
+        else
+            fprintf(stderr, "%s already exists. Delete it and restart.\n", PUBLIC);
+        return EXIT_FAILURE;
+    }
+
+    if (!make_me_a_daemon("threaded_upcased")) {
+        unlink(PUBLIC);
+        return EXIT_FAILURE;
+    }
+
+    /* Ignore SIGPIPE so worker write() gets EPIPE instead of killing the daemon */
+    sigemptyset(&amp;sigact.sa_mask);
+    sigaction(SIGPIPE, &amp;sigact, NULL);
+
+    /* Block termination signals before creating any threads */
+    sigemptyset(&amp;mask);
+    sigaddset(&amp;mask, SIGINT);
+    sigaddset(&amp;mask, SIGHUP);
+    sigaddset(&amp;mask, SIGTERM);
+    sigaddset(&amp;mask, SIGQUIT);
+    sigaddset(&amp;mask, SIGABRT);
+    if (pthread_sigmask(SIG_BLOCK, &amp;mask, NULL) != 0) {
+        syslog(LOG_ERR, "pthread_sigmask failed");
+        unlink(PUBLIC);
+        return EXIT_FAILURE;
+    }
+
+    pthread_attr_init(&amp;attr);
+    pthread_attr_setdetachstate(&amp;attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&amp;attr, 65536);
+
+    if (pthread_create(&amp;sig_thread, &amp;attr, sighandler, &amp;mask) != 0) {
+        syslog(LOG_ERR, "Could not create signal thread");
+        unlink(PUBLIC);
+        return EXIT_FAILURE;
+    }
+
+    if ((publicfd = open(PUBLIC, O_RDONLY)) == -1 ||
+        (dummyfd  = open(PUBLIC, O_WRONLY | O_NONBLOCK)) == -1) {
+        syslog(LOG_ERR, "Failed to open public FIFO");
+        unlink(PUBLIC);
+        return EXIT_FAILURE;
+    }
+
+    while (read(publicfd, &amp;msg, sizeof(msg)) &gt; 0) {
+        msg.upcased_fifo[NAMELENGTH - 1]  = '\0';
+        msg.raw_text_fifo[NAMELENGTH - 1] = '\0';
+        msg.locale[LOCALELENGTH - 1]      = '\0';
+
+        message *client_data = malloc(sizeof(message));
+        if (client_data == NULL) {
+            syslog(LOG_ERR, "malloc client_data failed");
+            break;
+        }
+        memcpy(client_data, &amp;msg, sizeof(msg));
+
+        int rc = pthread_create(&amp;child_thread, &amp;attr, process_client, client_data);
+        if (rc != 0) {
+            syslog(LOG_ERR, "Could not create worker thread: %s", strerror(rc));
+            free(client_data);
+        }
+        memset(&amp;msg, 0, sizeof(msg));
+    }
+
+    pthread_attr_destroy(&amp;attr);
+    close(dummyfd);
+    close(publicfd);
+    unlink(PUBLIC);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice two vital multithreaded upgrades above compared to naive ports of Chapter 14: (1) Calling <code>setlocale(LC_CTYPE, ...)</code> inside a worker thread mutates process-wide locale state and creates a data race if two clients specify different locales simultaneously—POSIX.1-2008's <code>newlocale()</code> + <code>toupper_l()</code> + <code>freelocale()</code> keeps each worker's locale strictly thread-local! (2) Always free <code>buffer</code> and <code>client_msg</code> on <em>every</em> early error exit path and call <code>pthread_exit(NULL)</code> rather than <code>exit()</code> so one broken client never crashes the entire daemon.
+        </p>
+      </div>
+
+      <h2>3. Why Synchronization Primitives Come Next (Bridge to Chapter 16)</h2>
+      <p>
+        In <code>threaded_upcased</code>, each worker owns its own private FIFOs and heap buffer, so threads never mutate shared state simultaneously. The moment threads need to update a shared cache, append to a shared ring buffer, or coordinate work queues, simple per-thread structs are no longer enough—requiring mutexes, condition variables, read-write locks, and barriers in Chapter 16.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.11</span>
+        <h3>Stress-Testing Concurrent Clients Against <code>threaded_upcased</code> (Chapter Ex 4)</h3>
+        <p>
+          Write a shell script that starts <code>./threaded_upcased</code>, launches interactive <code>./upcase &gt;/dev/null</code> background clients holding open FIFOs (for example reading from a named FIFO or <code>sleep 30 | ./upcase</code>) in a loop while counting successful connections, detects when the server or client starts failing (e.g., hitting open file descriptor limits <code>ulimit -n</code> or thread limits), and cleanly kills all spawned test clients afterward.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Store each spawned client PID in a Bash array <code>pids+=($!)</code> and attach an EXIT trap <code>trap 'kill "${pids[@]}" 2&gt;/dev/null' EXIT</code>. Notice which limit strikes first! Because every active client requires 2 open descriptors inside <code>threaded_upcased</code> (<code>raw_text_fifo</code> and intermittently <code>upcased_fifo</code>) and all threads share one <code>files_struct</code>, the default per-process <code>RLIMIT_NOFILE</code> (often 1,024 descriptors) typically fails with <code>EMFILE</code> around ~500–1,000 simultaneous clients unless raised via <code>ulimit -n</code>!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 15.12</span>
+        <h3>Testing <code>setlocale()</code> Race vs. <code>newlocale()</code> / <code>toupper_l()</code></h3>
+        <p>
+          Run two concurrent <code>./upcase</code> clients against <code>threaded_upcased</code> simultaneously: Client A with <code>LC_ALL=C</code> and Client B with a Turkish locale (<code>LC_ALL=tr_TR.UTF-8</code>, where ASCII <code>'i'</code> uppercases differently in single-byte/locale rules, or German/French accented characters). Contrast behavior between process-wide <code>setlocale()</code> and thread-safe <code>newlocale()</code> + <code>toupper_l()</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            With <code>setlocale()</code>, Client B calling <code>setlocale(LC_CTYPE, "tr_TR.UTF-8")</code> overwrites the global locale table for Client A's thread too—causing Client A's ASCII conversion to unexpectedly follow Turkish rules (and risking crashes in glibc if two threads call <code>setlocale()</code> simultaneously). Using <code>locale_t loc = newlocale(LC_CTYPE_MASK, client_msg-&gt;locale, (locale_t)0)</code> gives each thread an independent locale handle with zero shared mutation.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 15e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-16/module-a.html" data-next-link>Next: 16a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

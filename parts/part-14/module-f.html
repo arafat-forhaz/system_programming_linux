@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>14f: Building the Concurrent Daemon (upcased), SIGCHLD Reaping &amp; Deadlock Avoidance — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Completing the concurrent daemonized server upcased: creating the public FIFO before daemonizing, dual syslog/stderr logging, process_client() per-chunk FIFO close to prevent deadlock, and SIGCHLD reaping with waitpid(WNOHANG)."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-14-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 14 &middot; 14f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 14 &middot; Module 14f</p>
+        <h1>Building the Concurrent Daemon (<code>upcased</code>), <code>SIGCHLD</code> Reaping &amp; Deadlock Avoidance</h1>
+        <p>
+          Putting every piece of Chapter 14 together: pre-daemon FIFO creation, <code>fork()</code>-per-client worker processes, why closing the reply FIFO per chunk prevents mutual deadlock, and safe parent-only cleanup.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 14 modules">
+          <a href="module-a.html" data-module-id="part-14-a">14a</a>
+          <a href="module-b.html" data-module-id="part-14-b">14b</a>
+          <a href="module-c.html" data-module-id="part-14-c">14c</a>
+          <a href="module-d.html" data-module-id="part-14-d">14d</a>
+          <a href="module-e.html" data-module-id="part-14-e">14e</a>
+          <a href="module-f.html" class="active" data-module-id="part-14-f">14f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Every chunk sent from client to server child is a brief ping-pong rally: the client hits the raw bytes across <code>raw_text_fifo</code> and immediately waits at <code>upcased_fifo</code> for the ball to come back. If the server child kept <code>upcased_fifo</code> open after writing its reply, the client would stay stuck waiting for EOF while the child went back to wait for more raw bytes—locking both processes in a permanent mutual standoff.
+        </p>
+      </div>
+
+      <h2>1. Startup Order: Create the FIFO Before Daemonizing</h2>
+      <p>
+        Because <code>make_me_a_daemon()</code> closes standard error and detaches from the terminal, the server must create <code>PUBLIC</code> (<code>/tmp/UPCASE_FIFO</code>) <strong>before</strong> turning itself into a daemon. That way, if <code>mkfifo()</code> fails due to permissions or <code>EEXIST</code>, the user immediately sees the error on their terminal instead of wondering why the server silently vanished.
+      </p>
+      <p>
+        A boolean flag <code>is_daemon</code> controls <code>log_and_exit()</code>: when running as a daemon, errors go to <code>syslog(LOG_ERR, "%s", errmsg)</code>; when tested in foreground mode (for example with an optional <code>-d</code> flag), errors print to <code>stderr</code>. After daemonizing, the server records <code>server_pid = getpid()</code>, registers signal handlers, and opens both <code>publicfd</code> and <code>dummyfd</code>.
+      </p>
+
+      <h2>2. Reaping Children &amp; Protecting the Public FIFO</h2>
+      <p>
+        The parent process must stay responsive on <code>read(publicfd, &amp;msg, sizeof(msg))</code>, so it never calls blocking <code>wait()</code> inside its main loop. Instead, it installs a <code>SIGCHLD</code> handler that loops over <code>waitpid(-1, &amp;status, WNOHANG)</code> until all exited zombie children have been reaped.
+      </p>
+      <p>
+        Crucially, forked children inherit copies of the parent's signal handlers. If a child process receives a termination signal, it must close its own descriptors without calling <code>unlink(PUBLIC)</code>—checking <code>if (getpid() == server_pid)</code> inside the cleanup handler guarantees only the parent removes <code>/tmp/UPCASE_FIFO</code>.
+      </p>
+
+      <h2>3. The Child Worker &amp; Complete <code>upcased.c</code> (Listing 14-7)</h2>
+      <p>
+        Because <code>fork()</code> duplicates the parent's memory image into each child process, passing <code>&amp;msg</code> to <code>process_client()</code> is safe even if another client connects a microsecond later—each child reads its own private copy of <code>msg</code>. Inside the loop, notice two vital details:
+      </p>
+      <ul>
+        <li>Pass <code>(unsigned char)buffer[i]</code> to <code>toupper()</code> so non-ASCII bytes in multi-byte or 8-bit locales never trigger undefined behavior from negative signed <code>char</code> values.</li>
+        <li>Close <code>clientreadfd</code> after writing each chunk's converted text so the client's <code>read()</code> loop sees EOF, drains cleanly, and moves on to the next line without deadlocking.</li>
+      </ul>
+
+      <pre><code>/* upcased.c (complete concurrent daemon combining Listings 14-1 &amp; 14-7) */
+#define _POSIX_C_SOURCE 200809L
+#include "upcase.h"
+#include &lt;ctype.h&gt;
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;locale.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdbool.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/stat.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;syslog.h&gt;
+#include &lt;unistd.h&gt;
+
+#define MAXFD    64
+#define MAXTRIES 5
+#define WARNING  "NOTE: SERVER ** NEVER ** accessed private FIFO"
+
+static int dummyfd       = -1;
+static int clientreadfd  = -1;
+static int clientwritefd = -1;
+static int publicfd      = -1;
+static pid_t server_pid  = -1;
+static bool is_daemon    = false;
+
+static void log_and_exit(const char *errmsg)
+{
+    if (is_daemon)
+        syslog(LOG_ERR, "%s", errmsg);
+    else
+        fprintf(stderr, "%s\n", errmsg);
+    exit(EXIT_FAILURE);
+}
+
+static bool make_me_a_daemon(const char *pname)
+{
+    long max_fds;
+    pid_t pid;
+    struct sigaction sa = { .sa_handler = SIG_IGN };
+
+    if ((pid = fork()) == -1)
+        return false;
+    else if (pid != 0)
+        _exit(EXIT_SUCCESS);
+
+    if (setsid() == -1)
+        return false;
+
+    sigemptyset(&amp;sa.sa_mask);
+    sigaction(SIGHUP, &amp;sa, NULL);
+
+    if ((pid = fork()) == -1)
+        return false;
+    else if (pid != 0)
+        _exit(EXIT_SUCCESS);
+
+    if (chdir("/") == -1)
+        return false;
+    umask(0);
+
+    max_fds = sysconf(_SC_OPEN_MAX);
+    if (max_fds == -1)
+        max_fds = MAXFD;
+    for (int fd = 0; fd &lt; (int)max_fds; fd++)
+        close(fd);
+
+    int nullfd = open("/dev/null", O_RDWR);
+    if (nullfd != -1) {
+        dup2(nullfd, STDIN_FILENO);
+        dup2(nullfd, STDOUT_FILENO);
+        dup2(nullfd, STDERR_FILENO);
+        if (nullfd &gt; STDERR_FILENO)
+            close(nullfd);
+    }
+
+    openlog(pname, LOG_PID | LOG_CONS, LOG_LOCAL0);
+    is_daemon = true;
+    return true;
+}
+
+static void on_sigchld(int signo)
+{
+    (void)signo;
+    int saved_errno = errno;
+    int status;
+    while (waitpid(-1, &amp;status, WNOHANG) &gt; 0)
+        continue;
+    errno = saved_errno;
+}
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    if (dummyfd != -1)       close(dummyfd);
+    if (publicfd != -1)      close(publicfd);
+    if (clientreadfd != -1)  close(clientreadfd);
+    if (clientwritefd != -1) close(clientwritefd);
+    if (getpid() == server_pid)
+        unlink(PUBLIC);
+    _exit(EXIT_SUCCESS);
+}
+
+static void process_client(const message *msg)
+{
+    char buffer[PIPE_BUF];
+    ssize_t nbytes;
+
+    /* Child does not need the parent's public FIFO descriptors */
+    if (dummyfd != -1)  { close(dummyfd);  dummyfd = -1; }
+    if (publicfd != -1) { close(publicfd); publicfd = -1; }
+
+    if ((clientwritefd = open(msg-&gt;raw_text_fifo, O_RDONLY)) == -1)
+        log_and_exit("Client did not open raw_text pipe for writing");
+
+    if (setlocale(LC_CTYPE, msg-&gt;locale) == NULL)
+        syslog(LOG_ERR, "Could not set locale to %s", msg-&gt;locale);
+
+    memset(buffer, 0, sizeof(buffer));
+    while ((nbytes = read(clientwritefd, buffer, sizeof(buffer))) &gt; 0) {
+        for (ssize_t i = 0; i &lt; nbytes; i++)
+            buffer[i] = (char)toupper((unsigned char)buffer[i]);
+
+        int tries = 0;
+        while (((clientreadfd = open(msg-&gt;upcased_fifo, O_WRONLY | O_NONBLOCK)) == -1) &amp;&amp;
+               (tries &lt; MAXTRIES)) {
+            sleep(1);
+            tries++;
+        }
+        if (tries == MAXTRIES)
+            log_and_exit(WARNING);
+
+        if (write(clientreadfd, buffer, (size_t)nbytes) == -1 &amp;&amp; errno == EPIPE)
+            log_and_exit("EPIPE: Trying to write to client");
+
+        /* Close write end after each chunk so client receives EOF */
+        close(clientreadfd);
+        clientreadfd = -1;
+        memset(buffer, 0, sizeof(buffer));
+    }
+
+    close(clientwritefd);
+    _exit(EXIT_SUCCESS);
+}
+
+int main(void)
+{
+    message msg;
+    struct sigaction sigact;
+
+    if (mkfifo(PUBLIC, 0666) == -1) {
+        if (errno != EEXIST)
+            perror("mkfifo");
+        else
+            fprintf(stderr, "%s already exists. Delete it and restart.\n", PUBLIC);
+        return EXIT_FAILURE;
+    }
+
+    if (!make_me_a_daemon("upcased")) {
+        unlink(PUBLIC);
+        return EXIT_FAILURE;
+    }
+    server_pid = getpid();
+
+    sigemptyset(&amp;sigact.sa_mask);
+    sigact.sa_flags = SA_RESTART;
+    sigact.sa_handler = on_sigchld;
+    sigaction(SIGCHLD, &amp;sigact, NULL);
+
+    sigact.sa_flags = 0;
+    sigact.sa_handler = on_signal;
+    sigaction(SIGINT, &amp;sigact, NULL);
+    sigaction(SIGTERM, &amp;sigact, NULL);
+    sigaction(SIGQUIT, &amp;sigact, NULL);
+
+    sigact.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &amp;sigact, NULL);
+
+    if ((publicfd = open(PUBLIC, O_RDONLY)) == -1 ||
+        (dummyfd  = open(PUBLIC, O_WRONLY | O_NONBLOCK)) == -1) {
+        log_and_exit("Failed to open public FIFO");
+    }
+
+    for (;;) {
+        ssize_t r = read(publicfd, &amp;msg, sizeof(msg));
+        if (r == -1) {
+            if (errno == EINTR) continue;
+            log_and_exit("Error reading public FIFO");
+        }
+        if (r == 0)
+            break;
+
+        msg.upcased_fifo[NAMELENGTH - 1]  = '\0';
+        msg.raw_text_fifo[NAMELENGTH - 1] = '\0';
+        msg.locale[LOCALELENGTH - 1]      = '\0';
+
+        pid_t pid = fork();
+        if (pid == -1) {
+            syslog(LOG_ERR, "Could not create child process: %m");
+        } else if (pid == 0) {
+            process_client(&amp;msg);
+        }
+    }
+
+    unlink(PUBLIC);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Two subtle improvements elevate the textbook's listing into production-ready POSIX C: first, <code>on_sigchld()</code> saves and restores <code>errno</code> around <code>waitpid()</code> so an asynchronous signal never clobbers an <code>errno</code> check in <code>main()</code>; second, each forked child immediately closes <code>publicfd</code> and <code>dummyfd</code> before running <code>process_client()</code> so a long-lived child never accidentally retains open handles to the server's public FIFO.
+        </p>
+      </div>
+
+      <h2>4. Testing Interactive, Piped &amp; Concurrent Clients</h2>
+      <p>
+        Start <code>./upcased</code> (the prompt returns immediately as the daemon detaches) and exercise it across interactive terminal input, pipelines, and Bash process substitution:
+      </p>
+
+      <pre><code>$ ./upcased
+$ ./upcase
+hello world
+HELLO WORLD
+^D
+$ echo "hello world" | ./upcase
+HELLO WORLD
+$ ./upcase &lt; &lt;(sed -n 2p upcase.c)
+#INCLUDE "UPCASE.H"</code></pre>
+
+      <p>
+        In interactive mode, pressing <code>Ctrl-D</code> sends EOF on <code>stdin</code>, closing <code>rawtext_fd</code> so the server child drains and exits cleanly (triggering <code>SIGCHLD</code>). With pipes or process substitution, EOF occurs automatically as soon as the upstream writer exits.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.11</span>
+        <h3>Observing True Concurrency Across Two Simultaneous Clients</h3>
+        <p>
+          Launch <code>./upcased</code>, then run two clients in separate terminals simultaneously: in Terminal 1 start an interactive <code>./upcase</code> session and leave it open after typing one line; in Terminal 2 run <code>./upcase /etc/services</code>. Inspect <code>ps -ef | grep upcased</code> while both are active and verify Terminal 2 finishes immediately without waiting for Terminal 1.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Running <code>ps -ef | grep upcased</code> while Terminal 1's interactive session is open displays both the parent daemon (with <code>TTY = ?</code>) and one forked child process servicing Terminal 1. When Terminal 2 runs <code>./upcase /etc/services</code>, the parent daemon briefly forks a second child that streams all lines back immediately and exits, getting reaped asynchronously by <code>on_sigchld()</code> without ever blocking Terminal 1!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.12</span>
+        <h3>Adding Abnormal Child Exit Logging &amp; Stale-PID Cleanup</h3>
+        <p>
+          Extend <code>on_sigchld()</code> in <code>upcased.c</code> to record non-zero child exit codes or signal terminations (using async-signal-safe flags or a self-pipe to <code>main()</code>), and explain what happens if you kill <code>upcased</code> with <code>SIGKILL</code> (<code>kill -9</code>) and try restarting it immediately.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because <code>syslog()</code> is not guaranteed async-signal-safe inside a signal handler, the cleanest POSIX pattern is to have <code>on_sigchld()</code> reap with <code>waitpid()</code> and record abnormal <code>WIFSIGNALED(status)</code> / <code>WEXITSTATUS(status)</code> into volatile <code>sig_atomic_t</code> variables (or write a small struct into a nonblocking self-pipe read by <code>main()</code>) so <code>main()</code> logs the warning via <code>syslog(LOG_WARNING, ...)</code>. Finally, <code>SIGKILL</code> cannot be caught, so <code>on_signal()</code> never runs and <code>/tmp/UPCASE_FIFO</code> remains on disk—causing the next launch to report <code>already exists</code> until manually deleted (which is why production daemons often pair PID files with <code>flock()</code>).
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 14e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-15/module-a.html" data-next-link>Next: 15a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

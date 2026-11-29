@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>14e: Concurrent Servers: Two-FIFO Connections &amp; the upcase Client — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Designing a concurrent multi-client IPC architecture with connection messages and dedicated raw_text/upcased_text FIFO pairs, locale propagation, and why descriptor opening order prevents deadlocks and enables SIGPIPE."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-14-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 14 &middot; 14e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 14 &middot; Module 14e</p>
+        <h1>Concurrent Servers: Two-FIFO Connections &amp; the <code>upcase</code> Client</h1>
+        <p>
+          Scaling beyond single-request sequential servers: handshaking over a public listening FIFO, paired private FIFOs for arbitrarily large streams, locale propagation, and critical open-order rules.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 14 modules">
+          <a href="module-a.html" data-module-id="part-14-a">14a</a>
+          <a href="module-b.html" data-module-id="part-14-b">14b</a>
+          <a href="module-c.html" data-module-id="part-14-c">14c</a>
+          <a href="module-d.html" data-module-id="part-14-d">14d</a>
+          <a href="module-e.html" class="active" data-module-id="part-14-e">14e</a>
+          <a href="module-f.html" data-module-id="part-14-f">14f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Instead of a single post office teller processing huge packages sequentially while everyone else waits in line, a concurrent server acts like a receptionist at a busy clinic: it reads only a tiny registration slip (two private FIFO names and a locale) from the public FIFO, hands the patient to a dedicated doctor (a forked child process), and goes straight back to the front desk.
+        </p>
+      </div>
+
+      <h2>1. Designing a Concurrent Two-FIFO Session Protocol</h2>
+      <p>
+        Our second application—<code>upcased</code> (server) and <code>upcase</code> (client)—converts arbitrarily large volumes of text to uppercase using the client's locale. Because a client may stream megabytes of lines interactively or from a file, an iterative server would freeze all other clients until that stream hits EOF.
+      </p>
+      <p>
+        Rather than packing text payload inside the public request, the client sends a fixed-size <strong>connection message</strong> (<code>upcase.h</code>) over <code>/tmp/UPCASE_FIFO</code> containing zero data—only the names of <em>two</em> private FIFOs and the client's active <code>LC_CTYPE</code> locale string:
+      </p>
+
+      <pre><code>Client ──(1. connection message)──▶ [ /tmp/UPCASE_FIFO ] ──▶ Server Parent ──fork()──▶ Child Worker
+Client ──(2. stream raw lines)────▶ [ /tmp/fifo_wr&lt;pid&gt; ] ─────────────────────────▶ Child Worker
+Client ◀─(3. read upcased output)── [ /tmp/fifo_rd&lt;pid&gt; ] ◀────────────────────────── Child Worker</code></pre>
+
+      <pre><code>/* upcase.h (adapted from Listing 14-5/18) */
+#ifndef UPCASE_H
+#define UPCASE_H
+
+#include &lt;limits.h&gt;
+
+#define PUBLIC       "/tmp/UPCASE_FIFO"
+#define LOCALELENGTH 128
+#define NAMELENGTH   ((PIPE_BUF - LOCALELENGTH) / 2)
+
+typedef struct _message {
+    char upcased_fifo[NAMELENGTH];
+    char raw_text_fifo[NAMELENGTH];
+    char locale[LOCALELENGTH];
+} message;
+
+#endif</code></pre>
+
+      <p>
+        Notice the arithmetic: subtracting 128 bytes for the locale name from <code>PIPE_BUF</code> (4,096 bytes) and dividing by two gives 1,984 bytes per FIFO pathname, ensuring <code>sizeof(message) == PIPE_BUF</code> for atomic delivery on the public FIFO.
+      </p>
+
+      <h2>2. Why Opening Order &amp; Closing Loops Matter</h2>
+      <p>
+        Two subtle FIFO synchronization traps govern the <code>upcase</code> client (Listings 14-5 and 14-6):
+      </p>
+      <ul>
+        <li><strong>Send the connection message <em>before</em> opening <code>raw_text_fifo</code>:</strong> If you tried opening <code>raw_text_fifo</code> before contacting the server, you would have to use non-portable <code>O_RDWR</code> to avoid deadlocking. Worse, holding the read end open inside the client itself prevents the kernel from ever generating <code>SIGPIPE</code> if the server crashes! Sending the connection message first lets the forked child open <code>raw_text_fifo</code> for reading, after which the client retries <code>O_WRONLY | O_NONBLOCK</code> (formerly <code>O_NDELAY</code>).</li>
+        <li><strong>Open and close <code>upcased_fifo</code> on every chunk/line:</strong> The client keeps <code>rawtext_fd</code> open across the entire session, but inside its read-line loop it writes one chunk to <code>rawtext_fd</code>, opens <code>upcased_fifo</code> (<code>O_RDONLY</code>), drains until EOF, and closes <code>upcased_fd</code>. Why? As Module 14f will show on the server side, closing the write end after each reply is how the client knows an individual line/chunk reply is complete—and reopening it on the next iteration lets the client detect if the server died mid-session.</li>
+      </ul>
+
+      <h2>3. Implementing the <code>upcase</code> Client (Listings 14-5 &amp; 14-6)</h2>
+      <p>
+        The client accepts either a filename argument or <code>stdin</code>, captures the current locale via <code>setlocale(LC_CTYPE, "")</code>, creates both private FIFOs, sends its connection handshake, and streams input in chunks of at most <code>PIPE_BUF - 1</code> bytes so every write remains atomic.
+      </p>
+
+      <pre><code>/* upcase.c (adapted from Listings 14-5 &amp; 14-6) */
+#define _POSIX_C_SOURCE 200809L
+#include "upcase.h"
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;locale.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;unistd.h&gt;
+
+#define MAXTRIES 5
+
+static const char server_no_read_msg[] = "The server is not reading the pipe.\n";
+static const char noserver_msg[] =
+    "The server does not appear to be running. Please start the service.\n";
+static const char missing_pipe_msg[] =
+    "Cannot communicate with the server due to a missing pipe.\n"
+    "Check if the server is running and restart it if necessary.\n";
+
+static int upcased_fd = -1;
+static int rawtext_fd = -1;
+static int publicfd   = -1;
+static FILE *inputfp  = NULL;
+static message msg;
+
+static void clean_up(void)
+{
+    if (publicfd != -1)   close(publicfd);
+    if (upcased_fd != -1) close(upcased_fd);
+    if (rawtext_fd != -1) close(rawtext_fd);
+    if (msg.upcased_fifo[0] != '\0')  unlink(msg.upcased_fifo);
+    if (msg.raw_text_fifo[0] != '\0') unlink(msg.raw_text_fifo);
+}
+
+static void on_sigpipe(int signo)
+{
+    (void)signo;
+    write(STDERR_FILENO, server_no_read_msg, sizeof(server_no_read_msg) - 1);
+    unlink(msg.raw_text_fifo);
+    unlink(msg.upcased_fifo);
+    _exit(EXIT_FAILURE);
+}
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    if (publicfd != -1)   close(publicfd);
+    if (upcased_fd != -1) close(upcased_fd);
+    if (rawtext_fd != -1) close(rawtext_fd);
+    unlink(msg.upcased_fifo);
+    unlink(msg.raw_text_fifo);
+    _exit(EXIT_SUCCESS);
+}
+
+int main(int argc, char *argv[])
+{
+    int tries = 0;
+    char buffer[PIPE_BUF];
+    char textbuf[BUFSIZ];
+    struct sigaction sigact;
+
+    if (argc &lt; 2) {
+        inputfp = stdin;
+    } else if ((inputfp = fopen(argv[1], "r")) == NULL) {
+        perror(argv[1]);
+        return EXIT_FAILURE;
+    }
+
+    const char *current_locale = setlocale(LC_CTYPE, "");
+    if (current_locale == NULL)
+        current_locale = "C";
+
+    sigemptyset(&amp;sigact.sa_mask);
+    sigact.sa_flags = 0;
+    sigact.sa_handler = on_signal;
+    sigaction(SIGINT, &amp;sigact, NULL);
+    sigaction(SIGHUP, &amp;sigact, NULL);
+    sigaction(SIGQUIT, &amp;sigact, NULL);
+    sigaction(SIGTERM, &amp;sigact, NULL);
+
+    sigact.sa_handler = on_sigpipe;
+    sigaction(SIGPIPE, &amp;sigact, NULL);
+
+    memset(&amp;msg, 0, sizeof(msg));
+    snprintf(msg.upcased_fifo, sizeof(msg.upcased_fifo), "/tmp/fifo_rd%ld", (long)getpid());
+    snprintf(msg.raw_text_fifo, sizeof(msg.raw_text_fifo), "/tmp/fifo_wr%ld", (long)getpid());
+    snprintf(msg.locale, sizeof(msg.locale), "%s", current_locale);
+
+    if (mkfifo(msg.upcased_fifo, 0666) == -1 ||
+        mkfifo(msg.raw_text_fifo, 0666) == -1) {
+        perror("mkfifo private FIFOs");
+        clean_up();
+        return EXIT_FAILURE;
+    }
+
+    if ((publicfd = open(PUBLIC, O_WRONLY | O_NONBLOCK)) == -1) {
+        if (errno == ENXIO)
+            fprintf(stderr, "%s", noserver_msg);
+        else if (errno == ENOENT)
+            fprintf(stderr, "%s: %s", argv[0], missing_pipe_msg);
+        else
+            perror(PUBLIC);
+        clean_up();
+        return EXIT_FAILURE;
+    }
+
+    if (write(publicfd, &amp;msg, sizeof(msg)) != (ssize_t)sizeof(msg)) {
+        perror("write connection message");
+        clean_up();
+        return EXIT_FAILURE;
+    }
+
+    while (((rawtext_fd = open(msg.raw_text_fifo, O_WRONLY | O_NONBLOCK)) == -1) &amp;&amp;
+           (tries &lt; MAXTRIES)) {
+        sleep(1);
+        tries++;
+    }
+    if (tries == MAXTRIES) {
+        fprintf(stderr, "%s", server_no_read_msg);
+        clean_up();
+        return EXIT_FAILURE;
+    }
+
+    while (fgets(textbuf, sizeof(textbuf), inputfp) != NULL) {
+        size_t str_len = strlen(textbuf);
+        for (size_t n_chunk = 0; n_chunk &lt; str_len; n_chunk += PIPE_BUF - 1) {
+            size_t chunk_len = str_len - n_chunk;
+            if (chunk_len &gt; PIPE_BUF - 1)
+                chunk_len = PIPE_BUF - 1;
+
+            memcpy(buffer, textbuf + n_chunk, chunk_len);
+            if (write(rawtext_fd, buffer, chunk_len) == -1) {
+                perror("write rawtext_fd");
+                clean_up();
+                return EXIT_FAILURE;
+            }
+
+            if ((upcased_fd = open(msg.upcased_fifo, O_RDONLY)) == -1) {
+                perror(msg.upcased_fifo);
+                clean_up();
+                return EXIT_FAILURE;
+            }
+
+            ssize_t bytes_read;
+            while ((bytes_read = read(upcased_fd, buffer, sizeof(buffer))) &gt; 0)
+                write(STDOUT_FILENO, buffer, (size_t)bytes_read);
+
+            close(upcased_fd);
+            upcased_fd = -1;
+        }
+    }
+
+    clean_up();
+    if (inputfp != stdin)
+        fclose(inputfp);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          In Listing 14-5, calling <code>fprintf(stderr, ...)</code> inside <code>on_sigpipe()</code> is flagged with <code>/* UNSAFE */</code> because stdio functions are not async-signal-safe. Replacing it with <code>write(STDERR_FILENO, ...)</code> and <code>_exit(EXIT_FAILURE)</code> makes the handler strictly async-signal-safe. Also prefer standard POSIX <code>O_NONBLOCK</code> over the older System V alias <code>O_NDELAY</code>.
+        </p>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.9</span>
+        <h3>Tracing <code>SIGPIPE</code> vs. Deadlock with <code>O_RDWR</code></h3>
+        <p>
+          Explain step-by-step why opening <code>msg.raw_text_fifo</code> with <code>O_RDWR</code> before writing the connection message to <code>PUBLIC</code> breaks crash detection if the server child dies unexpectedly after receiving the connection message.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            <code>O_RDWR</code> opens <em>both</em> the read end and write end inside the client process itself. Even if the server child process crashes and closes its read descriptor on <code>raw_text_fifo</code>, the kernel sees that the client still holds an open read reference to that same FIFO! Consequently, <code>write(rawtext_fd, ...)</code> never triggers <code>SIGPIPE</code> or <code>EPIPE</code>, and the client blocks forever in its subsequent <code>open(msg.upcased_fifo, O_RDONLY)</code> waiting for a dead child.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.10</span>
+        <h3>Checking Locale Truncation &amp; Struct Alignment</h3>
+        <p>
+          Verify with <code>sizeof(message)</code> on your 64-bit Linux host that <code>upcase.h</code> stays at or below <code>PIPE_BUF</code>, and test what happens if <code>LC_CTYPE</code> exceeds <code>LOCALELENGTH - 1</code> bytes or if <code>BUFSIZ</code> (typically 8,192 bytes) is larger than <code>PIPE_BUF</code> (4,096 bytes) on a single long input line.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Using <code>snprintf(msg.locale, sizeof(msg.locale), "%s", current_locale)</code> guarantees null termination without overflowing <code>msg.locale</code> (unlike unbounded <code>sprintf</code>). For a long line exceeding 4,095 bytes, <code>fgets()</code> reads up to <code>BUFSIZ - 1</code> bytes and the inner <code>for</code> loop slices it into <code>PIPE_BUF - 1</code> chunks—sending each chunk, waiting for its upcased reply, and advancing cleanly without losing bytes or breaking atomicity.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 14d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 14f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>17e: Overlapped Disk I/O &amp; Double Buffering with aio_cp.c — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Breaking the synchronous read/write bottleneck in spl_cp1.c using double buffering and aio_read(), avoiding buffer overwrite hazards, handling EINTR in aio_cp.c, and cross-filesystem benchmarking."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-17-e">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 17 &middot; 17e</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 17 &middot; Module 17e</p>
+        <h1>Overlapped Disk I/O &amp; Double Buffering with <code>aio_cp.c</code></h1>
+        <p>
+          Pipelining asynchronous reads with synchronous writes using two alternating buffers, fixing mid-write <code>EINTR</code> interruptions, and designing clean cross-device benchmarks.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 17 modules">
+          <a href="module-a.html" data-module-id="part-17-a">17a</a>
+          <a href="module-b.html" data-module-id="part-17-b">17b</a>
+          <a href="module-c.html" data-module-id="part-17-c">17c</a>
+          <a href="module-d.html" data-module-id="part-17-d">17d</a>
+          <a href="module-e.html" class="active" data-module-id="part-17-e">17e</a>
+          <a href="module-f.html" data-module-id="part-17-f">17f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          A single-buffer file copy acts like one delivery truck loading at the warehouse, driving to the store, unloading, and driving back empty. <strong>Double buffering</strong> puts two boxes in play: the moment box A arrives, you dispatch the loader to fill box B in the background while you immediately empty box A—overlapping read and write latency instead of paying them end-to-end.
+        </p>
+      </div>
+
+      <h2>1. Serialized Copying vs. Overlapped Pipelines</h2>
+      <p>
+        In Chapter 4's <code>spl_cp1.c</code>, every iteration ran <code>read()</code> into a buffer and then <code>write()</code> out of that same buffer (Figure 17-5). Neither call could overlap because <code>read()</code> blocked until filled, and starting the next <code>read()</code> before <code>write()</code> finished would overwrite data mid-transfer (Figure 17-6).
+      </p>
+      <p>
+        By pairing <strong>two buffers</strong> (<code>char *buf[2]</code>) with an asynchronous <code>aio_read()</code>, one buffer always receives incoming bytes from the source file while a synchronous <code>write()</code> drains the other buffer to the target file:
+      </p>
+      <ul>
+        <li><strong>Write-dominated case (Figure 17-7a):</strong> The background <code>aio_read()</code> completes before <code>write()</code> finishes; total runtime tracks total write time rather than reads + writes.</li>
+        <li><strong>Read-dominated case (Figure 17-7b):</strong> Each <code>write()</code> finishes before the next <code>aio_read()</code> signal arrives; total runtime tracks total read time.</li>
+      </ul>
+      <p>
+        Notice we do not even need <code>aio_write()</code> as long as <code>aio_read()</code> is launched <em>before</em> <code>write()</code>—flipping that order would wait for <code>write()</code> first and serialize everything again!
+      </p>
+
+      <h2>2. Complete <code>aio_cp.c</code> (Listings 17-3 &amp; 17-4)</h2>
+      <p>
+        Notice two crucial defensive details in <code>aio_cp.c</code>: first, resetting <code>input_ready = 0</code> <em>before</em> issuing the next <code>aio_read()</code> (so an ultra-fast completion never gets wiped out); second, checking <code>errno == EINTR</code> around <code>write()</code> because the newly launched <code>aio_read()</code> can deliver <code>SIGIO</code> while <code>write()</code> is still running!
+      </p>
+
+      <pre><code>/* aio_cp.c (complete integrated program from Listings 17-3 &amp; 17-4) */
+#define _POSIX_C_SOURCE 200809L
+#include &lt;aio.h&gt;
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdbool.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/stat.h&gt;
+#include &lt;unistd.h&gt;
+
+#define BUFFER_SIZE 65536
+
+static volatile sig_atomic_t input_ready = 0;
+
+static void on_input(int sig, siginfo_t *si, void *ucontext)
+{
+    (void)sig;
+    (void)si;
+    (void)ucontext;
+    input_ready = 1;
+}
+
+static void setup_handler(void)
+{
+    struct sigaction sigact;
+    sigact.sa_sigaction = on_input;
+    sigact.sa_flags = SA_RESTART | SA_SIGINFO;
+    sigemptyset(&amp;sigact.sa_mask);
+    if (sigaction(SIGIO, &amp;sigact, NULL) == -1) {
+        perror("sigaction");
+        exit(EXIT_FAILURE);
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    int source_fd, target_fd;
+    int i = 0;
+    char *buf[2], *writebuf;
+    struct aiocb aio_block;
+    struct stat st;
+    bool done = false;
+
+    if (argc != 3) {
+        fprintf(stderr, "Usage: %s &lt;source&gt; &lt;target&gt;\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    setup_handler();
+
+    if ((source_fd = open(argv[1], O_RDONLY)) == -1) {
+        perror(argv[1]);
+        return EXIT_FAILURE;
+    }
+    if (fstat(source_fd, &amp;st) == -1) {
+        perror("fstat");
+        return EXIT_FAILURE;
+    }
+    mode_t perms = st.st_mode &amp; 0777;
+    if ((target_fd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, perms)) == -1) {
+        perror(argv[2]);
+        return EXIT_FAILURE;
+    }
+
+    if ((buf[0] = calloc(BUFFER_SIZE, 1)) == NULL
+        || (buf[1] = calloc(BUFFER_SIZE, 1)) == NULL) {
+        perror("calloc");
+        return EXIT_FAILURE;
+    }
+
+    memset(&amp;aio_block, 0, sizeof(aio_block));
+    aio_block.aio_buf    = buf[0];
+    aio_block.aio_fildes = source_fd;
+    aio_block.aio_nbytes = BUFFER_SIZE;
+    aio_block.aio_offset = 0;
+    aio_block.aio_sigevent.sigev_notify = SIGEV_SIGNAL;
+    aio_block.aio_sigevent.sigev_signo  = SIGIO;
+
+    if (aio_read(&amp;aio_block) == -1) {
+        perror("aio_read");
+        return EXIT_FAILURE;
+    }
+
+    while (!done) {
+        if (input_ready) {
+            input_ready = 0;
+            ssize_t num_bytes_read = aio_return(&amp;aio_block);
+            if (num_bytes_read &gt; 0) {
+                writebuf = (char *)aio_block.aio_buf;
+                i ^= 1; /* Flip active read buffer: 0 &lt;-&gt; 1 */
+                aio_block.aio_buf     = buf[i];
+                aio_block.aio_offset += num_bytes_read;
+
+                if (aio_read(&amp;aio_block) == -1) {
+                    perror("aio_read");
+                    return EXIT_FAILURE;
+                }
+
+                /* Synchronous write overlaps with the newly queued aio_read() */
+                errno = 0;
+                ssize_t off = 0;
+                while (off &lt; num_bytes_read) {
+                    ssize_t w = write(target_fd, writebuf + off,
+                                      (size_t)(num_bytes_read - off));
+                    if (w == -1) {
+                        if (errno == EINTR)
+                            continue; /* Interrupted by aio_read completion */
+                        perror("write");
+                        return EXIT_FAILURE;
+                    }
+                    off += w;
+                }
+            } else if (num_bytes_read == 0) {
+                done = true;
+            } else {
+                perror("aio_read completion");
+                return EXIT_FAILURE;
+            }
+        }
+    }
+
+    close(source_fd);
+    close(target_fd);
+    free(buf[0]);
+    free(buf[1]);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Look closely at the <code>while (!done)</code> loop in Listing 17-4: spinning on <code>if (input_ready)</code> without sleeping burns CPU cycles while waiting for disk completion, and an unguarded <code>write()</code> fails if <code>SIGIO</code> interrupts a large write with <code>EINTR</code> (note that <code>SA_RESTART</code> restarts most interrupted syscalls, unless <code>write()</code> already transferred partial bytes—so looping on <code>off &lt; num_bytes_read</code> handles both <code>EINTR</code> and partial writes safely!). Adding <code>sigsuspend()</code> when <code>!input_ready</code> eliminates busy-spinning completely.
+        </p>
+      </div>
+
+      <h2>3. Benchmarking Overlapped I/O Fairly</h2>
+      <p>
+        Measuring whether double-buffered AIO beats synchronous <code>spl_cp</code> requires eliminating two confounding variables (Chapter 4):
+      </p>
+      <ul>
+        <li><strong>Purge the kernel page cache:</strong> Remounting source and target filesystems (<code>umount /temp /data &amp;&amp; mount /temp /data</code>) or dropping caches prevents the second run from reading cached RAM instead of disk.</li>
+        <li><strong>Separate physical devices/filesystems:</strong> Copying within a single filesystem routes reads and writes through the same storage driver queue, forcing serialization. Copying across distinct partitions or disks (e.g., <code>/data/ubuntu.iso</code> to <code>/temp/cpy</code>) unlocks true hardware concurrency.</li>
+      </ul>
+      <p>
+        In a real multi-gigabyte ISO copy across partitions, <code>aio_cp</code> dropped wall time from <code>1m5.005s</code> to <code>0m48.565s</code> while <code>sys</code> time stayed flat (~<code>10.6 s</code>). Notice one telltale signature: <code>user</code> time jumped from <code>1.55 s</code> to <code>40.24 s</code> because glibc's user-space Pthreads worker management ran alongside the spinning loop.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.9</span>
+        <h3>Eliminating Busy-Spinning in <code>aio_cp.c</code> with <code>sigsuspend()</code></h3>
+        <p>
+          Profile <code>aio_cp.c</code> as written with <code>time</code> on a 100 MiB file, then replace the hot <code>while (!done) { if (input_ready) ... }</code> poll with a blocked-<code>SIGIO</code> + <code>sigsuspend()</code> wait whenever <code>!input_ready</code>. Compare <code>user</code> CPU time before and after.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Block <code>SIGIO</code> with <code>sigprocmask(SIG_BLOCK, &amp;mask, &amp;orig)</code> right after launching the first <code>aio_read()</code>. At the top of <code>while (!done)</code>, call <code>while (!input_ready) sigsuspend(&amp;orig);</code>, then clear <code>input_ready = 0;</code>, queue the next <code>aio_read()</code>, and briefly unblock <code>SIGIO</code> (or keep it blocked during <code>write()</code> so <code>write()</code> isn't even interrupted!) until the next <code>sigsuspend(&amp;orig)</code> atomically unblocks it. Watch <code>user</code> time collapse!
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 17.10</span>
+        <h3>Varying Buffer Sizes &amp; Measuring Crossover</h3>
+        <p>
+          Add an optional third argument to <code>aio_cp.c</code> for <code>buffer_size</code> (4 KiB, 64 KiB, 1 MiB, 4 MiB) and benchmark it against <code>spl_cp1</code> on a large file (clearing caches between runs). Explain why extremely tiny buffers negate AIO gains while multi-megabyte buffers eventually plateau.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            With 4 KiB buffers, the fixed per-operation overhead of glibc creating/dispatching Pthread tasks and delivering <code>SIGIO</code> signals overwhelms disk overlap. Around 64 KiB&ndash;1 MiB, syscall and thread-dispatch overhead amortize cleanly while kernel readahead and writeback stay saturated; beyond a few megabytes, single-chunk latency grows and memory cache locality drops.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-d.html" data-prev-link>&larr; Prev: 17d</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-f.html" data-next-link>Next: 17f &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

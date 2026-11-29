@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>14b: Daemon Processes &amp; Building make_me_a_daemon() — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="How Unix daemons detach from terminals and login shells: background jobs vs. daemons, setsid(), double-forking, SIGHUP handling, chdir('/'), umask(0), descriptor cleanup, and make_me_a_daemon()."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-14-b">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 14 &middot; 14b</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 14 &middot; Module 14b</p>
+        <h1>Daemon Processes &amp; Building <code>make_me_a_daemon()</code></h1>
+        <p>
+          Why launching a server with <code>&amp;</code> is not enough, and the seven-step kernel ritual that detaches a process from its terminal, session, working directory, and inherited descriptors.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 14 modules">
+          <a href="module-a.html" data-module-id="part-14-a">14a</a>
+          <a href="module-b.html" class="active" data-module-id="part-14-b">14b</a>
+          <a href="module-c.html" data-module-id="part-14-c">14c</a>
+          <a href="module-d.html" data-module-id="part-14-d">14d</a>
+          <a href="module-e.html" data-module-id="part-14-e">14e</a>
+          <a href="module-f.html" data-module-id="part-14-f">14f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Launching a program with <code>./server &amp;</code> only tells your shell not to wait at the prompt—the process is still tethered to your terminal by an invisible umbilical cord (its session, process group, and open <code>stdin</code>/<code>stdout</code>/<code>stderr</code>). Becoming a daemon severs every single tie so closing the terminal or logging out leaves the server quietly running.
+        </p>
+      </div>
+
+      <h2>1. Background Jobs vs. True Daemons</h2>
+      <p>
+        Named after the helpful guardian spirits of Greek mythology, a <strong>daemon</strong> executes silently without an attached terminal or login shell, waking only when an event arrives—such as a service request over a FIFO or socket, or a scheduled timer tick. Often (though not always, as with <code>cron</code>), daemon binaries end with the letter <code>d</code>: <code>httpd</code>, <code>sshd</code>, <code>syslogd</code>, and <code>telnetd</code>.
+      </p>
+      <p>
+        You can spot daemons immediately in <code>ps -ef</code>: every process running without a controlling terminal displays <code>?</code> in the <code>TTY</code> column. Although many daemons start from system boot scripts, operators frequently restart servers manually from an interactive shell—so a server must know how to daemonize itself cleanly.
+      </p>
+
+      <h2>2. The Seven-Step Daemonization Sequence</h2>
+      <p>
+        Converting an ordinary process into a portable, rock-solid Unix daemon requires executing seven deliberate steps in sequence:
+      </p>
+      <ol>
+        <li><strong>Fork and exit the parent:</strong> Calling <code>fork()</code> and immediately exiting the parent returns control to the shell and guarantees the surviving child is neither a process group leader nor a session leader—a prerequisite for step 2.</li>
+        <li><strong>Create a new session (<code>setsid()</code>):</strong> The child becomes the leader of a brand-new session and a new process group with no other members, completely detaching from the original controlling terminal.</li>
+        <li><strong>Ignore <code>SIGHUP</code>:</strong> When the session leader exits in the next step, the kernel sends <code>SIGHUP</code> to its children. Setting <code>SIGHUP</code> to <code>SIG_IGN</code> ensures the grandchild survives and inherits that disposition.</li>
+        <li><strong>Fork a second time and exit the first child:</strong> On some Unix systems, if a session leader later opens a terminal device (without <code>O_NOCTTY</code>), the kernel automatically re-attaches it as a controlling terminal. By exiting the session leader and continuing only in the grandchild, the daemon is no longer a session leader and can never accidentally acquire a terminal.</li>
+        <li><strong>Change directory to <code>/</code> (<code>chdir("/")</code>):</strong> Holding a working directory on another mounted filesystem (such as <code>/home</code> or a removable volume) prevents an administrator from unmounting that filesystem while the daemon runs.</li>
+        <li><strong>Clear the file mode mask (<code>umask(0)</code>):</strong> Inherited shell umasks can silently strip permissions when the daemon creates sockets, FIFOs, or log files; clearing it puts explicit mode arguments in full control.</li>
+        <li><strong>Close inherited file descriptors &amp; open <code>syslog</code>:</strong> Every inherited descriptor from <code>0</code> up to <code>sysconf(_SC_OPEN_MAX)</code> is closed (and <code>0</code>, <code>1</code>, <code>2</code> ideally pointed to <code>/dev/null</code>), followed by <code>openlog()</code> so future errors reach the system log.</li>
+      </ol>
+
+      <h2>3. Implementing <code>make_me_a_daemon()</code> (Listing 14-1)</h2>
+      <p>
+        The helper function below packages all seven steps and accepts the program name <code>pname</code> so every subsequent <code>syslog()</code> record identifies the daemon clearly. Notice the fallback constant <code>MAXFD</code> in case <code>sysconf(_SC_OPEN_MAX)</code> returns <code>-1</code> (indeterminate limit).
+      </p>
+
+      <pre><code>/* make_me_a_daemon.c (adapted from Listing 14-1) */
+#include &lt;errno.h&gt;
+#include &lt;fcntl.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdbool.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;sys/stat.h&gt;
+#include &lt;syslog.h&gt;
+#include &lt;unistd.h&gt;
+
+#define MAXFD 64
+
+bool make_me_a_daemon(const char *pname)
+{
+    long max_descriptors;
+    pid_t pid;
+    struct sigaction sa = { .sa_handler = SIG_IGN };
+
+    if ((pid = fork()) == -1) {
+        perror("fork (1)");
+        return false;
+    } else if (pid != 0) {
+        exit(EXIT_SUCCESS); /* Original parent exits */
+    }
+
+    /* First child continues here */
+    if (setsid() == -1)
+        return false;
+
+    sigemptyset(&amp;sa.sa_mask);
+    if (sigaction(SIGHUP, &amp;sa, NULL) == -1)
+        return false;
+
+    if ((pid = fork()) == -1)
+        return false;
+    else if (pid != 0)
+        exit(EXIT_SUCCESS); /* Session leader exits */
+
+    /* Grandchild continues here */
+    if (chdir("/") == -1)
+        return false;
+    umask(0);
+
+    max_descriptors = sysconf(_SC_OPEN_MAX);
+    if (max_descriptors == -1)
+        max_descriptors = MAXFD;
+
+    for (int fd = 0; fd &lt; (int)max_descriptors; fd++)
+        close(fd); /* Ignore -1 on unopened descriptors */
+
+    /* Rebind fd 0, 1, 2 to /dev/null so library I/O never collides */
+    int nullfd = open("/dev/null", O_RDWR);
+    if (nullfd != -1) {
+        dup2(nullfd, STDIN_FILENO);
+        dup2(nullfd, STDOUT_FILENO);
+        dup2(nullfd, STDERR_FILENO);
+        if (nullfd &gt; STDERR_FILENO)
+            close(nullfd);
+    }
+
+    openlog(pname, LOG_PID | LOG_CONS, LOG_LOCAL0);
+    return true;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Why redirect descriptors <code>0</code>, <code>1</code>, and <code>2</code> to <code>/dev/null</code> right after closing everything? If descriptors <code>0</code>–<code>2</code> remain closed, the very next <code>open()</code> or FIFO call inside the daemon gets assigned file descriptor <code>0</code>, <code>1</code>, or <code>2</code>—meaning any accidental <code>printf()</code> or third-party library writing to <code>stderr</code> could corrupt your server's public FIFO or data pipe! Binding <code>0</code>, <code>1</code>, <code>2</code> to <code>/dev/null</code> prevents that hazard completely.
+        </p>
+      </div>
+
+      <h2>4. Verifying Daemon Detachment</h2>
+      <p>
+        Notice one subtle detail about <code>exit(EXIT_SUCCESS)</code> vs. <code>_exit(EXIT_SUCCESS)</code> in the parent and first child: if the process buffered anything in <code>stdout</code> before calling <code>make_me_a_daemon()</code>, calling <code>fflush(NULL)</code> beforehand or <code>_exit()</code> in child exit paths prevents duplicate flushing of <code>stdio</code> buffers. Once daemonized, inspect the process table with <code>ps -eo pid,ppid,pgid,sid,tty,comm</code> to confirm the daemon's <code>TTY</code> is <code>?</code>, its <code>PPID</code> is <code>1</code> (or your user's systemd subreaper), and its <code>PID</code> differs from its <code>SID</code>.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.3</span>
+        <h3>Inspecting Process Ancestry During Double-Fork Daemonization</h3>
+        <p>
+          Write a small test driver that calls <code>make_me_a_daemon("daemon_probe")</code>, logs its <code>getpid()</code>, <code>getppid()</code>, <code>getpgrp()</code>, and <code>getsid(0)</code> via <code>syslog(LOG_INFO, ...)</code>, and sleeps for 30 seconds. Observe the process in <code>ps -ef</code> and <code>ps -eo pid,ppid,pgid,sid,tty,cmd</code> from the same terminal, then close that terminal window and verify the daemon survives.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Before starting the test, check your shell's PID with <code>echo $$</code>. After running <code>./daemon_probe</code>, the shell prompt returns immediately. Running <code>ps -eo pid,ppid,pgid,sid,tty,comm | grep daemon_probe</code> shows <code>TTY</code> as <code>?</code>, <code>PID != SID</code> (because the session leader exited), and <code>PPID</code> reparented to PID 1 or your desktop subreaper. Checking <code>journalctl -t daemon_probe</code> after closing the terminal confirms the 30-second log entries continued uninterrupted.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 14.4</span>
+        <h3>Diagnosing Unclosed Standard Descriptors</h3>
+        <p>
+          Temporarily omit the <code>/dev/null</code> redirection block in a sandbox copy of <code>make_me_a_daemon()</code>, open a scratch file <code>/tmp/daemon_test.txt</code> right after daemonizing, and execute <code>fprintf(stderr, "oops\n")</code> or <code>printf("oops\n")</code>. Observe what happens to <code>/tmp/daemon_test.txt</code> and explain why.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Because all descriptors starting at <code>0</code> were closed, the next <code>open("/tmp/daemon_test.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644)</code> receives file descriptor <code>0</code> (or <code>1</code> if another fd opened first). Wait—if <code>openlog()</code> ran before your <code>open()</code>, <code>openlog()</code> may claim fd <code>0</code> for its syslog socket! Either way, low descriptors <code>0</code>, <code>1</code>, <code>2</code> get reassigned to unintended targets. Opening <code>/dev/null</code> on <code>0</code>, <code>1</code>, and <code>2</code> guarantees normal files and FIFOs always start at fd <code>3</code> or higher.
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-a.html" data-prev-link>&larr; Prev: 14a</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="module-c.html" data-next-link>Next: 14c &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>

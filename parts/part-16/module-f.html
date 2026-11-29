@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>16f: Benchmarking Starvation &amp; Latency with pthread_rwlock_demo — System Programming in Linux</title>
+    <meta
+      name="description"
+      content="Building pthread_rwlock_demo.c (Listings 16-13 to 16-16): barrier starting gate, periodic CLOCK_MONOTONIC writer audits, glibc pthread_rwlockattr_setkind_np() anti-starvation tuning, rwlockdemo.log tracing, and starvation experiments."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('spl_theme');
+          if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            t = 'dark';
+          }
+          if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        } catch (_e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="../../assets/styles.css" />
+  </head>
+  <body data-module-id="part-16-f">
+    <header class="top-nav">
+      <div>
+        <div>
+          <a href="../../index.html">System Programming in Linux</a>
+          <span aria-hidden="true">/</span>
+          <span>Part 16 &middot; 16f</span>
+        </div>
+        <button type="button" id="theme-toggle" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </header>
+
+    <main class="reader-container">
+      <header class="module-header">
+        <p>Part 16 &middot; Module 16f</p>
+        <h1>Benchmarking Starvation &amp; Latency with <code>pthread_rwlock_demo</code></h1>
+        <p>
+          Combining barriers, monotonic timestamps, synchronous <code>sigwait()</code> shutdown, and glibc's <code>pthread_rwlockattr_setkind_np()</code> to measure real reader/writer contention and starvation thresholds.
+        </p>
+        <nav class="module-pill-nav" aria-label="Part 16 modules">
+          <a href="module-a.html" data-module-id="part-16-a">16a</a>
+          <a href="module-b.html" data-module-id="part-16-b">16b</a>
+          <a href="module-c.html" data-module-id="part-16-c">16c</a>
+          <a href="module-d.html" data-module-id="part-16-d">16d</a>
+          <a href="module-e.html" data-module-id="part-16-e">16e</a>
+          <a href="module-f.html" class="active" data-module-id="part-16-f">16f</a>
+        </nav>
+      </header>
+
+      <div class="callout-intuition">
+        <strong>KEY INTUITION</strong>
+        <p>
+          Without a fair starting gate, threads spawned earlier in <code>main()</code> grab the lock before later threads even start running—distorting contention measurements. Placing a synchronization barrier at line 1 of every reader and writer holds all runners at the gate until everyone is ready, turning your program into a controlled concurrency laboratory.
+        </p>
+      </div>
+
+      <h2>1. Designing a Fair Contention Testbed</h2>
+      <p>
+        Real services—such as locale catalogs or kernel process lists—are read constantly and updated occasionally. To measure how read-write lock policies affect starvation and writer latency, <code>pthread_rwlock_demo.c</code> (Listings 16-13 through 16-16) loads lines of text from a file into an array of <code>item</code> structs, then launches configurable readers (<code>-r</code>), writers (<code>-w</code>), reader sleep time in nanoseconds (<code>-s</code>), and starvation mode (<code>-R</code> to prefer readers instead of writers):
+      </p>
+      <ul>
+        <li><strong>Writers</strong> wake every 1 second via <code>clock_nanosleep(CLOCK_MONOTONIC, ...)</code>, acquire a write lock, stamp roughly half the entries with their negated ID (<code>-t</code>) and current <code>CLOCK_MONOTONIC</code> timestamp, and unlock. Comparing consecutive timestamps reveals lock-acquisition delay!</li>
+        <li><strong>Readers</strong> acquire a read lock, print their assigned slice (tagged with reader ID, writer ID, timestamp, index, and text), unlock, and sleep <code>rdrsleep_ns</code> nanoseconds.</li>
+        <li><strong>Trace logging &amp; shutdown:</strong> Both classes record lock acquisitions/releases into <code>rwlockdemo.log</code>, and one detached <code>sigwait()</code> thread handles <code>SIGINT</code>/<code>SIGTERM</code> cleanly.</li>
+      </ul>
+
+      <h2>2. Anti-Starvation Attribute &amp; Complete Implementation</h2>
+      <p>
+        By default on Linux, glibc's read-write lock favors readers (<code>PTHREAD_RWLOCK_PREFER_READER_NP</code>), which can starve writers under heavy read load. Passing <code>PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP</code> to the non-portable glibc extension <code>pthread_rwlockattr_setkind_np()</code> instructs the lock to block new readers whenever a writer is waiting—preventing writer starvation as long as no reader acquires the lock recursively:
+      </p>
+
+      <pre><code>/* pthread_rwlock_demo.c (complete integrated program from Listings 16-13 to 16-16) */
+#define _GNU_SOURCE
+#include &lt;errno.h&gt;
+#include &lt;pthread.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdbool.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+#define NUM_READERS   8
+#define NUM_WRITERS   2
+#define LINESIZE      64
+#define MAX_ARRAYSIZE 1024
+
+typedef struct {
+    int             wrid;
+    struct timespec wrtime;
+    char            text[LINESIZE];
+} item;
+
+typedef struct {
+    int   first;
+    int   last;
+    int   task_id;
+    int   num_threads;
+    item *data;
+} reader_task_data;
+
+static item *shared_data = NULL;
+static int arraysize = 0;
+static pthread_rwlock_t rwlock;
+static pthread_barrier_t barrier;
+static FILE *logfp = NULL;
+static long rdrsleep_ns = 200000L;
+
+static void *sighandler(void *arg)
+{
+    int sig = 0;
+    sigset_t mask = *(const sigset_t *)arg;
+    if (sigwait(&amp;mask, &amp;sig) == 0) {
+        if (logfp != NULL) {
+            fflush(logfp);
+            fclose(logfp);
+        }
+        exit(EXIT_SUCCESS);
+    }
+    return NULL;
+}
+
+static void *reader(void *data)
+{
+    reader_task_data *td = (reader_task_data *)data;
+    int t = td-&gt;task_id;
+    struct timespec sleeptime = { 0, rdrsleep_ns };
+    struct timespec rem;
+
+    int rc = pthread_barrier_wait(&amp;barrier);
+    if (rc != PTHREAD_BARRIER_SERIAL_THREAD &amp;&amp; rc != 0)
+        return NULL;
+
+    for (;;) {
+        pthread_rwlock_rdlock(&amp;rwlock);
+        for (int k = td-&gt;first; k &lt;= td-&gt;last; k++) {
+            printf("Read by %2d: %3d\t%6lu.%-12lu [%4d] %s",
+                   t, td-&gt;data[k].wrid,
+                   (unsigned long)td-&gt;data[k].wrtime.tv_sec,
+                   (unsigned long)td-&gt;data[k].wrtime.tv_nsec,
+                   k, td-&gt;data[k].text);
+        }
+        fflush(stdout);
+        fprintf(logfp, "Reader %d got the read lock\n", t);
+        fflush(logfp);
+
+        pthread_rwlock_unlock(&amp;rwlock);
+        fprintf(logfp, "Reader %d released the read lock\n", t);
+        fflush(logfp);
+
+        rem = sleeptime;
+        while (nanosleep(&amp;rem, &amp;rem) == -1 &amp;&amp; errno == EINTR) {}
+    }
+}
+
+static void *writer(void *data)
+{
+    int t = (int)(intptr_t)data;
+    struct timespec dt = { 1, 0 };
+    struct timespec curtime;
+
+    int rc = pthread_barrier_wait(&amp;barrier);
+    if (rc != PTHREAD_BARRIER_SERIAL_THREAD &amp;&amp; rc != 0)
+        return NULL;
+
+    for (;;) {
+        pthread_rwlock_wrlock(&amp;rwlock);
+        clock_gettime(CLOCK_MONOTONIC, &amp;curtime);
+        for (int i = 0; i &lt; arraysize; i++) {
+            if (random() &gt; RAND_MAX / 2) {
+                shared_data[i].wrid   = -t;
+                shared_data[i].wrtime = curtime;
+            }
+        }
+        fprintf(logfp, "Writer %d got the write lock\n", t);
+        fflush(logfp);
+
+        pthread_rwlock_unlock(&amp;rwlock);
+        fprintf(logfp, "Writer %d released the write lock\n", t);
+        fflush(logfp);
+
+        clock_nanosleep(CLOCK_MONOTONIC, 0, &amp;dt, NULL);
+    }
+}
+
+static int load_data(const char *pathname, int maxsize, item *array)
+{
+    FILE *fp = fopen(pathname, "r");
+    if (fp == NULL) {
+        perror(pathname);
+        exit(EXIT_FAILURE);
+    }
+    int i = 0;
+    char *buffer = NULL;
+    size_t len = 0;
+    ssize_t nread;
+
+    while (i &lt; maxsize &amp;&amp; (nread = getline(&amp;buffer, &amp;len, fp)) != -1) {
+        if ((size_t)nread &lt; LINESIZE) {
+            memcpy(array[i].text, buffer, (size_t)nread + 1);
+        } else {
+            memcpy(array[i].text, buffer, LINESIZE - 1);
+            array[i].text[LINESIZE - 1] = '\0';
+        }
+        array[i].wrid = 0;
+        array[i].wrtime.tv_sec = 0;
+        array[i].wrtime.tv_nsec = 0;
+        i++;
+    }
+    free(buffer);
+    fclose(fp);
+    return i;
+}
+
+int main(int argc, char *argv[])
+{
+    int nreaders = NUM_READERS, nwriters = NUM_WRITERS, opt;
+    bool reader_preference = false;
+
+    while ((opt = getopt(argc, argv, "r:w:s:R")) != -1) {
+        if (opt == 'r') nreaders = atoi(optarg);
+        else if (opt == 'w') nwriters = atoi(optarg);
+        else if (opt == 's') rdrsleep_ns = atol(optarg);
+        else if (opt == 'R') reader_preference = true;
+        else return EXIT_FAILURE;
+    }
+    if (optind &gt;= argc) {
+        fprintf(stderr, "Usage: %s [-r readers] [-w writers] [-s ns] [-R] &lt;datafile&gt;\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    sigset_t mask;
+    sigemptyset(&amp;mask);
+    sigaddset(&amp;mask, SIGINT);
+    sigaddset(&amp;mask, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &amp;mask, NULL);
+
+    pthread_t sig_thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&amp;attr);
+    pthread_attr_setdetachstate(&amp;attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&amp;sig_thread, &amp;attr, sighandler, &amp;mask);
+    pthread_attr_destroy(&amp;attr);
+
+    pthread_rwlockattr_t rwattr;
+    pthread_rwlockattr_init(&amp;rwattr);
+    if (nwriters &gt; 0) {
+        pthread_rwlockattr_setkind_np(&amp;rwattr,
+            reader_preference ? PTHREAD_RWLOCK_PREFER_READER_NP
+                              : PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+    }
+    pthread_rwlock_init(&amp;rwlock, &amp;rwattr);
+    pthread_rwlockattr_destroy(&amp;rwattr);
+
+    shared_data = calloc(MAX_ARRAYSIZE, sizeof(item));
+    arraysize   = load_data(argv[optind], MAX_ARRAYSIZE, shared_data);
+    logfp       = fopen("rwlockdemo.log", "w");
+
+    int num_threads = nreaders + nwriters;
+    reader_task_data *td = calloc((size_t)nreaders, sizeof(reader_task_data));
+    pthread_t *threads   = calloc((size_t)num_threads, sizeof(pthread_t));
+    pthread_barrier_init(&amp;barrier, NULL, (unsigned)num_threads);
+
+    for (int t = 0; t &lt; nreaders; t++) {
+        td[t].first       = (t * arraysize) / nreaders;
+        td[t].last        = ((t + 1) * arraysize) / nreaders - 1;
+        td[t].task_id     = t;
+        td[t].num_threads = nreaders;
+        td[t].data        = shared_data;
+        pthread_create(&amp;threads[t], NULL, reader, &amp;td[t]);
+    }
+    for (int t = nreaders; t &lt; num_threads; t++)
+        pthread_create(&amp;threads[t], NULL, writer, (void *)(intptr_t)t);
+
+    for (int t = 0; t &lt; num_threads; t++)
+        pthread_join(threads[t], NULL);
+    return EXIT_SUCCESS;
+}</code></pre>
+
+      <div class="callout-note">
+        <strong>SYSTEMS / API NOTE</strong>
+        <p>
+          Notice how cleanly <code>stdio</code> thread-safety works here: glibc internally locks each <code>FILE *</code> stream inside <code>printf()</code> and <code>fprintf()</code>, keeping individual output and log lines intact—though consecutive lines from different readers still interleave unless grouped by an outer print mutex. Also notice <code>load_data()</code> uses <code>nread</code> (actual line length returned by <code>getline()</code>) rather than buffer capacity <code>len</code> when copying strings!
+        </p>
+      </div>
+
+      <h2>3. Analyzing Output &amp; Lock Latency</h2>
+      <p>
+        Running <code>./pthread_rwlock_demo -r12 -w3 treenames &gt; run1</code> for a few seconds and inspecting <code>grep 'scarlet oak' run1</code> confirms that timestamps advance by ~<code>1.0002s</code> per cycle—meaning writers suffered only ~<code>0.2 ms</code> of lock-acquisition delay despite 12 active readers! Meanwhile, <code>rwlockdemo.log</code> records the exact interleaving of read and write locks for post-mortem analysis.
+      </p>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.11</span>
+        <h3>Finding the Writer Starvation Threshold (Chapter Ex 4)</h3>
+        <p>
+          Experiment with <code>./pthread_rwlock_demo</code> by passing <code>-R</code> (enabling reader preference) while increasing <code>-r</code> (e.g., <code>-r16 -w2</code>) and shrinking reader sleep <code>-s</code> down toward <code>0</code>. Run each configuration for 5 seconds, then compare <code>grep -c "Writer" rwlockdemo.log</code> against <code>grep -c "Reader" rwlockdemo.log</code> with and without <code>-R</code> to pinpoint when writers starve!
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            With <code>-R</code> enabled and <code>-s 0</code> (or very small sleep like <code>-s 1000</code> ns) plus 12–16 readers, at least one reader almost always holds the read lock—so new readers stream right past waiting writers and <code>grep -c "Writer" rwlockdemo.log</code> drops to near zero! Removing <code>-R</code> switches to <code>PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP</code>, immediately restoring steady 1-second writer acquisitions even at <code>-s 0</code>.
+          </p>
+        </details>
+      </div>
+
+      <div class="exercise-card">
+        <span>EXERCISE 16.12</span>
+        <h3>Auditing Thread-Safe Logging &amp; Clean Teardown</h3>
+        <p>
+          In <code>pthread_rwlock_demo.c</code>, notice that <code>sighandler()</code> calls <code>exit(EXIT_SUCCESS)</code> while worker threads might still be inside <code>fprintf(logfp, ...)</code>. Refactor shutdown using an <code>_Atomic bool stop_flag</code> so <code>sighandler()</code> sets the flag, all readers and writers exit their loops cleanly, and <code>main()</code> joins all threads and destroys <code>rwlock</code> and <code>barrier</code> before closing <code>logfp</code>.
+        </p>
+        <details>
+          <summary>Hint &amp; Walkthrough</summary>
+          <p>
+            Declare <code>static _Atomic bool running = true;</code>. In <code>sighandler()</code>, wait on <code>sigwait()</code> and execute <code>atomic_store(&amp;running, false);</code> (plus optionally waking long-sleeping writers if needed, or keeping writer sleep intervals short like 200 ms &times; 5). Replace <code>for (;;)</code> in <code>reader()</code> and <code>writer()</code> with <code>while (atomic_load(&amp;running))</code>. After <code>main()</code> finishes <code>pthread_join()</code> on every worker, destroy <code>rwlock</code> and <code>barrier</code>, close <code>logfp</code>, and free <code>shared_data</code>, <code>td</code>, and <code>threads</code> cleanly under Valgrind/ASan with zero leaks!
+          </p>
+        </details>
+      </div>
+
+      <nav class="module-footer-nav" aria-label="Module navigation">
+        <a href="module-e.html" data-prev-link>&larr; Prev: 16e</a>
+        <button type="button" id="mark-complete-btn" data-complete-btn>Mark Module Complete</button>
+        <a href="../part-17/module-a.html" data-next-link>Next: 17a &rarr;</a>
+      </nav>
+    </main>
+
+    <script src="../../assets/nav.js" defer></script>
+  </body>
+</html>
